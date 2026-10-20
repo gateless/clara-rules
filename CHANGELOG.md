@@ -1,5 +1,13 @@
 This is a history of changes to gateless/clara-rules.
 
+# 1.8.0
+* `defrule` and `defquery` now compile their left-hand-side (LHS) expressions when the form is evaluated. An LHS that does not compile now fails at load time, not at `mk-session`.
+* The compiled LHS fns are stored in the `:clara.rules/exprs` metadata of the rule or query var. `mk-session` uses them in place of `eval`. A node that several rules share uses one fn.
+* A fn is matched by the condition data that its expression is built from. Rules built at runtime still use `eval`. A complex negation still uses `eval` for its generated condition.
+* A `defquery` with params that its LHS does not bind now fails at load time.
+* A `defquery` query map now has a `:handler` symbol that points to its var, as a rule map does.
+* Precompiled fns are now used when `:compiler-cache` is `false`. Before, the precompiled RHS handler was used only when the compiler cache was enabled.
+
 # 1.7.1
 * An `:exists` condition no longer adds a generated `?__gen__` binding to the token. Activation cache keys hold the token bindings, so separately compiled sessions now hit the cache for such rules.
 * Generated complex negation rule names are now stable between compiles. A complex negation in a named rule generates a rule named `<rule>__gen__COMPLEX_NEGATION_<condition>`. A nested complex negation appends `_<condition>` to that name.
