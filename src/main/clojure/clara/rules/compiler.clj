@@ -2087,12 +2087,13 @@
                       node)
 
         query-map (->> (for [query-node query-nodes
-
-                             ;; Queries can be looked up by reference or by name;
-                             entry [[(:query query-node) query-node]
-                                    [(:name (:query query-node)) query-node]]]
-                         entry)
-                       (into (hf/hash-map)))
+                             :let [{:keys [query]} query-node
+                                   query-map-key (select-keys query eng/query-map-keys)
+                                   query-name-key (:name query)]]
+                         ;; Queries can be looked up by reference or by name;
+                         (cond-> [[query-map-key query-node]]
+                           query-name-key (conj [query-name-key query-node])))
+                       (into (hf/hash-map) cat))
         alpha-map (hf/mut-map)]
     ;; Merge the alpha nodes into a multi-map
     (doseq [{:keys [id type alpha-fn children env]} alpha-fns

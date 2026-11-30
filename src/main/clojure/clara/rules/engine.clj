@@ -2132,9 +2132,18 @@
 
           (fire-rules-handler session))))))
 
+(def query-map-keys
+  "The keys that identify a query map in the rulebase.
+   The :handler key is not one of them, because it names the query var and not the query."
+  [:lhs :env :name :params :doc :props])
+
 (defn- query*
+  "Query the session for the given query and parameters."
   [rulebase memory query params]
-  (let [query-node (get-in rulebase [:query-nodes (or (:name query) query)])] ;;; lookup by name or value
+  (let [query-key (if (map? query)
+                    (select-keys query query-map-keys)
+                    query)
+        query-node (get-in rulebase [:query-nodes query-key])]
     (when (= nil query-node)
       (platform/throw-error (str "The query " query " is invalid or not included in the rule base.")))
     (when-not (= (into #{} (keys params)) ;; nil params should be equivalent to #{}

@@ -539,11 +539,19 @@
                  (fire-rules)
                  (query cold-query)))))))
 
-(deftest test-query-by-name-after-deserialization
-  (testing "a named query is found by its name when its map differs from the one in the rulebase"
-    (let [restored (d/assemble-restored-session (rb-serde (mk-session 'clara.durability-rules) nil) {})
-          {:keys [fired-session]} (session-test restored)
-          expected (query fired-session dr/cold-temp)]
+(deftest test-query-lookup-after-deserialization
+  (let [restored (d/assemble-restored-session (rb-serde (mk-session 'clara.durability-rules) nil) {})
+        {:keys [fired-session]} (session-test restored)
+        expected (query fired-session dr/cold-temp)]
+    (testing "a query map is found when only keys outside the query map keys differ"
       (is (seq expected))
       (is (= expected (query fired-session (assoc dr/cold-temp :extra true))))
-      (is (= expected (query fired-session (dissoc dr/cold-temp :handler)))))))
+      (is (= expected (query fired-session (dissoc dr/cold-temp :handler)))))
+    (testing "a query map with a different :doc is not found"
+      (is (thrown-with-msg? IllegalArgumentException #"is invalid or not included in the rule base"
+                            (query fired-session (assoc dr/cold-temp :doc "a different doc")))))
+    (testing "a named query is found by its name"
+      (is (= expected (query fired-session (:name dr/cold-temp)))))
+    (testing "a named query map with a different :lhs is not found by its name"
+      (is (thrown-with-msg? IllegalArgumentException #"is invalid or not included in the rule base"
+                            (query fired-session (assoc dr/cold-temp :lhs (:lhs dr/hot-temp))))))))
