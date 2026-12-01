@@ -224,6 +224,14 @@
   * :compiler-cache, indicating wether the expression compilation can be cached, effectively memoizing eval expr,
   valid values are true, false, or a wrapped CacheProtocol.
   Defaults to true. Callers may wish to set this to false when needing to dynamically reload rules.
+  * :expr-cache-key-fn, a function returning the key a compiled expression is cached under. It receives a map of
+  :expr-kind (eg. :alpha-expr or :action-expr), :expr (the form), and, for an RHS, :ns (the namespace it is eval'd in),
+  and returns any object whose equals and hashCode decide which expressions share a compiled fn, or nil to compile
+  the expression uncached. Expressions with equal keys share one compiled fn, and the key is not stored in the
+  expression's compilation context. Without it, expressions are keyed by :hash-expr-fn.
+  * :hash-expr-fn, a function used to hash the productions and options into the session cache key (see :cache), and,
+  without :expr-cache-key-fn, each expression and its compilation context into its expression cache key.
+  Defaults to hash.
   * :ancestors-fn, which returns a collection of ancestors for a given type. Defaults to Clojure's ancestors function. A
   fact of a given type will match any rule that uses one of that type's ancestors.  Note that if the collection is ordered
   this ordering will be maintained by Clara; ordering the ancestors consistently will increase the consistency of overall performance.
@@ -303,8 +311,8 @@
     `(defn ~name-with-meta
        ([]
         (assoc ~rule :handler '~handler-name))
-       ([~@(take 1 rule-args)]
-        (~rule-name '?__token__ {}))
+       ([~'?__token__]
+        (~rule-name ~'?__token__ {}))
        ([~@rule-args]
         ~@rule-body))))
 

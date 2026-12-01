@@ -142,6 +142,14 @@
        m (with-meta m)
        add-fn (add-fn)))))
 
+(defn- resolve-read-node
+  "Returns the node already cached under the id of `node`, or caches and returns `node`.
+   A working-memory read seeds the cache from its rulebase, so a node that memory holds in
+   full resolves to the rulebase's own instance."
+  [node]
+  (or (d/node-id->node (:id node))
+      (d/cache-node node)))
+
 (defn- create-cached-node-handler
   ([clazz
     tag
@@ -166,7 +174,7 @@
                 (read [_ rdr tag component-count]
                   (-> rdr
                       read-record
-                      d/cache-node)))}})
+                      resolve-read-node)))}})
   ([clazz
     tag
     tag-for-cached
@@ -192,7 +200,7 @@
                 (read [_ rdr tag component-count]
                   (-> rdr
                       (read-record add-node-expr-fn)
-                      d/cache-node)))}}))
+                      resolve-read-node)))}}))
 
 (defn- create-identity-based-handler
   [clazz
@@ -627,7 +635,11 @@
         (if rulebase-only?
           rulebase
           (let [memory (binding [d/*clj-struct-holder* record-holder
-                                 d/*mem-facts* mem-facts]
+                                 d/*mem-facts* mem-facts
+                                 ;; Memory written without its rulebase holds in full each node it
+                                 ;; references, e.g. the ProductionNode of a pending activation.
+                                 d/*node-id->node-cache* (atom (:id-to-node rulebase))
+                                 d/*node-fn-cache* (:node-expr-fn-lookup rulebase)]
                          ;; internal memory contains facts provided by mem-facts
                          ;; thus mem-facts must be bound before the call to read
                          ;; the internal memory

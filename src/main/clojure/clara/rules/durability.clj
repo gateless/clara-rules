@@ -613,6 +613,10 @@
    * :compiler-cache, indicating wether the expression compilation can be cached, effectively memoizing eval expr,
      valid values are true, false, or a wrapped CacheProtocol.
 
+   * :expr-cache-key-fn - The key a compiled expression is cached under, as documented at clara.rules/mk-session.
+     With a key fn that keys a form alike on the build and the restore, a restored rulebase reuses the build's
+     compiled fns. It drops the :cache-key a rulebase serialized without one holds in each compilation context.
+
    Options for the rulebase semantics that are documented at clara.rules/mk-session include:
 
    * :fact-type-fn

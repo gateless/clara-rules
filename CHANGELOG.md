@@ -1,5 +1,12 @@
 This is a history of changes to gateless/clara-rules.
 
+# 1.8.0
+* Add an `:expr-cache-key-fn` option to `mk-session` and rulebase deserialization, which keys each compiled expression in the expression cache. It receives `{:expr-kind :expr :ns}` (`:ns` for an RHS only) and returns the cache key, or nil to compile the expression uncached. Expressions with equal keys share one compiled fn, within one batch too. The key is not stored in the compilation context, and a `:cache-key` that a rulebase serialized by an earlier version holds is dropped on restore. With a key fn that keys a form alike on the build and the restore, a deserialized rulebase reuses the expressions its build compiled. Without the option, expressions are keyed as before, by `:hash-expr-fn`.
+* Generated node fn names no longer carry `:node-id` metadata, so identical expressions on different nodes have identical forms.
+* Every expression but an RHS is eval'd in a fixed namespace that refers only `clojure.core`, rather than in the compiling thread's `*ns*`.
+* Remove `clara.tools.inspect/node-fn-name->production-name`. It read a node id from a compiled fn's name, which no longer holds one, and one compiled fn can now serve many nodes.
+* A session serialized without its rulebase while it held a pending activation, e.g. from a rule whose first condition is an accumulator before `fire-rules`, can now be deserialized. The activation refers to the rulebase's own node.
+
 # 1.7.1
 * An `:exists` condition no longer adds a generated `?__gen__` binding to the token. Activation cache keys hold the token bindings, so separately compiled sessions now hit the cache for such rules.
 * Generated complex negation rule names are now stable between compiles. A complex negation in a named rule generates a rule named `<rule>__gen__COMPLEX_NEGATION_<condition>`. A nested complex negation appends `_<condition>` to that name.

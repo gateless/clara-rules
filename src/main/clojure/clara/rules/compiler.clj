@@ -336,7 +336,7 @@
    filter functions."
   [node-type node-id fn-type]
   (if-let [abbreviated-node-type (get eng/node-type->abbreviated-type node-type)]
-    (with-meta (symbol (str abbreviated-node-type "-" fn-type)) {:node-id node-id})
+    (symbol (str abbreviated-node-type "-" fn-type))
     (throw (ex-info "Unrecognized node type"
                     {:node-type node-type
                      :node-id node-id
@@ -1552,64 +1552,141 @@
    This sums to 65,527B just shy of the 65,536B method size limit."
   5000)
 
+(def ^:private lhs-eval-ns
+  "The namespace each expression without an `:ns`, i.e. every one but an RHS, is eval'd in. It
+   refers `clojure.core` and nothing else: an LHS form qualifies every other var it references,
+   so it compiles alike whatever namespace the compiling thread is in."
+  (let [lhs-ns (create-ns 'clara.rules.compiler.lhs-eval)]
+    (binding [*ns* lhs-ns]
+      (refer 'clojure.core))
+    lhs-ns))
+
+(defn- resolve-expr-keying
+  "Returns how `compile-exprs` keys expressions in the expression cache, as a map of:
+
+   * `:->cache-key` - a fn of an expression's kind, form and compilation-ctx that returns its key.
+   * `:->kept-ctx` - a fn of a compilation-ctx and that key that returns the ctx kept with the
+     compiled fn.
+   * `:share-in-batch?` - whether expressions with equal keys in one batch are eval'd once.
+
+   With the `:expr-cache-key-fn` option, the key is what that fn returns for
+   `{:expr-kind :expr :ns}` (`:ns` for an RHS only), and the ctx keeps no `:cache-key`, so one that
+   a rulebase serialized by an earlier version holds is dropped. Without it, expressions are keyed
+   as in earlier versions: by `[(hash-expr-fn expr) (hash-expr-fn compilation-ctx)]`, with the
+   `:hash-expr-fn` option, `hash` by default, stored in the ctx as `:cache-key`, and every
+   expression in a batch is eval'd."
+  [{:keys [expr-cache-key-fn hash-expr-fn]
+    :or {hash-expr-fn hash}}]
+  (if expr-cache-key-fn
+    {:->cache-key (fn ->expr-cache-key
+                    [expr-kind expr {:keys [ns]}]
+                    (expr-cache-key-fn (cond-> {:expr-kind expr-kind
+                                                :expr expr}
+                                         ns (assoc :ns ns))))
+     :->kept-ctx (fn drop-cache-key
+                   [compilation-ctx _]
+                   (dissoc compilation-ctx :cache-key))
+     :share-in-batch? true}
+    {:->cache-key (fn ->hash-cache-key
+                    [_ expr compilation-ctx]
+                    [(hash-expr-fn expr) (hash-expr-fn compilation-ctx)])
+     :->kept-ctx (fn store-cache-key
+                   [compilation-ctx cache-key]
+                   (cond-> compilation-ctx
+                     cache-key (assoc :cache-key cache-key)))
+     :share-in-batch? false}))
+
+(defn- batch-eval-exprs
+  "Evals `exprs` as one batch and returns their fns in order, adding each to `expr-cache` under
+   its entry in `cache-keys` when that is non-nil. When the batch fails, evals each expression on
+   its own with its compilation-ctx, so the failing expression is reported with its context."
+  [{:keys [expr-cache exprs compilation-ctxs cache-keys]}]
+  (try
+    (mapv (fn cache-compiled-expr [compiled-expr cache-key]
+            (when cache-key
+              (cache/miss expr-cache cache-key compiled-expr))
+            compiled-expr)
+          (eval exprs)
+          cache-keys)
+    (catch Exception e
+      ;; Using mapv here rather than map to avoid laziness, otherwise compilation failure might
+      ;; fall into the throw below for the wrong reason.
+      (mapv (fn [expr compilation-ctx]
+              (with-bindings
+                {#'*compile-ctx* (:compile-ctx compilation-ctx)
+                 #'*file* (:file compilation-ctx *file*)}
+                (try-eval expr)))
+            exprs
+            compilation-ctxs)
+      ;; If none of the rules are the issue, it is likely that the
+      ;; size of the code trying to be evaluated has exceeded the limit
+      ;; set by java.
+      (throw (ex-info (str "There was a failure while batch evaling the node expressions, " \newline
+                           "but wasn't present when evaling them individually. This likely indicates " \newline
+                           "that the method size exceeded the maximum set by the jvm, see the cause for the actual error.")
+                      {:compilation-ctxs compilation-ctxs}
+                      e)))))
+
+(defn- eval-prepared-exprs
+  "Evals the `prepared` expressions of one batch, each a map of `:node-expr-key`, `:expr`,
+   `:compilation-ctx`, `:cache-key` and `:dedupe-key`, and returns
+   `[node-expr-key [fn compilation-ctx]]` for each. Expressions with equal dedupe keys compile to
+   the same fn, so each dedupe key is eval'd once and its fn shared."
+  [expr-cache prepared]
+  (let [->dedupe-key :dedupe-key
+        distinct-prepared (->> prepared
+                               (group-by ->dedupe-key)
+                               vals
+                               (mapv first))
+        dedupe-key->fn (->> {:expr-cache expr-cache
+                             :exprs (mapv :expr distinct-prepared)
+                             :compilation-ctxs (mapv :compilation-ctx distinct-prepared)
+                             :cache-keys (mapv :cache-key distinct-prepared)}
+                            batch-eval-exprs
+                            (zipmap (mapv ->dedupe-key distinct-prepared)))]
+    (mapv (fn [{:keys [node-expr-key compilation-ctx] :as prepared-expr}]
+            [node-expr-key [(-> prepared-expr ->dedupe-key dedupe-key->fn) compilation-ctx]])
+          prepared)))
+
 (sc/defn compile-exprs :- schema/NodeFnLookup
   "Takes a map in the form produced by extract-exprs and evaluates the values(expressions) of the map in a batched manner.
    This allows the eval calls to be more effecient, rather than evaluating each expression on its own.
-   See #381 for more details."
+   See #381 for more details.
+
+   An expression found in the expression cache (the `:compiler-cache` option) under its key is not eval'd again.
+   The key comes from the `:expr-cache-key-fn` option when it is given, else from the `:hash-expr-fn` option as in
+   earlier versions, see `resolve-expr-keying`. With `:expr-cache-key-fn`, expressions with equal keys in one batch
+   are eval'd once, and an expression whose key is nil is neither looked up nor cached, and is eval'd on its own.
+
+   RHS expressions are eval'd in their production's namespace, every other expression in a namespace that refers
+   only `clojure.core`."
   [key->expr :- schema/NodeExprLookup
    options :- {sc/Keyword sc/Any}]
   (let [read-only? (:read-only? options false)
         expr-cache (resolve-cache (:compiler-cache options) default-compiler-cache)
         forms-per-eval (or (:forms-per-eval options)
                            forms-per-eval-default)
-        hash-expr-fn (or (:hash-expr-fn options)
-                         hash)
+        {:keys [->cache-key ->kept-ctx share-in-batch?]} (resolve-expr-keying options)
+        cacheable? (and expr-cache (not read-only?))
         prepare-expr (fn do-prepare-expr
-                       [[expr-key [expr compilation-ctx]]]
-                       (if read-only? ;;; read-only expressions cannot be cached and are replaced by a read-only-expr
-                         [:compiled [expr-key [read-only-expr compilation-ctx]]]
-                         (if expr-cache
-                           (let [cache-key [(hash-expr-fn expr)
-                                            (hash-expr-fn compilation-ctx)]
-                                 compilation-ctx (assoc compilation-ctx :cache-key cache-key)
-                                 compiled-handler (some-> compilation-ctx :compile-ctx :production :handler resolve)
-                                 compiled-expr (or compiled-handler
-                                                   (cache/lookup expr-cache cache-key))]
-                             (if compiled-expr
-                               [:compiled [expr-key [compiled-expr compilation-ctx]]]
-                               [:prepared [expr-key [expr compilation-ctx]]]))
-                           [:prepared [expr-key [expr compilation-ctx]]])))
-        batching-try-eval (fn do-compile-exprs
-                            [exprs compilation-ctxs]
-                            ;; Try to evaluate all of the expressions as a batch. If they fail the batch eval then we
-                            ;; try them one by one with their compilation context, this is slow but we were going to fail
-                            ;; anyway.
-                            (try
-                              (mapv
-                               (fn do-cache-expr
-                                 [compiled-expr compilation-ctx]
-                                 (when-let [cache-key (:cache-key compilation-ctx)]
-                                   (cache/miss expr-cache cache-key compiled-expr))
-                                 [compiled-expr compilation-ctx])
-                               (eval exprs) compilation-ctxs)
-                              (catch Exception e
-                                ;; Using mapv here rather than map to avoid laziness, otherwise compilation failure might
-                                ;; fall into the throw below for the wrong reason.
-                                (mapv (fn [expr compilation-ctx]
-                                        (with-bindings
-                                          {#'*compile-ctx* (:compile-ctx compilation-ctx)
-                                           #'*file* (:file compilation-ctx *file*)}
-                                          (try-eval expr)))
-                                      exprs
-                                      compilation-ctxs)
-                                ;; If none of the rules are the issue, it is likely that the
-                                ;; size of the code trying to be evaluated has exceeded the limit
-                                ;; set by java.
-                                (throw (ex-info (str "There was a failure while batch evaling the node expressions, " \newline
-                                                     "but wasn't present when evaling them individually. This likely indicates " \newline
-                                                     "that the method size exceeded the maximum set by the jvm, see the cause for the actual error.")
-                                                {:compilation-ctxs compilation-ctxs}
-                                                e)))))]
+                       [[node-expr-key [expr compilation-ctx]]]
+                       (let [cache-key (when cacheable?
+                                         (->cache-key (second node-expr-key) expr compilation-ctx))
+                             compilation-ctx (->kept-ctx compilation-ctx cache-key)
+                             compiled-expr (cond
+                                             ;; read-only expressions cannot be cached and are replaced by a read-only-expr
+                                             read-only? read-only-expr
+                                             cacheable? (or (some-> compilation-ctx :compile-ctx :production :handler resolve)
+                                                            (some->> cache-key (cache/lookup expr-cache))))]
+                         (if compiled-expr
+                           [:compiled [node-expr-key [compiled-expr compilation-ctx]]]
+                           [:prepared {:node-expr-key node-expr-key
+                                       :expr expr
+                                       :compilation-ctx compilation-ctx
+                                       :cache-key cache-key
+                                       :dedupe-key (if (and share-in-batch? cache-key)
+                                                     cache-key
+                                                     node-expr-key)}])))]
     (into (hf/hash-map)
           cat
           ;; Grouping by ns, most expressions will not have a defined ns, only expressions from production nodes.
@@ -1619,20 +1696,16 @@
                 ;; Partitioning the number of forms to be evaluated, Java has a limit to the size of methods if we were
                 ;; evaluate all expressions at once it would likely exceed this limit and throw an exception.
                 expr-batch (partition-all forms-per-eval ns-expr-group) ;;;; [<node-expr-keys> [<expr> <ctx>]]
-                :let [grouped-exprs (->> (mapv prepare-expr expr-batch)
-                                         (group-by first))
-                      prepared-exprs (map second (:prepared grouped-exprs))
-                      node-expr-keys (mapv first prepared-exprs)
-                      exprs (mapv (comp first second) prepared-exprs)
-                      compilation-ctxs (mapv (comp second second) prepared-exprs)
-                      prev-compiled-exprs (map second (:compiled grouped-exprs))
-                      next-compiled-exprs (mapv vector node-expr-keys
-                                                (with-bindings (if (and nspace
-                                                                        (not read-only?))
-                                                                 {#'*ns* (the-ns nspace)}
-                                                                 {})
-                                                  (batching-try-eval exprs compilation-ctxs)))]]
-            (concat prev-compiled-exprs next-compiled-exprs)))))
+                :let [{:keys [compiled prepared]} (group-by first (mapv prepare-expr expr-batch))
+                      next-compiled-exprs (with-bindings (if read-only?
+                                                           {}
+                                                           {#'*ns* (if nspace
+                                                                     (the-ns nspace)
+                                                                     lhs-eval-ns)})
+                                            (->> prepared
+                                                 (mapv second)
+                                                 (eval-prepared-exprs expr-cache)))]]
+            (concat (map second compiled) next-compiled-exprs)))))
 
 (defn safe-get
   "A helper function for retrieving a given key from the provided map. If the key doesn't exist within the map this

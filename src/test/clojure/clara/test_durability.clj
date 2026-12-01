@@ -2,6 +2,7 @@
   (:require [clara.rules :refer :all]
             [clara.rules.dsl :as dsl]
             [clara.rules.engine :as eng]
+            [clara.rules.memory :as mem]
             [clara.rules.durability :as d]
             [clara.rules.durability.fressian :as df]
             [clara.durability-rules :as dr]
@@ -506,3 +507,43 @@
                       {:type  Long
                        :constraints ['(== this clara.test-durability/test-compilation-ctx-var)]})
                   (tu/get-all-ex-data e)))))))
+
+(defn- split-serde
+  "Serializes the rulebase and the working memory of `s` separately, then restores the session
+   from the two, as a caller that stores one rulebase for many sessions does."
+  [s opts]
+  (let [holder (atom nil)
+        mem-serializer (->LocalMemorySerializer holder)]
+    (with-open [rb-out (ByteArrayOutputStream.)
+                mem-out (ByteArrayOutputStream.)]
+      (d/serialize-rulebase s (df/create-session-serializer rb-out))
+      (d/serialize-session-state s (df/create-session-serializer mem-out) mem-serializer)
+      (with-open [rb-in (ByteArrayInputStream. (.toByteArray rb-out))
+                  mem-in (ByteArrayInputStream. (.toByteArray mem-out))]
+        (let [rulebase (d/deserialize-rulebase (df/create-session-serializer rb-in) opts)]
+          (d/deserialize-session-state (df/create-session-serializer mem-in)
+                                       mem-serializer
+                                       (assoc opts :base-rulebase rulebase)))))))
+
+(deftest test-restore-unfired-pending-activation
+  ;; A rule whose first condition is an accumulator activates when the session is created, so
+  ;; working memory holds that activation, and its ProductionNode, before anything is fired.
+  (let [opts {:fact-type-fn :type}
+        root-accum {:name "root-accum"
+                    :ns-name (ns-name *ns*)
+                    :lhs [{:accumulator `(acc/sum :v)
+                           :from {:type :in/x :constraints []}
+                           :result-binding :?t}]
+                    :rhs `(insert! {:type :out :v ~'?t})}
+        out-query {:name "out-query"
+                   :lhs [{:type :out :constraints [] :fact-binding :?out}]
+                   :params #{}}
+        session (com/mk-session [[root-accum out-query] :fact-type-fn :type :cache false])
+        restored (split-serde session opts)
+        activation-node (-> restored eng/components :memory mem/get-activations first :node)]
+    (testing "the activation's node is the restored rulebase's own node"
+      (is (identical? activation-node
+                      (-> restored eng/components :rulebase :id-to-node (get (:id activation-node))))))
+    (testing "the restored activation fires"
+      (is (= [{:?out {:type :out :v 0}}]
+             (-> restored fire-rules (query "out-query")))))))

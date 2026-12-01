@@ -19,3 +19,4 @@ figwheel_server.log
 .lsp
 .cpcache
 node_modules/*
+.nrepl-port
