@@ -2009,11 +2009,6 @@
       (comp (partial apply set/union) (juxt ancestors-fn hierarchy-fn))
       (or ancestors-fn hierarchy-fn ancestors))))
 
-(defn- build-query-node-entry
-  [{:keys [query] :as node}]
-  (cond-> [[query node]]
-    (:name query) (conj [(:name query) node])))
-
 (sc/defn build-network :- Rulebase
   "Constructs the network from compiled beta tree and condition functions."
   [id-to-node :- schema/MutableLongHashMap
