@@ -6,7 +6,7 @@ This is a history of changes to gateless/clara-rules.
 * A fn is matched by the condition data that its expression is built from. Rules built at runtime still use `eval`. A complex negation still uses `eval` for its generated condition.
 * Deserialization of a rulebase uses the precompiled LHS and RHS fns when the rule namespaces are on the classpath. It loads those namespaces when needed. Otherwise it uses `eval`, as before.
 * The serialized expression data now holds the `:handler` var symbol and the `:expr-key` of each precompiled expression. A rulebase serialized by an earlier version still deserializes with `eval`.
-* Fix deserialization with `:compiler-cache false` when an expression still needs `eval`. Before, a `:cache-key` stored in the serialized data made it throw a `ClassCastException`.
+* Correctly disable compiler expr cache when `:compiler-cache` is `false`, previously it would instead use the default cache, and would throw a ClassCastException during deserialization.
 * `query` looks up a query map by its `:lhs`, `:env`, `:name`, `:params`, `:doc` and `:props`, as before. It looks up a query name by that name.
 * The `:handler` key does not affect the query lookup. A query var still works with a rulebase serialized by an earlier version.
 * A `defquery` with params that its LHS does not bind now fails at load time.
