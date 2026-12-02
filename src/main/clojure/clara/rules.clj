@@ -305,7 +305,7 @@
     `(defn ~name-with-meta
        ([]
         (assoc ~rule :handler '~handler-name))
-       ([~@(take 1 rule-args)]
+       ([~'?__token__]
         (~rule-name ~'?__token__ {}))
        ([~@rule-args]
         ~@rule-body))))
