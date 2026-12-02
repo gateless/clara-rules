@@ -510,12 +510,7 @@
 (deftest test-deserialize-uses-precompiled-fns
   (let [s (mk-session 'clara.durability-rules :cache false :compiler-cache false)
         restored-rb (rb-serde s {:compiler-cache false})
-        rule-vars (->> (ns-interns 'clara.durability-rules) vals (filter (comp :rule meta)) set)
-        precompiled (->> (ns-interns 'clara.durability-rules) vals (mapcat (comp vals :clara.rules/exprs meta)) set)]
-    (testing "each LHS fn is a precompiled fn, with the compiler cache disabled"
-      (doseq [[[_ expr-node-type :as node-key] [f]] (:node-expr-fn-lookup restored-rb)
-              :when (not= :action-expr expr-node-type)]
-        (is (contains? precompiled f) (str node-key " was not precompiled"))))
+        rule-vars (->> (ns-interns 'clara.durability-rules) vals (filter (comp :rule meta)) set)]
     (testing "each RHS fn of a production node is its rule var"
       (doseq [[[id expr-node-type :as node-key] [f]] (:node-expr-fn-lookup restored-rb)
               :when (and (= :action-expr expr-node-type)
@@ -539,19 +534,3 @@
                  (fire-rules)
                  (query cold-query)))))))
 
-(deftest test-query-lookup-after-deserialization
-  (let [restored (d/assemble-restored-session (rb-serde (mk-session 'clara.durability-rules) nil) {})
-        {:keys [fired-session]} (session-test restored)
-        expected (query fired-session dr/cold-temp)]
-    (testing "a query map is found when only keys outside the query map keys differ"
-      (is (seq expected))
-      (is (= expected (query fired-session (assoc dr/cold-temp :extra true))))
-      (is (= expected (query fired-session (dissoc dr/cold-temp :handler)))))
-    (testing "a query map with a different :doc is not found"
-      (is (thrown-with-msg? IllegalArgumentException #"is invalid or not included in the rule base"
-                            (query fired-session (assoc dr/cold-temp :doc "a different doc")))))
-    (testing "a named query is found by its name"
-      (is (= expected (query fired-session (:name dr/cold-temp)))))
-    (testing "a named query map with a different :lhs is not found by its name"
-      (is (thrown-with-msg? IllegalArgumentException #"is invalid or not included in the rule base"
-                            (query fired-session (assoc dr/cold-temp :lhs (:lhs dr/hot-temp))))))))

@@ -3,7 +3,6 @@
    This is the Clara rules compiler, translating raw data structures into compiled versions and functions.
    Most users should use only the clara.rules namespace."
   (:require [clara.rules.engine :as eng]
-            [clara.rules.accumulators] ;;; for exists
             [clara.rules.schema :as schema]
             [clara.rules.platform :refer [jeq-wrap] :as platform]
             [clojure.core.cache.wrapped :as cache]
@@ -1370,32 +1369,6 @@
    node-id :- sc/Int]
   (= #{0} (get backward-edges node-id)))
 
-(defn- env-keys
-  "Only the env keys change an LHS form. The values are symbols at macro time and runtime values in a session."
-  [env]
-  (set (keys env)))
-
-(defn- expr-key
-  "Returns an :expr-key made of the given condition data.
-   Each Class becomes its name symbol. A serialized key then reads back before the fact classes are loaded."
-  [& parts]
-  (walk/postwalk (fn safe-key
-                   [x]
-                   (if (class? x)
-                     (symbol (.getName ^Class x))
-                     x))
-                 (vec parts)))
-
-(defn- join-filter-lhs-expr-key
-  "Returns the :expr-key of a join filter, made of the inputs that compile-join-filter reads."
-  [node-type beta-node]
-  (expr-key :join-filter-expr
-            node-type
-            (:join-filter-expressions beta-node)
-            (:join-filter-join-bindings beta-node)
-            (:new-bindings beta-node)
-            (env-keys (:env beta-node))))
-
 (sc/defn extract-exprs :- schema/NodeExprLookup
   "Walks the Alpha and Beta graphs and extracts the expressions that will be used in the construction of the final network.
    The extracted expressions are stored by their key, [<node-id> <field-key>], this allows for the function to be retrieved
@@ -1430,8 +1403,7 @@
                                             (select-keys cmeta [:line :file]))
                                           id
                                           :alpha-expr
-                                          {:expr-key (expr-key :alpha-expr condition (env-keys env))
-                                           :file (or (:file cmeta) *file*)
+                                          {:file (or (:file cmeta) *file*)
                                            :compile-ctx {:condition condition
                                                          :env env
                                                          :msg "compiling alpha node"}})))
@@ -1486,8 +1458,7 @@
                                                                   (:env beta-node))
                                              id
                                              :join-filter-expr
-                                             {:expr-key (join-filter-lhs-expr-key "ExpressionJoinNode" beta-node)
-                                              :compile-ctx {:condition condition
+                                             {:compile-ctx {:condition condition
                                                             :join-filter-expressions (:join-filter-expressions beta-node)
                                                             :env (:env beta-node)
                                                             :msg "compiling expression join node"}}))
@@ -1501,8 +1472,7 @@
                                                                       (:env beta-node))
                                                  id
                                                  :join-filter-expr
-                                                 {:expr-key (join-filter-lhs-expr-key "NegationWithJoinFilterNode" beta-node)
-                                                  :compile-ctx {:condition condition
+                                                 {:compile-ctx {:condition condition
                                                                 :join-filter-expressions (:join-filter-expressions beta-node)
                                                                 :env (:env beta-node)
                                                                 :msg "compiling negation with join filter node"}})
@@ -1511,8 +1481,7 @@
                                            (compile-test id (:constraints condition) (:env beta-node))
                                            id
                                            :test-expr
-                                           {:expr-key (expr-key :test-expr (:constraints condition) (env-keys (:env beta-node)))
-                                            :compile-ctx {:condition condition
+                                           {:compile-ctx {:condition condition
                                                           :env (:env beta-node)
                                                           :msg "compiling test node"}})
                         :accumulator (cond-> (let [node-type (if (:join-filter-expressions beta-node)
@@ -1525,11 +1494,7 @@
                                                                            (:env beta-node))
                                                             id
                                                             :accum-expr
-                                                            {:expr-key (expr-key :accum-expr
-                                                                                 node-type
-                                                                                 (:accumulator beta-node)
-                                                                                 (env-keys (:env beta-node)))
-                                                             :compile-ctx {:condition condition
+                                                            {:compile-ctx {:condition condition
                                                                            :accumulator (:accumulator beta-node)
                                                                            :env (:env beta-node)
                                                                            :msg "compiling accumulator"}}))
@@ -1543,8 +1508,7 @@
                                                                          (:env beta-node))
                                                     id
                                                     :join-filter-expr
-                                                    {:expr-key (join-filter-lhs-expr-key "AccumulateWithJoinFilterNode" beta-node)
-                                                     :compile-ctx {:condition condition
+                                                    {:compile-ctx {:condition condition
                                                                    :join-filter-expressions (:join-filter-expressions beta-node)
                                                                    :env (:env beta-node)
                                                                    :msg "compiling accumulate with join filter node"}}))
@@ -1559,13 +1523,10 @@
     (persistent! id->expr)))
 
 (defn- resolve-precompiled
-  "Returns the precompiled fn of an expression, or nil when it is not available.
-   The rule or query var holds the fns. requiring-resolve loads its namespace from the classpath when needed."
-  [expr-type handler expr-key]
-  (when-let [v (try (requiring-resolve handler) (catch Exception _ nil))]
-    (if (= :action-expr expr-type)
-      v
-      (get (:clara.rules/exprs (meta v)) expr-key))))
+  "Returns the rule var that holds the precompiled RHS fn, or nil when it is not available.
+   requiring-resolve loads its namespace from the classpath when needed."
+  [handler]
+  (try (requiring-resolve handler) (catch Exception _ nil)))
 
 (def forms-per-eval-default
   "The default max number of forms that will be evaluated together as a single batch.
@@ -1610,17 +1571,15 @@
                            forms-per-eval-default)
         hash-expr-fn (or (:hash-expr-fn options)
                          hash)
-        lhs-handlers (::lhs-handlers options {})
         prepare-expr (fn do-prepare-expr
                        [[expr-node-type [expr compilation-ctx]]]
                        (if read-only? ;;; read-only expressions cannot be cached and are replaced by a read-only-expr
                          [:compiled [expr-node-type [read-only-expr compilation-ctx]]]
                          (let [;; A deserialized ctx holds :handler. In mk-session it comes from the production.
                                handler (or (:handler compilation-ctx)
-                                           (some-> compilation-ctx :compile-ctx :production :handler)
-                                           (get lhs-handlers (:expr-key compilation-ctx)))
+                                           (some-> compilation-ctx :compile-ctx :production :handler))
                                precompiled (when handler
-                                             (resolve-precompiled (nth expr-node-type 1) handler (:expr-key compilation-ctx)))]
+                                             (resolve-precompiled handler))]
                            (cond
                              ;; :handler stays in the ctx, so serialization keeps the pointer to the precompiled fn.
                              precompiled
@@ -1928,21 +1887,6 @@
                 :beta-children (distinct node-ids)}
          (seq env) (assoc :env env))))))
 
-(defn build-lhs-exprs
-  "Returns a map of :expr-key to LHS fn form for one production, as extract-exprs builds them for a session.
-   defrule and defquery compile these forms at load time.
-   mk-session finds the compiled fns by that key, which is made of condition data."
-  [production]
-  (let [id-counter (atom 0)
-        create-id-fn (fn [] (swap! id-counter inc))
-        beta-graph (to-beta-graph #{production} create-id-fn)
-        alpha-graph (to-alpha-graph beta-graph create-id-fn)]
-    (into {}
-          (keep (fn [[[_ expr-node-type] [expr ctx]]]
-                  (when-not (= :action-expr expr-node-type)
-                    [(:expr-key ctx) expr])))
-          (extract-exprs beta-graph alpha-graph))))
-
 (sc/defn compile-alpha-nodes :- [{:id sc/Int
                                   :type sc/Any
                                   :alpha-fn schema/Function
@@ -2065,6 +2009,11 @@
       (comp (partial apply set/union) (juxt ancestors-fn hierarchy-fn))
       (or ancestors-fn hierarchy-fn ancestors))))
 
+(defn- build-query-node-entry
+  [{:keys [query] :as node}]
+  (cond-> [[query node]]
+    (:name query) (conj [(:name query) node])))
+
 (sc/defn build-network :- Rulebase
   "Constructs the network from compiled beta tree and condition functions."
   [id-to-node :- schema/MutableLongHashMap
@@ -2082,18 +2031,13 @@
                                :when (= ProductionNode (type node))]
                            node)
 
-        query-nodes (for [node beta-nodes
-                          :when (= QueryNode (type node))]
-                      node)
-
-        query-map (->> (for [query-node query-nodes
-                             :let [{:keys [query]} query-node
-                                   query-map-key (select-keys query eng/query-map-keys)
-                                   query-name-key (:name query)]]
-                         ;; Queries can be looked up by reference or by name;
-                         (cond-> [[query-map-key query-node]]
-                           query-name-key (conj [query-name-key query-node])))
-                       (into (hf/hash-map) cat))
+        query-nodes (->> (for [node beta-nodes
+                               :when (= QueryNode (type node))
+                               :let [query-map (:query node)
+                                     query-name (:name query-map)]]
+                           (cond-> [[query-map node]]
+                             query-name (conj [query-name node])))
+                         (into (hf/hash-map) cat))
         alpha-map (hf/mut-map)]
     ;; Merge the alpha nodes into a multi-map
     (doseq [{:keys [id type alpha-fn children env]} alpha-fns
@@ -2114,7 +2058,7 @@
         :beta-roots beta-roots
         :productions productions
         :production-nodes production-nodes
-        :query-nodes query-map
+        :query-nodes query-nodes
         :id-to-node (hf/persistent! id-to-node)
         :activation-group-sort-fn activation-group-sort-fn
         :activation-group-fn activation-group-fn
@@ -2161,15 +2105,7 @@
 
         ;; Extract the expressions from the graphs and evaluate them in a batch manner.
         ;; This is a performance optimization, see Issue 381 for more information.
-        ;; defrule and defquery store their compiled LHS fns on the var, keyed by condition data.
-        ;; This maps each key to the var symbol. Equal keys from different productions collapse to one entry here.
-        lhs-handlers (into {} (mapcat (fn get-handlers
-                                        [{:keys [handler]}]
-                                        (for [expr-key (some-> handler resolve meta :clara.rules/exprs keys)]
-                                          [expr-key handler])))
-                           productions)
-        exprs (compile-exprs (extract-exprs beta-graph alpha-graph)
-                             (assoc options ::lhs-handlers lhs-handlers))
+        exprs (compile-exprs (extract-exprs beta-graph alpha-graph) options)
 
         ;; If we have made it to this point, it means that we have succeeded in compiling all expressions
         ;; thus we can free the :compile-ctx used for troubleshooting compilation failures.
