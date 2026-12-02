@@ -1,6 +1,6 @@
 This is a history of changes to gateless/clara-rules.
 
-# 1.8.0
+# 1.7.2
 * Deserialization of a rulebase uses the precompiled RHS fns when the rule namespaces are on the classpath. It loads those namespaces when needed. Otherwise it uses `eval`, as before.
 * The serialized expression data now holds the `:handler` var symbol of each precompiled RHS. A rulebase serialized by an earlier version still deserializes with `eval`.
 * Correctly disable compiler expr cache when `:compiler-cache` is `false`, previously it would instead use the default cache, and would throw a ClassCastException during deserialization.
