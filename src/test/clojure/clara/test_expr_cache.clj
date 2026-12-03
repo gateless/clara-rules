@@ -10,7 +10,7 @@
            [java.io ByteArrayInputStream ByteArrayOutputStream]))
 
 (defn- ->form-key
-  "An `:expr-cache-key-fn` for these tests: the expression's kind, form and RHS namespace name,
+  "An `:expr-sharing-key-fn` for these tests: the expression's kind, form and RHS namespace name,
   compared by `=`. A real key fn must also tell apart forms that `=` equates but that compile
   differently, such as `[a b]` and `(a b)`."
   [{:keys [expr-kind expr ns-name]}]
@@ -115,11 +115,11 @@
                                  :fact-type-fn :type
                                  :cache false
                                  :compiler-cache expr-cache
-                                 :expr-cache-key-fn ->form-key])
+                                 :expr-sharing-key-fn ->form-key])
         cached-before-restore (count @expr-cache)
         restored (rulebase-serde session {:fact-type-fn :type
                                           :compiler-cache expr-cache
-                                          :expr-cache-key-fn ->form-key})]
+                                          :expr-sharing-key-fn ->form-key})]
     (testing "a restore evals nothing the build evaled"
       (is (= cached-before-restore (count @expr-cache))))
     (testing "the restored rulebase holds the built fns"
@@ -135,7 +135,7 @@
                                     :compiler-cache (cache/basic-cache-factory {})])
         restored (rulebase-serde hash-keyed {:fact-type-fn :type
                                              :compiler-cache (cache/basic-cache-factory {})
-                                             :expr-cache-key-fn ->form-key})]
+                                             :expr-sharing-key-fn ->form-key})]
     (testing "a rulebase built without a key fn stores each expression's key"
       (is (every? some? (get-stored-cache-keys (get-node-expr-fn-lookup hash-keyed)))))
     (testing "restored with a key fn, its compilation-ctxs drop it"
@@ -146,7 +146,7 @@
                                  :fact-type-fn :type
                                  :cache false
                                  :compiler-cache (cache/basic-cache-factory {})
-                                 :expr-cache-key-fn ->form-key])]
+                                 :expr-sharing-key-fn ->form-key])]
     (is (identical? (get (get-rhs-fns-by-rule session) "rule-a")
                     (get (get-rhs-fns-by-rule session) "rule-b")))
     (is (= #{{:?out {:type :out :v 2}} {:?out {:type :out :v 3}}}
@@ -159,11 +159,11 @@
                                  :fact-type-fn :type
                                  :cache false
                                  :compiler-cache (cache/basic-cache-factory {})
-                                 :expr-cache-key-fn ->form-key])]
+                                 :expr-sharing-key-fn ->form-key])]
     (is (not (identical? (get (get-rhs-fns-by-rule session) "rule-a")
                          (get (get-rhs-fns-by-rule session) "rule-b"))))))
 
-(deftest test-expr-cache-key-fn-option
+(deftest test-expr-sharing-key-fn-option
   (let [calls (atom [])
         expr-cache (cache/basic-cache-factory {})]
     (com/mk-session [[rule-a out-query]
@@ -171,9 +171,9 @@
                      :cache false
                      :compiler-cache expr-cache
                      :hash-expr-fn (constantly 0)
-                     :expr-cache-key-fn (fn [key-input]
-                                          (swap! calls conj key-input)
-                                          (->form-key key-input))])
+                     :expr-sharing-key-fn (fn [key-input]
+                                            (swap! calls conj key-input)
+                                            (->form-key key-input))])
     (testing "called once per expression with its kind, form, and the namespace name of an RHS"
       (is (= #{#{:expr-kind :expr} #{:expr-kind :expr :ns-name}}
              (into #{} (map (comp set keys)) @calls)))
@@ -191,7 +191,7 @@
                                  :fact-type-fn :type
                                  :cache false
                                  :compiler-cache expr-cache
-                                 :expr-cache-key-fn (constantly nil)])]
+                                 :expr-sharing-key-fn (constantly nil)])]
     (is (empty? @expr-cache))
     (testing "an expression without a key shares no fn"
       (is (not (identical? (get (get-rhs-fns-by-rule session) "rule-a")

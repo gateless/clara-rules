@@ -1561,13 +1561,13 @@
       (refer 'clojure.core))
     lhs-ns))
 
-(defn- build-key-fn-cache-key
-  "Returns an expression's cache key from the `:expr-cache-key-fn` option `expr-cache-key-fn`, given
-   `{:expr-kind :expr :ns-name}`, `:ns-name` for an RHS only."
-  [expr-cache-key-fn expr-kind expr {:keys [ns]}]
-  (expr-cache-key-fn (cond-> {:expr-kind expr-kind
-                              :expr expr}
-                       ns (assoc :ns-name ns))))
+(defn- build-sharing-cache-key
+  "Returns an expression's cache key from `expr-sharing-key-fn`, the `:expr-sharing-key-fn` option,
+   given `{:expr-kind :expr :ns-name}`, `:ns-name` for an RHS only."
+  [expr-sharing-key-fn expr-kind expr {:keys [ns]}]
+  (expr-sharing-key-fn (cond-> {:expr-kind expr-kind
+                                :expr expr}
+                         ns (assoc :ns-name ns))))
 
 (defn- build-hash-cache-key
   "Returns an expression's cache key from the `:hash-expr-fn` option `hash-expr-fn`, as in earlier
@@ -1576,7 +1576,7 @@
   [(hash-expr-fn expr) (hash-expr-fn compilation-ctx)])
 
 (defn- drop-cache-key
-  "Returns `compilation-ctx` without a `:cache-key`. A key from the `:expr-cache-key-fn` option is
+  "Returns `compilation-ctx` without a `:cache-key`. A key from the `:expr-sharing-key-fn` option is
    computed again from the form on every compile, so a stored copy is never read; it would only
    be serialized with each rulebase, and go stale when the key fn changes. This also drops the
    `:cache-key` that a rulebase compiled without the option holds."
@@ -1595,13 +1595,13 @@
    * `:compilation-ctx-fn` - a fn of a compilation-ctx and that key that returns the ctx kept with
      the compiled fn.
 
-   With the `:expr-cache-key-fn` option, the key is what that fn returns, and the ctx holds no
+   With the `:expr-sharing-key-fn` option, the key is what that fn returns, and the ctx holds no
    `:cache-key`, see `drop-cache-key`. Without it, expressions are keyed as in earlier versions, by
    the `:hash-expr-fn` option, `hash` by default, and the ctx holds the key as `:cache-key`."
-  [{:keys [expr-cache-key-fn hash-expr-fn]
+  [{:keys [expr-sharing-key-fn hash-expr-fn]
     :or {hash-expr-fn hash}}]
-  (if expr-cache-key-fn
-    {:cache-key-fn (partial build-key-fn-cache-key expr-cache-key-fn)
+  (if expr-sharing-key-fn
+    {:cache-key-fn (partial build-sharing-cache-key expr-sharing-key-fn)
      :compilation-ctx-fn drop-cache-key}
     {:cache-key-fn (partial build-hash-cache-key hash-expr-fn)
      :compilation-ctx-fn store-cache-key}))
@@ -1690,9 +1690,9 @@
    See #381 for more details.
 
    An expression found in the expression cache (the `:compiler-cache` option) under its key is not eval'd again.
-   The key comes from the `:expr-cache-key-fn` option when it is given, else from the `:hash-expr-fn` option as in
+   The key comes from the `:expr-sharing-key-fn` option when it is given, else from the `:hash-expr-fn` option as in
    earlier versions, see `->expr-cache-fns`. Expressions with equal keys share one compiled fn, whichever batches
-   they are in. With `:expr-cache-key-fn`, an expression whose key is nil is neither looked up nor cached, and is
+   they are in. With `:expr-sharing-key-fn`, an expression whose key is nil is neither looked up nor cached, and is
    eval'd on its own.
 
    RHS expressions are eval'd in their production's namespace, every other expression in a namespace that refers

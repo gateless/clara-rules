@@ -613,7 +613,7 @@
    * :compiler-cache, indicating wether the expression compilation can be cached, effectively memoizing eval expr,
      valid values are true, false, or a wrapped CacheProtocol.
 
-   * :expr-cache-key-fn - The key a compiled expression is cached under, as documented at clara.rules/mk-session.
+   * :expr-sharing-key-fn - The key a compiled expression is cached under, as documented at clara.rules/mk-session.
      An expression whose key the expression cache already holds, e.g. from another rulebase built or deserialized
      earlier in this process with the same :compiler-cache, reuses that compiled fn rather than being eval'd again.
      The :cache-key that each compilation context of a rulebase compiled without the option holds is dropped.
