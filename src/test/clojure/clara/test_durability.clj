@@ -525,6 +525,16 @@
                                        mem-serializer
                                        (assoc opts :base-rulebase rulebase)))))))
 
+(defn- with-rulebase-serde
+  "Serializes `s` with its rulebase in one stream, then restores the session from it."
+  [s opts]
+  (let [holder (atom nil)
+        mem-serializer (->LocalMemorySerializer holder)]
+    (with-open [out (ByteArrayOutputStream.)]
+      (d/serialize-session-state s (df/create-session-serializer out) mem-serializer {:with-rulebase? true})
+      (with-open [in (ByteArrayInputStream. (.toByteArray out))]
+        (d/deserialize-session-state (df/create-session-serializer in) mem-serializer opts)))))
+
 (deftest test-restore-unfired-pending-activation
   ;; A rule whose first condition is an accumulator activates when the session is created, so
   ;; working memory holds that activation, and its ProductionNode, before anything is fired.
@@ -538,12 +548,15 @@
         out-query {:name "out-query"
                    :lhs [{:type :out :constraints [] :fact-binding :?out}]
                    :params #{}}
-        session (com/mk-session [[root-accum out-query] :fact-type-fn :type :cache false])
-        restored (split-serde session opts)
-        activation-node (-> restored eng/components :memory mem/get-activations first :node)]
-    (testing "the activation's node is the restored rulebase's own node"
-      (is (identical? activation-node
-                      (-> restored eng/components :rulebase :id-to-node (get (:id activation-node))))))
-    (testing "the restored activation fires"
-      (is (= [{:?out {:type :out :v 0}}]
-             (-> restored fire-rules (query "out-query")))))))
+        session (com/mk-session [[root-accum out-query] :fact-type-fn :type :cache false])]
+    (doseq [[layout serde] [["memory and rulebase in separate streams" split-serde]
+                            ["memory and rulebase in one stream" with-rulebase-serde]]
+            :let [restored (serde session opts)
+                  activation-node (-> restored eng/components :memory mem/get-activations first :node)]]
+      (testing layout
+        (testing "the activation's node is the restored rulebase's own node"
+          (is (identical? activation-node
+                          (-> restored eng/components :rulebase :id-to-node (get (:id activation-node))))))
+        (testing "the restored activation fires"
+          (is (= [{:?out {:type :out :v 0}}]
+                 (-> restored fire-rules (query "out-query")))))))))

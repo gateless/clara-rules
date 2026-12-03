@@ -224,11 +224,13 @@
   * :compiler-cache, indicating wether the expression compilation can be cached, effectively memoizing eval expr,
   valid values are true, false, or a wrapped CacheProtocol.
   Defaults to true. Callers may wish to set this to false when needing to dynamically reload rules.
-  * :expr-cache-key-fn, a function returning the key a compiled expression is cached under. It receives a map of
-  :expr-kind (eg. :alpha-expr or :action-expr), :expr (the form), and, for an RHS, :ns (the namespace it is eval'd in),
-  and returns any object whose equals and hashCode decide which expressions share a compiled fn, or nil to compile
-  the expression uncached. Expressions with equal keys share one compiled fn, and the key is not stored in the
-  expression's compilation context. Without it, expressions are keyed by :hash-expr-fn.
+  * :expr-cache-key-fn, a function returning the key a compiled expression is cached under in the expression cache
+  (see :compiler-cache). It receives a map of :expr-kind (eg. :alpha-expr or :action-expr), :expr (the form), and,
+  for an RHS, :ns-name (the symbol naming the namespace the RHS is eval'd in). It returns the key, or nil to compile
+  the expression uncached. Expressions whose keys the cache finds equal share one compiled fn: the default cache
+  compares keys with Java equals and hashCode, and expressions in one batch share when their keys are =, so use keys
+  that compare the same under both, such as maps of keywords, symbols and strings. Without it, expressions are
+  keyed by :hash-expr-fn.
   * :hash-expr-fn, a function used to hash the productions and options into the session cache key (see :cache), and,
   without :expr-cache-key-fn, each expression and its compilation context into its expression cache key.
   Defaults to hash.

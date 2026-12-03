@@ -143,9 +143,15 @@
        add-fn (add-fn)))))
 
 (defn- resolve-read-node
-  "Returns the node already cached under the id of `node`, or caches and returns `node`.
-   A working-memory read seeds the cache from its rulebase, so a node that memory holds in
-   full resolves to the rulebase's own instance."
+  "Returns the node cached under the id of `node`, a node just read in full, or caches `node` and
+   returns it when none is.
+
+   A node is written in full the first time a stream references it, and by its id after that. A
+   rulebase stream writes each of its nodes in full. Working memory references nodes too, e.g. the
+   `ProductionNode` of a pending activation; when it is written in a stream of its own, without its
+   rulebase before it, the first reference to each node writes that node in full. Reading such
+   memory seeds the cache with its rulebase's nodes, so a node read in full there resolves to the
+   rulebase's own instance rather than a copy."
   [node]
   (or (d/node-id->node (:id node))
       (d/cache-node node)))
@@ -636,8 +642,10 @@
           rulebase
           (let [memory (binding [d/*clj-struct-holder* record-holder
                                  d/*mem-facts* mem-facts
-                                 ;; Memory written without its rulebase holds in full each node it
-                                 ;; references, e.g. the ProductionNode of a pending activation.
+                                 ;; Memory references nodes, e.g. the ProductionNode of a pending
+                                 ;; activation: by id when the rulebase was written earlier in this
+                                 ;; stream, in full when it was not (see `resolve-read-node`). Both
+                                 ;; resolve to the rulebase's own node.
                                  d/*node-id->node-cache* (atom (:id-to-node rulebase))
                                  d/*node-fn-cache* (:node-expr-fn-lookup rulebase)]
                          ;; internal memory contains facts provided by mem-facts

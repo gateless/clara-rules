@@ -10,11 +10,11 @@
            [java.io ByteArrayInputStream ByteArrayOutputStream]))
 
 (defn- ->form-key
-  "An `:expr-cache-key-fn` for these tests: the expression's kind, form and RHS namespace, compared
-  by `=`. A real key fn must also tell apart forms that `=` equates but that compile differently,
-  such as `[a b]` and `(a b)`."
-  [{:keys [expr-kind expr ns]}]
-  [expr-kind expr ns])
+  "An `:expr-cache-key-fn` for these tests: the expression's kind, form and RHS namespace name,
+  compared by `=`. A real key fn must also tell apart forms that `=` equates but that compile
+  differently, such as `[a b]` and `(a b)`."
+  [{:keys [expr-kind expr ns-name]}]
+  [expr-kind expr ns-name])
 
 (def ^:private rule-a
   {:name "rule-a"
@@ -86,6 +86,29 @@
     (is (= #{{:?out {:type :out :v 2}}}
            (fire-out-query session {:type :in/a :v 1})))))
 
+(deftest test-equal-hash-keys-in-one-batch-share-a-fn
+  ;; The same test condition after different first conditions makes two test nodes, whose
+  ;; expressions and compilation-ctxs are equal, so their hash keys are too.
+  (let [->rule (fn [rule-name fact-type]
+                 {:name rule-name
+                  :ns-name (ns-name *ns*)
+                  :lhs [{:type fact-type
+                         :constraints '[(= ?v v)]
+                         :args '[{:keys [v]}]}
+                        {:constraints '[(pos? ?v)]}]
+                  :rhs '(clara.rules/insert! {:type :out :v ?v})})
+        session (com/mk-session [[(->rule "rule-x" :in/x) (->rule "rule-y" :in/y) out-query]
+                                 :fact-type-fn :type
+                                 :cache false
+                                 :compiler-cache (cache/basic-cache-factory {})])
+        test-fns (keep (fn [[[_ expr-kind] [compiled-fn]]]
+                         (when (= :test-expr expr-kind) compiled-fn))
+                       (get-node-expr-fn-lookup session))]
+    (is (= 2 (count test-fns)))
+    (is (apply identical? test-fns))
+    (is (= #{{:?out {:type :out :v 1}} {:?out {:type :out :v 2}}}
+           (fire-out-query session {:type :in/x :v 1} {:type :in/y :v 2} {:type :in/x :v -1})))))
+
 (deftest test-restore-hits-the-built-expressions
   (let [expr-cache (cache/basic-cache-factory {})
         session (com/mk-session [[rule-a rule-b out-query]
@@ -151,11 +174,11 @@
                      :expr-cache-key-fn (fn [key-input]
                                           (swap! calls conj key-input)
                                           (->form-key key-input))])
-    (testing "called once per expression with its kind, form, and the namespace of an RHS"
-      (is (= #{#{:expr-kind :expr} #{:expr-kind :expr :ns}}
+    (testing "called once per expression with its kind, form, and the namespace name of an RHS"
+      (is (= #{#{:expr-kind :expr} #{:expr-kind :expr :ns-name}}
              (into #{} (map (comp set keys)) @calls)))
       (is (= #{'clara.test-expr-cache}
-             (into #{} (keep :ns) @calls)))
+             (into #{} (keep :ns-name) @calls)))
       (is (= #{:alpha-expr :action-expr}
              (into #{} (map :expr-kind) @calls))))
     (testing "its keys are the cache keys, and `:hash-expr-fn` keys no expression"
