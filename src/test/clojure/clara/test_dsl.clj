@@ -4,7 +4,7 @@
    [clara.rules.testfacts :refer [->Cold ->First ->Fourth ->Second
                                   ->Temperature ->Third ->WindSpeed map->FlexibleFields]]
    [clara.tools.testing-utils :refer [def-rules-test] :as tu]
-   [clojure.test :refer [is testing use-fixtures]]
+   [clojure.test :refer [deftest is testing use-fixtures]]
    [schema.test :as st])
   (:import
    [java.util TimeZone])
@@ -136,6 +136,18 @@
     (is (= (frequencies [{:?t 15} {:?t 10}])
            (frequencies (query session cold-query))))))
 
+(deftest test-destructured-args-without-eval
+  (testing "defrule and defquery find the locals of a destructured condition without eval"
+    (binding [*ns* (the-ns 'clara.test-dsl)]
+      (with-redefs [eval (fn [& _] (throw (ex-info "eval is not expected" {})))]
+        (is (macroexpand-1 '(clara.rules/defrule destructured-rule
+                              [Temperature [{temp-arg :temperature}] (< temp-arg 20)]
+                              =>
+                              (reset! side-effect-holder temp-arg))))
+        (is (macroexpand-1 '(clara.rules/defquery destructured-query
+                              []
+                              [Temperature [{temp-arg :temperature}] (= ?t temp-arg)])))))))
+
 (def-rules-test test-general-map
 
   {:queries [cold-query [[]
@@ -163,6 +175,28 @@
 
     (is (= {{:?t 10} 1}
            (frequencies (query retracted-session cold-query))))))
+
+;;; vars with the same names as the locals in test-general-map-qualified-keys
+(def qualified-reading nil)
+(def qualified-place nil)
+
+(def-rules-test test-general-map-qualified-keys
+
+  {:queries [cold-query [[]
+                         [[:temperature [{:keys [temperature/qualified-reading :temperature/qualified-place]}]
+                           (< qualified-reading 20)
+                           (= ?t qualified-reading)
+                           (= ?loc qualified-place)]]]]
+
+   :sessions [empty-session [cold-query] {:fact-type-fn :type}]}
+
+  (let [session (-> empty-session
+                    (insert {:type :temperature :temperature/qualified-reading 15 :temperature/qualified-place "MCI"}
+                            {:type :temperature :temperature/qualified-reading 80 :temperature/qualified-place "MCI"})
+                    fire-rules)]
+
+    (is (= [{:?t 15 :?loc "MCI"}]
+           (query session cold-query)))))
 
 (defrecord RecordWithDash [test-field])
 
