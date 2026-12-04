@@ -113,7 +113,7 @@
                     (insert-all fact-seq))]
     session))
 
-(deftest parallel-compute-engine-performance-test
+(deftest ^:slow parallel-compute-engine-performance-test
   (testing "parallel compute with large batch size for non-blocking io - 50 facts - 100 batch size"
     (let [result (with-progress-reporting
                    (quick-benchmark

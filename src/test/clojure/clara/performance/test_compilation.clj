@@ -1,4 +1,4 @@
-(ns clara.performance.test-compilation
+(ns ^:slow clara.performance.test-compilation
   (:require [clojure.test :refer :all]
             [clara.rules.compiler :as com]
             [clara.rules :as r]

@@ -27,18 +27,23 @@
                              :codecov? true}
             :kaocha.hooks/pre-report         [clara.test-setup/defuse-zero-assertions]
             :kaocha.plugin.preloads/ns-names [clara.test-setup]
-            :tests                           [{:id        :unit
+            :tests                           [{:id                              :unit
                                                :kaocha/source-paths             ["src/main/clojure"]
                                                :kaocha/test-paths               ["src/test/clojure"]
                                                :ns-patterns                     [".*"]
-                                               :skip-meta                       [:generative :coverage]}
-                                              {:id         :coverage
+                                               :skip-meta                       [:generative :coverage :slow]}
+                                              {:id                              :coverage
                                                :kaocha/source-paths             ["src/main/clojure"]
                                                :kaocha/test-paths               ["src/test/clojure"]
                                                :ns-patterns                     [".*"]
                                                :focus-meta                      [:coverage]}
-                                              {:id         :generative
+                                              {:id                              :generative
                                                :kaocha/source-paths             ["src/main/clojure"]
                                                :kaocha/test-paths               ["src/test/clojure"]
                                                :ns-patterns                     [".*"]
-                                               :focus-meta                      [:generative]}]}
+                                               :focus-meta                      [:generative]}
+                                              {:id                              :slow
+                                               :kaocha/source-paths             ["src/main/clojure"]
+                                               :kaocha/test-paths               ["src/test/clojure"]
+                                               :ns-patterns                     [".*"]
+                                               :focus-meta                      [:slow]}]}

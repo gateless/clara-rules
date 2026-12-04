@@ -1,4 +1,4 @@
-(ns clara.performance.test-rule-execution
+(ns ^:slow clara.performance.test-rule-execution
   (:require [clara.rules.accumulators :as acc]
             [clara.rules :as r]
             [clojure.test :refer :all]
