@@ -12,14 +12,25 @@
                                  insert-all
                                  insert!]]
             [clara.rules.dsl :as dsl]
-            [clojure.core.async :refer [go timeout <!]]
+            [clojure.core.async :refer [go <! chan close!]]
             [futurama.core :refer [async !<! !<!!]]
             [clojure.test :refer [deftest testing is]]
             [criterium.core :refer [report-result
                                     with-progress-reporting
-                                    quick-benchmark]]))
+                                    quick-benchmark]])
+  (:import [java.util.concurrent CompletableFuture TimeUnit]))
 
 (dsl/add-allowed-ns-props! :foo)
+
+(defn- timeout
+  "Returns a new channel that closes after ms milliseconds.
+   core.async timeout shares one channel among calls in the same 10 ms window.
+   A shared channel accepts at most 1024 pending takes."
+  [ms]
+  (let [c (chan)]
+    (CompletableFuture/runAsync #(close! c)
+                                (CompletableFuture/delayedExecutor ms TimeUnit/MILLISECONDS))
+    c))
 
 (defrule test-slow-rule-1
   "this rule does some async work using go block"

@@ -1,5 +1,12 @@
 This is a history of changes to gateless/clara-rules.
 
+# 1.7.2
+* Deserialization of a rulebase uses the precompiled RHS fns when the rule namespaces are on the classpath. It loads those namespaces when needed. Otherwise it uses `eval`, as before.
+* The serialized expression data now holds the `:handler` var symbol of each precompiled RHS. A rulebase serialized by an earlier version still deserializes with `eval`.
+* Correctly disable compiler expr cache when `:compiler-cache` is `false`, previously it would instead use the default cache, and would throw a ClassCastException during deserialization.
+* The precompiled RHS handler is now used when `:compiler-cache` is `false`. Before, it was used only when the compiler cache was enabled.
+* `defrule` and `defquery` no longer call `eval` to find the locals of a destructured condition, instead using `clojure.core/destructure`. The unused `clara.rules.dsl/local-syms` macro is removed.
+
 # 1.7.1
 * An `:exists` condition no longer adds a generated `?__gen__` binding to the token. Activation cache keys hold the token bindings, so separately compiled sessions now hit the cache for such rules.
 * Generated complex negation rule names are now stable between compiles. A complex negation in a named rule generates a rule named `<rule>__gen__COMPLEX_NEGATION_<condition>`. A nested complex negation appends `_<condition>` to that name.

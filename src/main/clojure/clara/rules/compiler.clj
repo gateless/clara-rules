@@ -1380,12 +1380,12 @@
   [beta-graph :- schema/BetaGraph
    alpha-graph :- [schema/AlphaNode]]
   (let [backward-edges (:backward-edges beta-graph)
-        handle-expr (fn [id->expr s-expr id expr-key compilation-ctx]
+        handle-expr (fn [id->expr s-expr id expr-node-type compilation-ctx]
                       ;; clj-kondo 2026.08.04 infers a numeric key from ham-fisted's assoc!, so ignore it.
                       #_{:clj-kondo/ignore [:type-mismatch]}
                       (hf/assoc! id->expr
-                                 [id expr-key]
-                                 [s-expr (assoc compilation-ctx expr-key s-expr)])
+                                 [id expr-node-type]
+                                 [s-expr (assoc compilation-ctx expr-node-type s-expr)])
                       id->expr)
 
         id->expr (reduce (fn add-alpha-nodes
@@ -1484,19 +1484,20 @@
                                            {:compile-ctx {:condition condition
                                                           :env (:env beta-node)
                                                           :msg "compiling test node"}})
-                        :accumulator (cond-> (handle-expr prev
-                                                          (compile-accum id
-                                                                         (if (:join-filter-expressions beta-node)
-                                                                           "AccumulateWithJoinFilterNode"
-                                                                           "AccumulateNode")
-                                                                         (:accumulator beta-node)
-                                                                         (:env beta-node))
-                                                          id
-                                                          :accum-expr
-                                                          {:compile-ctx {:condition condition
-                                                                         :accumulator (:accumulator beta-node)
-                                                                         :env (:env beta-node)
-                                                                         :msg "compiling accumulator"}})
+                        :accumulator (cond-> (let [node-type (if (:join-filter-expressions beta-node)
+                                                               "AccumulateWithJoinFilterNode"
+                                                               "AccumulateNode")]
+                                               (handle-expr prev
+                                                            (compile-accum id
+                                                                           node-type
+                                                                           (:accumulator beta-node)
+                                                                           (:env beta-node))
+                                                            id
+                                                            :accum-expr
+                                                            {:compile-ctx {:condition condition
+                                                                           :accumulator (:accumulator beta-node)
+                                                                           :env (:env beta-node)
+                                                                           :msg "compiling accumulator"}}))
 
                                        (:join-filter-expressions beta-node)
                                        (handle-expr (compile-join-filter id
@@ -1520,6 +1521,12 @@
                   id->expr
                   (:id-to-condition-node beta-graph))]
     (persistent! id->expr)))
+
+(defn- resolve-precompiled
+  "Returns the rule var that holds the precompiled RHS fn, or nil when it is not available.
+   requiring-resolve loads its namespace from the classpath when needed."
+  [handler]
+  (try (requiring-resolve handler) (catch Exception _ nil)))
 
 (def forms-per-eval-default
   "The default max number of forms that will be evaluated together as a single batch.
@@ -1565,20 +1572,30 @@
         hash-expr-fn (or (:hash-expr-fn options)
                          hash)
         prepare-expr (fn do-prepare-expr
-                       [[expr-key [expr compilation-ctx]]]
+                       [[expr-node-type [expr compilation-ctx]]]
                        (if read-only? ;;; read-only expressions cannot be cached and are replaced by a read-only-expr
-                         [:compiled [expr-key [read-only-expr compilation-ctx]]]
-                         (if expr-cache
-                           (let [cache-key [(hash-expr-fn expr)
-                                            (hash-expr-fn compilation-ctx)]
-                                 compilation-ctx (assoc compilation-ctx :cache-key cache-key)
-                                 compiled-handler (some-> compilation-ctx :compile-ctx :production :handler resolve)
-                                 compiled-expr (or compiled-handler
-                                                   (cache/lookup expr-cache cache-key))]
-                             (if compiled-expr
-                               [:compiled [expr-key [compiled-expr compilation-ctx]]]
-                               [:prepared [expr-key [expr compilation-ctx]]]))
-                           [:prepared [expr-key [expr compilation-ctx]]])))
+                         [:compiled [expr-node-type [read-only-expr compilation-ctx]]]
+                         (let [;; A deserialized ctx holds :handler. In mk-session it comes from the production.
+                               handler (or (:handler compilation-ctx)
+                                           (some-> compilation-ctx :compile-ctx :production :handler))
+                               precompiled (when handler
+                                             (resolve-precompiled handler))]
+                           (cond
+                             ;; :handler stays in the ctx, so serialization keeps the pointer to the precompiled fn.
+                             precompiled
+                             [:compiled [expr-node-type [precompiled (assoc compilation-ctx :handler handler)]]]
+
+                             expr-cache
+                             (let [cache-key [(hash-expr-fn expr)
+                                              (hash-expr-fn compilation-ctx)]
+                                   compilation-ctx (assoc compilation-ctx :cache-key cache-key)
+                                   compiled-expr (cache/lookup expr-cache cache-key)]
+                               (if compiled-expr
+                                 [:compiled [expr-node-type [compiled-expr compilation-ctx]]]
+                                 [:prepared [expr-node-type [expr compilation-ctx]]]))
+
+                             :else
+                             [:prepared [expr-node-type [expr compilation-ctx]]]))))
         batching-try-eval (fn do-compile-exprs
                             [exprs compilation-ctxs]
                             ;; Try to evaluate all of the expressions as a batch. If they fail the batch eval then we
@@ -1588,7 +1605,8 @@
                               (mapv
                                (fn do-cache-expr
                                  [compiled-expr compilation-ctx]
-                                 (when-let [cache-key (:cache-key compilation-ctx)]
+                                 ;; A deserialized ctx can hold the :cache-key of the session that wrote it, even when caching is off now.
+                                 (when-let [cache-key (and expr-cache (:cache-key compilation-ctx))]
                                    (cache/miss expr-cache cache-key compiled-expr))
                                  [compiled-expr compilation-ctx])
                                (eval exprs) compilation-ctxs)
@@ -1618,15 +1636,15 @@
           (for [[nspace ns-expr-group] (sort-by key (group-by (comp :ns second val) key->expr))
                 ;; Partitioning the number of forms to be evaluated, Java has a limit to the size of methods if we were
                 ;; evaluate all expressions at once it would likely exceed this limit and throw an exception.
-                expr-batch (partition-all forms-per-eval ns-expr-group) ;;;; [<node-expr-keys> [<expr> <ctx>]]
+                expr-batch (partition-all forms-per-eval ns-expr-group) ;;;; [<expr-node-types> [<expr> <ctx>]]
                 :let [grouped-exprs (->> (mapv prepare-expr expr-batch)
                                          (group-by first))
                       prepared-exprs (map second (:prepared grouped-exprs))
-                      node-expr-keys (mapv first prepared-exprs)
+                      expr-node-types (mapv first prepared-exprs)
                       exprs (mapv (comp first second) prepared-exprs)
                       compilation-ctxs (mapv (comp second second) prepared-exprs)
                       prev-compiled-exprs (map second (:compiled grouped-exprs))
-                      next-compiled-exprs (mapv vector node-expr-keys
+                      next-compiled-exprs (mapv vector expr-node-types
                                                 (with-bindings (if (and nspace
                                                                         (not read-only?))
                                                                  {#'*ns* (the-ns nspace)}
@@ -2008,17 +2026,13 @@
                                :when (= ProductionNode (type node))]
                            node)
 
-        query-nodes (for [node beta-nodes
-                          :when (= QueryNode (type node))]
-                      node)
-
-        query-map (->> (for [query-node query-nodes
-
-                             ;; Queries can be looked up by reference or by name;
-                             entry [[(:query query-node) query-node]
-                                    [(:name (:query query-node)) query-node]]]
-                         entry)
-                       (into (hf/hash-map)))
+        query-nodes (->> (for [node beta-nodes
+                               :when (= QueryNode (type node))
+                               :let [query-map (:query node)
+                                     query-name (:name query-map)]]
+                           (cond-> [[query-map node]]
+                             query-name (conj [query-name node])))
+                         (into (hf/hash-map) cat))
         alpha-map (hf/mut-map)]
     ;; Merge the alpha nodes into a multi-map
     (doseq [{:keys [id type alpha-fn children env]} alpha-fns
@@ -2039,7 +2053,7 @@
         :beta-roots beta-roots
         :productions productions
         :production-nodes production-nodes
-        :query-nodes query-map
+        :query-nodes query-nodes
         :id-to-node (hf/persistent! id-to-node)
         :activation-group-sort-fn activation-group-sort-fn
         :activation-group-fn activation-group-fn

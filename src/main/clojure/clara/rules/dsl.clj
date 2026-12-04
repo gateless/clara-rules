@@ -237,17 +237,12 @@
           (qualify-meta env)))
    form))
 
-(defmacro local-syms []
-  (mapv #(list 'quote %) (keys &env)))
-
-(defn destructuring-sym? [sym]
-  (or (re-matches #"vec__\d+" (name sym))
-      (re-matches #"map__\d+" (name sym))))
-
 (defn- destructure-syms
-  [{:keys [args] :as condition}]
-  (if args
-    (remove destructuring-sym? (eval `(let [~args nil] (local-syms))))))
+  [{:keys [args]}]
+  (when args
+    ;;; let binds the symbols of destructure, take the locals without resorting to eval
+    ;;; See: https://clojure.org/guides/destructuring#_macros
+    (take-nth 2 (destructure [args nil]))))
 
 (defn parse-rule*
   "Creates a rule from the DSL syntax using the given environment map.  *ns*
