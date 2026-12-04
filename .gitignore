@@ -20,3 +20,5 @@ figwheel_server.log
 .cpcache
 node_modules/*
 .nrepl-port
+.mise.toml
+mise.toml

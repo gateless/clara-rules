@@ -9,6 +9,13 @@ This is a history of changes to gateless/clara-rules.
 * Remove `clara.tools.inspect/node-fn-name->production-name`. It parsed a node id out of a compiled fn's name, and has thrown for every fn compiled since 1.2.0, when generated fn names stopped carrying the node id. With `:expr-sharing-key-fn`, one compiled fn can also serve many nodes, so a fn no longer leads back to one node.
 * A session serialized while it held a pending activation, e.g. from a rule whose first condition is an accumulator before `fire-rules`, can now be deserialized, with or without its rulebase in the same stream. It failed with a `NullPointerException`. The activation refers to the rulebase's own node.
 
+# 1.7.2
+* Deserialization of a rulebase uses the precompiled RHS fns when the rule namespaces are on the classpath. It loads those namespaces when needed. Otherwise it uses `eval`, as before.
+* The serialized expression data now holds the `:handler` var symbol of each precompiled RHS. A rulebase serialized by an earlier version still deserializes with `eval`.
+* Correctly disable compiler expr cache when `:compiler-cache` is `false`, previously it would instead use the default cache, and would throw a ClassCastException during deserialization.
+* The precompiled RHS handler is now used when `:compiler-cache` is `false`. Before, it was used only when the compiler cache was enabled.
+* `defrule` and `defquery` no longer call `eval` to find the locals of a destructured condition, instead using `clojure.core/destructure`. The unused `clara.rules.dsl/local-syms` macro is removed.
+
 # 1.7.1
 * An `:exists` condition no longer adds a generated `?__gen__` binding to the token. Activation cache keys hold the token bindings, so separately compiled sessions now hit the cache for such rules.
 * Generated complex negation rule names are now stable between compiles. A complex negation in a named rule generates a rule named `<rule>__gen__COMPLEX_NEGATION_<condition>`. A nested complex negation appends `_<condition>` to that name.

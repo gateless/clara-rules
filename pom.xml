@@ -22,12 +22,12 @@
     <dependency>
       <groupId>org.clojure</groupId>
       <artifactId>clojure</artifactId>
-      <version>1.12.6</version>
+      <version>1.12.7</version>
     </dependency>
     <dependency>
       <groupId>com.cnuernber</groupId>
       <artifactId>ham-fisted</artifactId>
-      <version>3.034</version>
+      <version>3.038</version>
     </dependency>
     <dependency>
       <groupId>com.github.gateless</groupId>

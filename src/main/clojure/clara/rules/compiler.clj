@@ -1416,12 +1416,12 @@
   [beta-graph :- schema/BetaGraph
    alpha-graph :- [schema/AlphaNode]]
   (let [backward-edges (:backward-edges beta-graph)
-        handle-expr (fn [id->expr s-expr id expr-key compilation-ctx]
+        handle-expr (fn [id->expr s-expr id expr-node-type compilation-ctx]
                       ;; clj-kondo 2026.08.04 infers a numeric key from ham-fisted's assoc!, so ignore it.
                       #_{:clj-kondo/ignore [:type-mismatch]}
                       (hf/assoc! id->expr
-                                 [id expr-key]
-                                 [s-expr (assoc compilation-ctx expr-key s-expr)])
+                                 [id expr-node-type]
+                                 [s-expr (assoc compilation-ctx expr-node-type s-expr)])
                       id->expr)
 
         id->expr (reduce (fn add-alpha-nodes
@@ -1520,19 +1520,20 @@
                                            {:compile-ctx {:condition condition
                                                           :env (:env beta-node)
                                                           :msg "compiling test node"}})
-                        :accumulator (cond-> (handle-expr prev
-                                                          (compile-accum id
-                                                                         (if (:join-filter-expressions beta-node)
-                                                                           "AccumulateWithJoinFilterNode"
-                                                                           "AccumulateNode")
-                                                                         (:accumulator beta-node)
-                                                                         (:env beta-node))
-                                                          id
-                                                          :accum-expr
-                                                          {:compile-ctx {:condition condition
-                                                                         :accumulator (:accumulator beta-node)
-                                                                         :env (:env beta-node)
-                                                                         :msg "compiling accumulator"}})
+                        :accumulator (cond-> (let [node-type (if (:join-filter-expressions beta-node)
+                                                               "AccumulateWithJoinFilterNode"
+                                                               "AccumulateNode")]
+                                               (handle-expr prev
+                                                            (compile-accum id
+                                                                           node-type
+                                                                           (:accumulator beta-node)
+                                                                           (:env beta-node))
+                                                            id
+                                                            :accum-expr
+                                                            {:compile-ctx {:condition condition
+                                                                           :accumulator (:accumulator beta-node)
+                                                                           :env (:env beta-node)
+                                                                           :msg "compiling accumulator"}}))
 
                                        (:join-filter-expressions beta-node)
                                        (handle-expr (compile-join-filter id
@@ -1556,6 +1557,12 @@
                   id->expr
                   (:id-to-condition-node beta-graph))]
     (persistent! id->expr)))
+
+(defn- resolve-precompiled
+  "Returns the rule var that holds the precompiled RHS fn, or nil when it is not available.
+   requiring-resolve loads its namespace from the classpath when needed."
+  [handler]
+  (try (requiring-resolve handler) (catch Exception _ nil)))
 
 (def forms-per-eval-default
   "The default max number of forms that will be evaluated together as a single batch.
@@ -1642,28 +1649,43 @@
     {:cache-key-fn (partial build-hash-cache-key hash-expr-fn)
      :compilation-ctx-fn store-cache-key}))
 
+(defn- get-handler
+  "Returns the symbol naming the var that holds an RHS precompiled, or nil. A deserialized
+   `compilation-ctx` holds it as `:handler`; in `mk-session` it comes from the production, e.g.
+   from `defrule`."
+  [compilation-ctx]
+  (or (:handler compilation-ctx)
+      (some-> compilation-ctx :compile-ctx :production :handler)))
+
 (defn- prepare-expr
-  "Returns `[:compiled [node-expr-key [fn compilation-ctx]]]` for an expression that needs no eval: a
-   read-only session's, an RHS whose production's `:handler` var holds it compiled, or one found in
-   `expr-cache` under its key, checked in that order. Else returns `[:prepared prepared-expr]`,
-   `prepared-expr` a map of `:node-expr-key`, `:expr`, `:compilation-ctx`, `:cache-key` and
-   `:dedupe-key` for `eval-prepared-exprs`. `expr-cache-fns` is from `->expr-cache-fns`."
+  "Returns `[:compiled [node-expr-key [fn compilation-ctx]]]` for an expression that needs no eval,
+   checked in this order:
+
+   * a read-only session's, which is replaced by `read-only-expr`;
+   * an RHS whose `:handler` var resolves, see `resolve-precompiled`, whichever the `expr-cache`.
+     The var is used for normal var semantics, and is not cached since it already exists. Its ctx
+     keeps the `:handler`, so a serialized rulebase points at the var again;
+   * one found in `expr-cache` under its key.
+
+   Else returns `[:prepared prepared-expr]`, `prepared-expr` a map of `:node-expr-key`, `:expr`,
+   `:compilation-ctx`, `:cache-key` and `:dedupe-key` for `eval-prepared-exprs`. No key is computed
+   for an expression of the first two kinds. `expr-cache-fns` is from `->expr-cache-fns`."
   [{:keys [read-only? expr-cache expr-cache-fns]}
    [node-expr-key [expr compilation-ctx]]]
   (let [{:keys [cache-key-fn compilation-ctx-fn]} expr-cache-fns
-        cacheable? (and expr-cache (not read-only?))
-        cache-key (when cacheable?
+        handler (when-not read-only?
+                  (get-handler compilation-ctx))
+        precompiled (some-> handler resolve-precompiled)
+        cache-key (when (and expr-cache
+                             (not read-only?)
+                             (not precompiled))
                     (cache-key-fn (second node-expr-key) expr compilation-ctx))
-        compilation-ctx (compilation-ctx-fn compilation-ctx cache-key)
+        compilation-ctx (cond-> (compilation-ctx-fn compilation-ctx cache-key)
+                          precompiled (assoc :handler handler))
         compiled-expr (cond
-                        ;; read-only expressions cannot be cached and are replaced by a read-only-expr
                         read-only? read-only-expr
-                        ;; A var holding the production (eg. from `defrule`), used if present to
-                        ;; have normal var semantics as expected; not cached since there is no
-                        ;; reason to share it if it already exists. Without this, use the cached
-                        ;; expression.
-                        cacheable? (or (some-> compilation-ctx :compile-ctx :production :handler resolve)
-                                       (some->> cache-key (cache/lookup expr-cache))))]
+                        precompiled precompiled
+                        cache-key (cache/lookup expr-cache cache-key))]
     (if compiled-expr
       [:compiled [node-expr-key [compiled-expr compilation-ctx]]]
       [:prepared {:node-expr-key node-expr-key
@@ -2147,17 +2169,13 @@
                                :when (= ProductionNode (type node))]
                            node)
 
-        query-nodes (for [node beta-nodes
-                          :when (= QueryNode (type node))]
-                      node)
-
-        query-map (->> (for [query-node query-nodes
-
-                             ;; Queries can be looked up by reference or by name;
-                             entry [[(:query query-node) query-node]
-                                    [(:name (:query query-node)) query-node]]]
-                         entry)
-                       (into (hf/hash-map)))
+        query-nodes (->> (for [node beta-nodes
+                               :when (= QueryNode (type node))
+                               :let [query-map (:query node)
+                                     query-name (:name query-map)]]
+                           (cond-> [[query-map node]]
+                             query-name (conj [query-name node])))
+                         (into (hf/hash-map) cat))
         alpha-map (hf/mut-map)]
     ;; Merge the alpha nodes into a multi-map
     (doseq [{:keys [id type alpha-fn children env]} alpha-fns
@@ -2178,7 +2196,7 @@
         :beta-roots beta-roots
         :productions productions
         :production-nodes production-nodes
-        :query-nodes query-map
+        :query-nodes query-nodes
         :id-to-node (hf/persistent! id-to-node)
         :activation-group-sort-fn activation-group-sort-fn
         :activation-group-fn activation-group-fn
