@@ -235,6 +235,13 @@
   * :hash-expr-fn, a function used to hash the productions and options into the session cache key (see :cache), and,
   without :expr-sharing-key-fn, each expression and its compilation context into its expression cache key.
   Defaults to hash.
+  * :compilable-expr-fn, a function of a node description returning the value the network compares it by to decide
+  which nodes share: nodes share when these values are equal by Java equals and hashCode. Defaults to wrapping the
+  description in a clara.rules.compiler.expr/CompilableExpr, so nodes share only when their descriptions are the
+  same code: at every nested level, the same kind of value with the same metadata apart from the source position
+  keys :line, :column and :file, and equal contents, so a type hint, 1 against 1N, or a vector against a list keeps
+  nodes apart. Pass a function from clara.rules.compiler.expr/->compilable-expr-builder to ignore other metadata
+  keys, or identity to compare descriptions by = as earlier versions did.
   * :ancestors-fn, which returns a collection of ancestors for a given type. Defaults to Clojure's ancestors function. A
   fact of a given type will match any rule that uses one of that type's ancestors.  Note that if the collection is ordered
   this ordering will be maintained by Clara; ordering the ancestors consistently will increase the consistency of overall performance.

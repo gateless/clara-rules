@@ -5,6 +5,7 @@
   (:require [clara.rules.engine :as eng]
             [clara.rules.schema :as schema]
             [clara.rules.platform :refer [jeq-wrap] :as platform]
+            [clara.rules.compiler.expr :as expr]
             [clojure.core.cache.wrapped :as cache]
             [ham-fisted.api :as hf]
             [ham-fisted.set :as hs]
@@ -1048,13 +1049,14 @@
    ancestor-bindings :- #{sc/Keyword}
    beta-graph :- schema/BetaGraph
    production :- schema/Production
-   create-id-fn]
+   create-id-fn
+   compilable-expr-fn]
   (when-let [{:keys [new-expression
                      generated-rule]} (get-complex-negation previous-expressions expression
                                                             ancestor-bindings production)]
     ;; The expression was a negation, so add it to the Beta graph
     {:new-expression new-expression
-     :beta-with-negations (add-production generated-rule beta-graph create-id-fn)}))
+     :beta-with-negations (add-production generated-rule beta-graph create-id-fn compilable-expr-fn)}))
 
 ;; A beta graph with no nodes.
 (defn ^:private empty-beta-graph
@@ -1088,14 +1090,17 @@
                                         :new-ids [sc/Int]
                                         :bindings #{sc/Keyword}}
 
-  "Adds a sequence of conjunctions to the graph in a parent-child relationship."
+  "Adds a sequence of conjunctions to the graph in a parent-child relationship. A conjunction reuses
+   an existing child of the same parents when `compilable-expr-fn` returns equal values for their
+   nodes, see the `:compilable-expr-fn` option of `to-beta-graph`."
 
   [conjunctions :- [schema/Condition]
    parent-ids :- [sc/Int]
    env :- (sc/maybe {sc/Keyword sc/Any})
    ancestor-bindings :- #{sc/Keyword}
    beta-graph :- schema/BetaGraph
-   create-id-fn]
+   create-id-fn
+   compilable-expr-fn]
   (loop [beta-graph beta-graph
          parent-ids parent-ids
          bindings ancestor-bindings
@@ -1138,8 +1143,12 @@
             ;; all of the old children for a prior match, for each additional child added we incur the assoc but the hash code
             ;; has already been cached by prior iterations of add-conjunctions. In these cases we have seen that the hashing
             ;; will out perform equivalence checks.
+            ;;
+            ;; Each node is keyed by compilable-expr-fn. The default, a clara.rules.compiler.expr/CompilableExpr, hashes by
+            ;; the node's own cached hash code and compares as code only nodes with equal hash codes, so nodes whose code
+            ;; differs in ways = ignores are kept apart.
             update-node->ids (fn update-node-ids [m id]
-                               (hm/compute! m (get id-to-condition-nodes id)
+                               (hm/compute! m (compilable-expr-fn (get id-to-condition-nodes id))
                                             (fn do-update-node-ids
                                               [_ node-ids]
                                               (if node-ids
@@ -1156,7 +1165,7 @@
             parent-ids-set (set parent-ids)
 
             ;; Use the existing id or create a new one.
-            node-id (or (when-let [common-nodes (get node->ids node)]
+            node-id (or (when-let [common-nodes (get node->ids (compilable-expr-fn node))]
                           ;; We need to validate that the node we intend on sharing shares the same parents as the
                           ;; current node we are creating. See Issue 433 for more information
                           (some #(when (= (get backward-edges %)
@@ -1245,10 +1254,11 @@
        :bindings ancestor-bindings})))
 
 (sc/defn ^:private add-production  :- schema/BetaGraph
-  "Adds a production to the graph of beta nodes."
+  "Adds a production to the graph of beta nodes, sharing nodes as `add-conjunctions` does."
   [production :- schema/Production
    beta-graph :- schema/BetaGraph
-   create-id-fn]
+   create-id-fn
+   compilable-expr-fn]
 
   ;; Flatten conditions, removing an extraneous ands so we can process them independently.
   (let [flattened-conditions (for [condition (:lhs production)
@@ -1274,7 +1284,8 @@
                                     ancestor-bindings
                                     beta-graph
                                     production
-                                    create-id-fn)
+                                    create-id-fn
+                                    compilable-expr-fn)
 
               beta-graph (or beta-with-negations beta-graph)
 
@@ -1306,7 +1317,8 @@
                                                            (:env production)
                                                            ancestor-bindings
                                                            (:beta-graph previous-result)
-                                                           create-id-fn)]
+                                                           create-id-fn
+                                                           compilable-expr-fn)]
 
                           ;; Combine the newly created beta graph, node ids, and bindings
                           ;; for use in descendent nodes.
@@ -1351,16 +1363,40 @@
                              :available-bindings ancestor-bindings
                              :query (:name production)}))))))))
 
+(def ^:private default-compilable-expr-fn
+  "The `:compilable-expr-fn` when none is given: wraps a value in a
+   `clara.rules.compiler.expr/CompilableExpr` with the default ignored metadata keys."
+  (expr/->compilable-expr-builder))
+
+(defn- get-compilable-expr-fn
+  "Returns the `:compilable-expr-fn` of `opts`, or `default-compilable-expr-fn`."
+  [opts]
+  (:compilable-expr-fn opts default-compilable-expr-fn))
+
 (sc/defn to-beta-graph :- schema/BetaGraph
-  "Produces a description of the beta network."
-  [productions :- #{schema/Production}
-   create-id-fn :- IFn]
-  (reduce (fn add-to-beta-graph
-            [beta-graph production]
-            (binding [*compile-ctx* {:production production}]
-              (add-production production beta-graph create-id-fn)))
-          (empty-beta-graph)
-          productions))
+  "Produces a description of the beta network.
+
+   Options:
+   * `:compilable-expr-fn` - a fn of a node description that returns the value nodes are compared by:
+     a condition reuses an existing node of the same parents when the two values are equal by Java
+     `equals` and `hashCode`. Defaults to wrapping the description in a
+     `clara.rules.compiler.expr/CompilableExpr` from `clara.rules.compiler.expr/->compilable-expr-builder`
+     with its default options, so nodes share only when their descriptions are the same code. Pass
+     another builder's fn for other ignored metadata keys, or `identity` to compare descriptions by
+     `=` as earlier versions did."
+  ([productions :- #{schema/Production}
+    create-id-fn :- IFn]
+   (to-beta-graph productions create-id-fn {}))
+  ([productions :- #{schema/Production}
+    create-id-fn :- IFn
+    opts :- {sc/Keyword sc/Any}]
+   (let [compilable-expr-fn (get-compilable-expr-fn opts)]
+     (reduce (fn add-to-beta-graph
+               [beta-graph production]
+               (binding [*compile-ctx* {:production production}]
+                 (add-production production beta-graph create-id-fn compilable-expr-fn)))
+             (empty-beta-graph)
+             productions))))
 
 (sc/defn ^:private root-node? :- sc/Bool
   "A helper function to determine if the node-id provided is a root node. A given node would be considered a root-node,
@@ -1921,45 +1957,56 @@
     id-to-compiled-node))
 
 (sc/defn to-alpha-graph :- [schema/AlphaNode]
-  "Returns a sequence of [condition-fn, [node-ids]] tuples to represent the alpha side of the network."
-  [beta-graph :- schema/BetaGraph
-   create-id-fn :- IFn]
-  ;; Create a sequence of tuples of conditions + env to beta node ids.
-  (let [condition-to-node-ids (for [[id node] (:id-to-condition-node beta-graph)
-                                    :when (:condition node)]
-                                [[(:condition node) (:env node)] id])
+  "Returns a sequence of [condition-fn, [node-ids]] tuples to represent the alpha side of the network.
+   Beta nodes share one alpha node when the `:compilable-expr-fn` of `opts` returns equal values for
+   their `[condition env]` pairs; see the option of `to-beta-graph`."
+  ([beta-graph :- schema/BetaGraph
+    create-id-fn :- IFn]
+   (to-alpha-graph beta-graph create-id-fn {}))
+  ([beta-graph :- schema/BetaGraph
+    create-id-fn :- IFn
+    opts :- {sc/Keyword sc/Any}]
+   (let [compilable-expr-fn (get-compilable-expr-fn opts)
 
-        ;; Merge common conditions together.
-        condition-to-node-map (reduce
-                               (fn [node-map [[condition env] node-id]]
+         ;; Create a sequence of tuples of conditions + env to beta node ids.
+         condition-to-node-ids (for [[id node] (:id-to-condition-node beta-graph)
+                                     :when (:condition node)]
+                                 [[(:condition node) (:env node)] id])
 
-                                 ;; Can't use simple update-in because we need to ensure
-                                 ;; the value is a vector, not a list.
-                                 (hm/compute! node-map [condition env]
-                                              (fn update-condition-to-node
-                                                [_ node-ids]
-                                                (if node-ids
-                                                  (conj node-ids node-id)
-                                                  [node-id])))
-                                 node-map)
-                               (hf/mut-map)
-                               condition-to-node-ids)
+         ;; Merge common conditions together, keyed by what compilable-expr-fn returns for them. Each
+         ;; entry keeps the first condition and env, since the key may be any value.
+         condition-to-node-map (reduce
+                                (fn [node-map [[condition env] node-id]]
 
-        ;; We sort the alpha nodes by the ordered sequence of the node ids they correspond to
-        ;; in order to make the order of alpha nodes for any given type consistent.  Note that we
-        ;; coerce to a vector because we need a type that is comparable.
-        condition-to-node-entries (sort-by (fn [[_k v]] (-> v sort vec))
-                                           condition-to-node-map)]
+                                  ;; Can't use simple update-in because we need to ensure
+                                  ;; the value is a vector, not a list.
+                                  (hm/compute! node-map (compilable-expr-fn [condition env])
+                                               (fn update-condition-to-node
+                                                 [_ entry]
+                                                 (if entry
+                                                   (update entry :node-ids conj node-id)
+                                                   {:condition condition
+                                                    :env env
+                                                    :node-ids [node-id]})))
+                                  node-map)
+                                (hf/mut-map)
+                                condition-to-node-ids)
 
-    ;; Compile conditions into functions.
-    (vec
-     (for [[[condition env] node-ids] condition-to-node-entries
-           :when (:type condition)] ; Exclude test conditions.
+         ;; We sort the alpha nodes by the ordered sequence of the node ids they correspond to
+         ;; in order to make the order of alpha nodes for any given type consistent.  Note that we
+         ;; coerce to a vector because we need a type that is comparable.
+         condition-to-node-entries (sort-by #(-> % :node-ids sort vec)
+                                            (vals condition-to-node-map))]
 
-       (cond-> {:id (create-id-fn)
-                :condition condition
-                :beta-children (distinct node-ids)}
-         (seq env) (assoc :env env))))))
+     ;; Compile conditions into functions.
+     (vec
+      (for [{:keys [condition env node-ids]} condition-to-node-entries
+            :when (:type condition)] ; Exclude test conditions.
+
+        (cond-> {:id (create-id-fn)
+                 :condition condition
+                 :beta-children (distinct node-ids)}
+          (seq env) (assoc :env env)))))))
 
 (sc/defn compile-alpha-nodes :- [{:id sc/Int
                                   :type sc/Any
@@ -2173,8 +2220,12 @@
         id-counter (atom 0)
         create-id-fn (fn [] (swap! id-counter inc))
 
-        beta-graph (to-beta-graph productions create-id-fn)
-        alpha-graph (to-alpha-graph beta-graph create-id-fn)
+        ;; Nodes share as the :compilable-expr-fn option decides, by default when their descriptions are the same
+        ;; code, see to-beta-graph.
+        graph-opts (select-keys options [:compilable-expr-fn])
+
+        beta-graph (to-beta-graph productions create-id-fn graph-opts)
+        alpha-graph (to-alpha-graph beta-graph create-id-fn graph-opts)
 
         ;; Extract the expressions from the graphs and evaluate them in a batch manner.
         ;; This is a performance optimization, see Issue 381 for more information.
