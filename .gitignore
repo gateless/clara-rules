@@ -19,3 +19,5 @@ figwheel_server.log
 .lsp
 .cpcache
 node_modules/*
+.mise.toml
+mise.toml

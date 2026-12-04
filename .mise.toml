@@ -1,3 +1,0 @@
-[tools]
-"asdf:https://github.com/asdf-community/asdf-clojure.git" = "1.12"
-java = "temurin-25.0.5.1+2.0.LTS"
