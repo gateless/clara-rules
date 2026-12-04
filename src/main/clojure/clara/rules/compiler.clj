@@ -937,8 +937,9 @@
 
       join-filter-bindings (assoc :join-filter-join-bindings (set/intersection join-filter-bindings parent-bindings)))))
 
-(sc/defn ^:private add-node :- schema/BetaGraph
-  "Adds a node to the beta graph."
+(sc/defn ^:private add-beta-node! :- schema/BetaGraph
+  "Adds `target-node` to `beta-graph` under `target-id`, with edges from each of `source-ids`, by
+   mutating the graph's maps. Returns `beta-graph`."
   [beta-graph :- schema/BetaGraph
    source-ids :- [sc/Int]
    target-id :- sc/Int
@@ -972,7 +973,7 @@
                      (sorted-set source-id)))))
   beta-graph)
 
-(declare add-production)
+(declare add-beta-production!)
 
 (sc/defn ^:private get-complex-negation :- (sc/maybe
                                             {:new-expression schema/Condition
@@ -1038,12 +1039,10 @@
       {:new-expression modified-expression
        :generated-rule generated-rule})))
 
-(sc/defn ^:private add-complex-negation :- (sc/maybe
-                                            {:new-expression schema/Condition
-                                             :beta-with-negations schema/BetaGraph})
-
-  "Extracts complex, nested negations and adds a rule to the beta graph to trigger the returned
-  negation expression."
+(sc/defn ^:private add-beta-complex-negation! :- (sc/maybe schema/Condition)
+  "When `expression` is a complex, nested negation, adds a generated rule to `beta-graph` that
+   triggers the negation expression returned in its place. Returns nil, and adds nothing, for any
+   other expression."
   [previous-expressions :- [schema/Condition]
    expression :- schema/Condition
    ancestor-bindings :- #{sc/Keyword}
@@ -1054,9 +1053,8 @@
   (when-let [{:keys [new-expression
                      generated-rule]} (get-complex-negation previous-expressions expression
                                                             ancestor-bindings production)]
-    ;; The expression was a negation, so add it to the Beta graph
-    {:new-expression new-expression
-     :beta-with-negations (add-production generated-rule beta-graph create-id-fn compilable-expr-fn)}))
+    (add-beta-production! generated-rule beta-graph create-id-fn compilable-expr-fn)
+    new-expression))
 
 ;; A beta graph with no nodes.
 (defn ^:private empty-beta-graph
@@ -1065,7 +1063,37 @@
    :backward-edges (hf/mut-long-map)
    :id-to-condition-node (hf/mut-long-map {0 ::root-condition})
    :id-to-production-node (hf/mut-long-map)
-   :id-to-new-bindings (hf/mut-long-map)})
+   :id-to-new-bindings (hf/mut-long-map)
+   :sharing-key-to-condition-id (hf/mut-map)})
+
+(defn- ->condition-sharing-key
+  "Returns the key that decides which condition node a conjunction shares: the set of `parent-ids`
+   and what `compilable-expr-fn` returns for its `node` description.
+
+   At most one condition node has each key. A node is created only when no node has its key, and is
+   reused only by a conjunction with exactly its parents, so its parents, and so its key, never
+   change. Equal descriptions under other parents are other nodes: a condition after an `:or` has a
+   parent for each branch, and the same condition after one branch alone has only that parent, so
+   the two cannot share. See https://github.com/oracle-samples/clara-rules/issues/433."
+  [parent-ids node compilable-expr-fn]
+  [(set parent-ids) (compilable-expr-fn node)])
+
+(defn- get-or-add-beta-condition-id!
+  "Returns the id of the condition node in `beta-graph` that has `parent-ids` and `node` as its node
+   description, compared by `compilable-expr-fn`; see `->condition-sharing-key`. When there is none,
+   adds `node` under `parent-ids` with an id from `create-id-fn` and returns that id.
+
+   A node that exists is left as it is, keeping the description of the first conjunct that added
+   it, as the alpha merge keeps the first condition. A later description it shares with can differ
+   only in what `compilable-expr-fn` ignores, such as source position metadata. Nothing else needs
+   adding: its parents are part of the key, so its edges are already in the graph."
+  [{:keys [beta-graph parent-ids node compilable-expr-fn create-id-fn]}]
+  (hm/compute-if-absent! (:sharing-key-to-condition-id beta-graph)
+                         (->condition-sharing-key parent-ids node compilable-expr-fn)
+                         (fn add-condition-node [_]
+                           (let [node-id (create-id-fn)]
+                             (add-beta-node! beta-graph parent-ids node-id node)
+                             node-id))))
 
 (sc/defn ^:private get-condition-bindings :- {:bindings #{sc/Keyword}}
   "Get the bindings from a sequence of condition/conjunctions."
@@ -1086,25 +1114,26 @@
       ;; No expressions remaining, so return the structure.
       {:bindings bindings})))
 
-(sc/defn ^:private add-conjunctions :- {:beta-graph schema/BetaGraph
-                                        :new-ids [sc/Int]
-                                        :bindings #{sc/Keyword}}
+(sc/defn ^:private add-beta-conjunction! :- {:new-ids [sc/Int]
+                                             :bindings #{sc/Keyword}}
+  "Adds one conjunction to `beta-graph` as a chain of condition nodes: the first of `conjuncts`
+   under `parent-ids`, and each later one under the node of the one before. The conjuncts are the
+   flat leaf conditions of one disjunct of a production's condition. Each conjunct reuses the one
+   node that has its parents and its node description, compared by `compilable-expr-fn`, or else
+   adds it; see `->condition-sharing-key`.
 
-  "Adds a sequence of conjunctions to the graph in a parent-child relationship. A conjunction reuses
-   an existing child of the same parents when `compilable-expr-fn` returns equal values for their
-   nodes, see the `:compilable-expr-fn` option of `to-beta-graph`."
-
-  [conjunctions :- [schema/Condition]
+   Returns `:new-ids`, the id of the chain's last node, and `:bindings`, `ancestor-bindings` with the
+   bindings the conjuncts add."
+  [conjuncts :- [schema/Condition]
    parent-ids :- [sc/Int]
    env :- (sc/maybe {sc/Keyword sc/Any})
    ancestor-bindings :- #{sc/Keyword}
    beta-graph :- schema/BetaGraph
    create-id-fn
    compilable-expr-fn]
-  (loop [beta-graph beta-graph
-         parent-ids parent-ids
+  (loop [parent-ids parent-ids
          bindings ancestor-bindings
-         [expression & remaining-expressions] conjunctions]
+         [expression & remaining-expressions] conjuncts]
 
     (if expression
 
@@ -1116,74 +1145,17 @@
                            result-binding (conj result-binding)
                            fact-binding (conj fact-binding))
 
-            ;; Find children that all parent nodes have.
-            forward-edges (if (= 1 (count parent-ids))
-                            ;; If there is only one parent then there is no need to reconstruct
-                            ;; the set of forward edges. This is an intentional performance optimization for large
-                            ;; beta graphs that have many nodes branching from a common node, typically the root node.
-                            (-> (:forward-edges beta-graph)
-                                (get (first parent-ids)))
-                            (->> (select-keys parent-ids (:forward-edges beta-graph))
-                                 vals
-                                 ;; Order doesn't matter here as we will effectively sort it using update-node->id later,
-                                 ;; thus adding determinism.
-                                 (into (hs/set) cat)))
+            node-id (get-or-add-beta-condition-id! {:beta-graph beta-graph
+                                                    :parent-ids parent-ids
+                                                    :node node
+                                                    :compilable-expr-fn compilable-expr-fn
+                                                    :create-id-fn create-id-fn})]
 
-            id-to-condition-nodes (:id-to-condition-node beta-graph)
-
-            ;; Since we require that id-to-condition-nodes have an equal value to "node" under the ID
-            ;; for this to be used. In any possible edge cases where there are equal nodes under different IDs,
-            ;; maintaining the lowest node id will add determinism.
-            ;; Having different nodes under the same ID would be a bug,
-            ;; but having an equivalent node under multiple IDs wouldn't necessarily be one.
-            ;;
-            ;; Using maps(nodes) as keys acts as a performance optimization here, we are relying on the fact that maps cache
-            ;; their hash codes. This saves us time in the worst case scenarios when there are large amounts of forward edges
-            ;; that will be compared repeatedly. For example, when adding new children to the root node we must first compare
-            ;; all of the old children for a prior match, for each additional child added we incur the assoc but the hash code
-            ;; has already been cached by prior iterations of add-conjunctions. In these cases we have seen that the hashing
-            ;; will out perform equivalence checks.
-            ;;
-            ;; Each node is keyed by compilable-expr-fn. The default, a clara.rules.compiler.expr/CompilableExpr, hashes by
-            ;; the node's own cached hash code and compares as code only nodes with equal hash codes, so nodes whose code
-            ;; differs in ways = ignores are kept apart.
-            update-node->ids (fn update-node-ids [m id]
-                               (hm/compute! m (compilable-expr-fn (get id-to-condition-nodes id))
-                                            (fn do-update-node-ids
-                                              [_ node-ids]
-                                              (if node-ids
-                                                (conj node-ids id)
-                                                [id])))
-                               m)
-
-            node->ids (reduce update-node->ids
-                              (hf/mut-hashtable-map)
-                              forward-edges)
-
-            backward-edges (:backward-edges beta-graph)
-
-            parent-ids-set (set parent-ids)
-
-            ;; Use the existing id or create a new one.
-            node-id (or (when-let [common-nodes (get node->ids (compilable-expr-fn node))]
-                          ;; We need to validate that the node we intend on sharing shares the same parents as the
-                          ;; current node we are creating. See Issue 433 for more information
-                          (some #(when (= (get backward-edges %)
-                                          parent-ids-set)
-                                   %)
-                                common-nodes))
-                        (create-id-fn))
-
-            graph-with-node (add-node beta-graph parent-ids node-id node)]
-
-        (recur graph-with-node
-               [node-id]
+        (recur [node-id]
                all-bindings
                remaining-expressions))
 
-      ;; No expressions remaining, so return the structure.
-      {:beta-graph beta-graph
-       :new-ids parent-ids
+      {:new-ids parent-ids
        :bindings bindings})))
 
 (sc/defn build-rule-node :- schema/ProductionNode
@@ -1253,8 +1225,10 @@
        :production production
        :bindings ancestor-bindings})))
 
-(sc/defn ^:private add-production  :- schema/BetaGraph
-  "Adds a production to the graph of beta nodes, sharing nodes as `add-conjunctions` does."
+(sc/defn ^:private add-beta-production! :- schema/BetaGraph
+  "Adds `production` to `beta-graph`: its conditions, sharing nodes as `add-beta-conjunction!`
+   does, a generated rule for each complex negation, and its production or query node. Returns
+   `beta-graph`."
   [production :- schema/Production
    beta-graph :- schema/BetaGraph
    create-id-fn
@@ -1273,23 +1247,18 @@
     (loop [previous-conditions []
            [current-condition & remaining-conditions] sorted-conditions
            parent-ids [0]
-           ancestor-bindings #{}
-           beta-graph beta-graph]
+           ancestor-bindings #{}]
 
       (if current-condition
 
-        (let [{:keys [new-expression beta-with-negations]}
-              (add-complex-negation previous-conditions
-                                    current-condition
-                                    ancestor-bindings
-                                    beta-graph
-                                    production
-                                    create-id-fn
-                                    compilable-expr-fn)
-
-              beta-graph (or beta-with-negations beta-graph)
-
-              condition (or new-expression current-condition)
+        (let [condition (or (add-beta-complex-negation! previous-conditions
+                                                        current-condition
+                                                        ancestor-bindings
+                                                        beta-graph
+                                                        production
+                                                        create-id-fn
+                                                        compilable-expr-fn)
+                            current-condition)
 
               ;; Extract disjunctions from the condition.
               dnf-expression (to-dnf condition)
@@ -1304,60 +1273,56 @@
                                (rest expression)
                                [expression]))
 
-              {beta-with-nodes :beta-graph new-ids :new-ids all-bindings :bindings}
-              (reduce (fn [previous-result conjunctions]
+              {new-ids :new-ids all-bindings :bindings}
+              (reduce (fn [previous-result conjuncts]
 
-                        ;; Get the beta graph, new identifiers, and complete bindings
+                        ;; Get the new identifiers and complete bindings
                         (let [;; Convert exists operations to accumulator and test nodes.
-                              exists-extracted (extract-exists conjunctions)
+                              exists-extracted (extract-exists conjuncts)
 
-                              ;; Compute the new beta graph, ids, and bindings with the expressions.
-                              new-result (add-conjunctions exists-extracted
-                                                           parent-ids
-                                                           (:env production)
-                                                           ancestor-bindings
-                                                           (:beta-graph previous-result)
-                                                           create-id-fn
-                                                           compilable-expr-fn)]
+                              ;; Add the nodes, getting their ids and bindings.
+                              new-result (add-beta-conjunction! exists-extracted
+                                                                parent-ids
+                                                                (:env production)
+                                                                ancestor-bindings
+                                                                beta-graph
+                                                                create-id-fn
+                                                                compilable-expr-fn)]
 
-                          ;; Combine the newly created beta graph, node ids, and bindings
-                          ;; for use in descendent nodes.
-                          {:beta-graph (:beta-graph new-result)
-                           :new-ids (into (:new-ids previous-result) (:new-ids new-result))
+                          ;; Combine the node ids and bindings for use in descendent nodes.
+                          {:new-ids (into (:new-ids previous-result) (:new-ids new-result))
                            :bindings (set/union (:bindings previous-result)
                                                 (:bindings new-result))}))
 
-                      ;; Initial reduce value, combining previous graph, parent ids, and ancestor variable bindings.
-                      {:beta-graph beta-graph
-                       :new-ids []
+                      ;; Initial reduce value, combining parent ids and ancestor variable bindings.
+                      {:new-ids []
                        :bindings ancestor-bindings}
 
-                      ;; Each disjunction contains a sequence of conjunctions.
+                      ;; Each disjunction contains a sequence of conjuncts.
                       disjunctions)]
 
           (recur (conj previous-conditions current-condition)
                  remaining-conditions
                  new-ids
-                 all-bindings
-                 beta-with-nodes))
+                 all-bindings))
 
         ;; No more conditions to add, so connect the production.
         (if (:rhs production)
           ;; if its a production node simply add it
-          (add-node beta-graph
-                    parent-ids
-                    (create-id-fn)
-                    {:node-type :production
-                     :production production
-                     :bindings ancestor-bindings})
+          (add-beta-node! beta-graph
+                          parent-ids
+                          (create-id-fn)
+                          {:node-type :production
+                           :production production
+                           :bindings ancestor-bindings})
           ;; else its a query node and we need to validate that the query has at least the bindings
           ;; specified in the parameters
           (if (every? ancestor-bindings (:params production))
-            (add-node beta-graph
-                      parent-ids
-                      (create-id-fn)
-                      {:node-type :query
-                       :query production})
+            (add-beta-node! beta-graph
+                            parent-ids
+                            (create-id-fn)
+                            {:node-type :query
+                             :query production})
             (throw (ex-info "Query does not contain bindings specified in parameters."
                             {:expected-bindings (:params production)
                              :available-bindings ancestor-bindings
@@ -1390,13 +1355,12 @@
   ([productions :- #{schema/Production}
     create-id-fn :- IFn
     opts :- {sc/Keyword sc/Any}]
-   (let [compilable-expr-fn (get-compilable-expr-fn opts)]
-     (reduce (fn add-to-beta-graph
-               [beta-graph production]
-               (binding [*compile-ctx* {:production production}]
-                 (add-production production beta-graph create-id-fn compilable-expr-fn)))
-             (empty-beta-graph)
-             productions))))
+   (let [compilable-expr-fn (get-compilable-expr-fn opts)
+         beta-graph (empty-beta-graph)]
+     (doseq [production productions]
+       (binding [*compile-ctx* {:production production}]
+         (add-beta-production! production beta-graph create-id-fn compilable-expr-fn)))
+     beta-graph)))
 
 (sc/defn ^:private root-node? :- sc/Bool
   "A helper function to determine if the node-id provided is a root node. A given node would be considered a root-node,
