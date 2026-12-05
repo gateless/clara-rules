@@ -45,3 +45,28 @@ jobs:
       run: make lint
     - name: Run build jar
       run: make build
+  slow-tests:
+    runs-on: ubuntu-latest
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v7
+    - name: Setup Java
+      uses: actions/setup-java@v6
+      with:
+        distribution: 'temurin'
+        java-version: '25'
+    - name: Setup Clojure
+      uses: DeLaGuardo/setup-clojure@13.7.0
+      with:
+        cli: ${{env.CLOJURE_CLI_VERSION}}
+    - name: Cache Clojure dependencies
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.m2/repository
+          ~/.gitlibs
+          ~/.deps.clj
+        key: cljdeps-${{runner.os}}-${{hashFiles('deps.edn')}}
+        restore-keys: cljdeps-${{runner.os}}-
+    - name: Run slow tests
+      run: make test-slow

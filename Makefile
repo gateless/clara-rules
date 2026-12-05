@@ -24,6 +24,9 @@ test-coverage: compile-test-java
 test-generative: compile-test-java
 	clojure -M:dev:test:app:runner --focus :generative --reporter kaocha.report/documentation --no-capture-output
 
+test-slow: compile-test-java
+	clojure -M:dev:test:app:runner --focus :slow --reporter kaocha.report/documentation --no-capture-output
+
 test-config:
 	clojure -M:dev:test:app:runner --print-config
 
