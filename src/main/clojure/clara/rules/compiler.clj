@@ -1360,7 +1360,8 @@
      (doseq [production productions]
        (binding [*compile-ctx* {:production production}]
          (add-beta-production! production beta-graph create-id-fn compilable-expr-fn)))
-     beta-graph)))
+     ;; The sharing keys only decide reuse while productions are added.
+     (dissoc beta-graph :sharing-key-to-condition-id))))
 
 (sc/defn ^:private root-node? :- sc/Bool
   "A helper function to determine if the node-id provided is a root node. A given node would be considered a root-node,

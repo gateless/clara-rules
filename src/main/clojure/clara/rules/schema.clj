@@ -165,8 +165,9 @@
 
    ;; Map of sharing key to the identifier of the one condition node with that key. A sharing key is a
    ;; condition node's set of parent ids and its compared node description; see
-   ;; clara.rules.compiler/to-beta-graph.
-   :sharing-key-to-condition-id MutableHashMap})
+   ;; clara.rules.compiler/to-beta-graph. Present only while the graph is built; the graph that
+   ;; clara.rules.compiler/to-beta-graph returns omits it.
+   (s/optional-key :sharing-key-to-condition-id) MutableHashMap})
 
 (defn tuple
   "Given `items`, a list of schemas, will generate a schema to validate that a vector contains and is in the order provided

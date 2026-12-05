@@ -1019,6 +1019,8 @@
                            sort)]
     (testing "the two queries with the :or share one WindSpeed node with both branches as parents"
       (is (= [1 2] windy-parents)))
+    (testing "the returned graph omits the sharing keys used while building it"
+      (is (not (contains? beta-graph :sharing-key-to-condition-id))))
     (testing "every query still matches"
       (let [session (-> (mk-session queries :cache false)
                         (insert (->Temperature 10 "MCI") (->WindSpeed 30 "MCI"))
