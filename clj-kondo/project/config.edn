@@ -1,0 +1,3 @@
+;; clj-kondo config for linting this project only; it is not part of the exported config that users
+;; of clara-rules import.
+{:hooks {:analyze-call {schema.core/defrecord hooks.schema/analyze-defrecord}}}

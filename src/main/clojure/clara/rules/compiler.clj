@@ -1759,17 +1759,17 @@
       (throw (ex-info "Key not found with safe-get" {:map m :key k}))
       v)))
 
-(sc/defn ^:private compile-node
-  "Compiles a given node description into a node usable in the network with the
-  given children."
+(sc/defn ^:private beta-node->engine-node
+  "Returns the `clara.rules.engine` node for the `beta-node` description with `id`, its engine
+   `children`, and the compiled expressions it needs from `expr-fn-lookup`. `is-root` is true when
+   its only parent is the root, which selects a root join node."
   [beta-node :- (sc/conditional
                  (comp #{:production :query} :node-type) schema/ProductionNode
                  :else schema/ConditionNode)
    id :- sc/Int
    is-root :- sc/Bool
    children :- [sc/Any]
-   expr-fn-lookup :- schema/NodeFnLookup
-   new-bindings :- #{sc/Keyword}]
+   expr-fn-lookup :- schema/NodeFnLookup]
   (let [{:keys [condition production query join-bindings env]} beta-node
 
         condition (if (symbol? condition)
@@ -1884,12 +1884,15 @@
        query
        (:params query)))))
 
-(sc/defn ^:private compile-beta-graph :- schema/MutableLongHashMap
-  "Compile the beta description to the nodes used at runtime."
-  [{:keys [id-to-production-node id-to-condition-node id-to-new-bindings forward-edges backward-edges]} :- schema/BetaGraph
+(sc/defn ^:private beta-graph->engine-nodes :- schema/MutableLongHashMap
+  "Returns a map of id to the `clara.rules.engine` node for each node of the beta graph, built by
+   `beta-node->engine-node` with the compiled expressions of `expr-fn-lookup`."
+  [{:keys [id-to-production-node id-to-condition-node forward-edges backward-edges]} :- schema/BetaGraph
    expr-fn-lookup :- schema/NodeFnLookup]
-  (let [;; Sort the ids to compile based on dependencies.
-        ids-to-compile (loop [pending-ids (into #{} (concat (keys id-to-production-node) (keys id-to-condition-node)))
+  (let [;; Order the ids so that each node comes after all of its children, since a node is built
+        ;; with its built children. Each round takes the pending ids whose children are all in
+        ;; earlier rounds; the order within a round does not matter.
+        ids-to-compile (loop [pending-ids (into #{} cat [(keys id-to-production-node) (keys id-to-condition-node)])
                               node-deps forward-edges
                               sorted-nodes []]
 
@@ -1897,56 +1900,54 @@
                            sorted-nodes
 
                            (let [newly-satisfied-ids (into #{}
-                                                           (for [pending-id pending-ids
-                                                                 :when (empty? (get node-deps pending-id))]
-                                                             pending-id))
+                                                           (filter #(empty? (get node-deps %)))
+                                                           pending-ids)
 
                                  updated-edges (into {} (for [[dependent-id dependencies]  node-deps]
                                                           [dependent-id (set/difference dependencies newly-satisfied-ids)]))]
 
                              (recur (set/difference pending-ids newly-satisfied-ids)
                                     updated-edges
-                                    (concat sorted-nodes newly-satisfied-ids)))))
-        id-to-compiled-node
-        (reduce (fn [id-to-compiled-nodes id-to-compile]
+                                    (into sorted-nodes newly-satisfied-ids)))))
+        id-to-compiled-nodes (hf/mut-long-map)]
 
-                  ;; Get the condition or production node to compile
-                  (let [node-to-compile (get id-to-condition-node
-                                             id-to-compile
-                                             (get id-to-production-node id-to-compile))
-
-                        ;; Get the children.  The children should be sorted because the
-                        ;; id-to-compiled-nodes map is sorted.
-                        children (->> (get forward-edges id-to-compile)
-                                      (select-keys id-to-compiled-nodes)
-                                      (vals))]
-
-                    ;; Sanity check for our logic...
-                    (assert (= (count children)
-                               (count (get forward-edges id-to-compile)))
-                            "Each child should be compiled.")
-
-                    (when (not= ::root-condition node-to-compile)
-                      (hf/assoc! id-to-compiled-nodes
+    (doseq [id-to-compile ids-to-compile]
+      ;; Get the condition or production node to compile
+      (let [node-to-compile (get id-to-condition-node
                                  id-to-compile
-                                 (compile-node node-to-compile
-                                               id-to-compile
-                                               (root-node? backward-edges id-to-compile)
-                                               children
-                                               expr-fn-lookup
-                                               (get id-to-new-bindings id-to-compile))))
-                    id-to-compiled-nodes))
-                ;; The node IDs have been determined before now, so we just need to sort the map returned.
-                ;; This matters because the engine will left-activate the beta roots with the empty token
-                ;; in the order that this map is seq'ed over.
-                (hf/mut-long-map)
-                ids-to-compile)]
-    id-to-compiled-node))
+                                 (get id-to-production-node id-to-compile))
+
+            ;; Get the compiled children. Their order is the order a node passes tokens to them, so it
+            ;; must stay the order the compiler has always used, for backwards compatibility. Each
+            ;; node's child ids are a sorted set, but `select-keys` returns a new Clojure map in place of
+            ;; that order: an array map, which keeps the ids in ascending order, for up to 8 children,
+            ;; and a hash map, ordered by the hashes of the ids, beyond that. Both orders are the same
+            ;; on every build of the same rules.
+            children (->> (get forward-edges id-to-compile)
+                          (select-keys id-to-compiled-nodes)
+                          (vals))]
+
+        ;; Sanity check for our logic...
+        (assert (= (count children)
+                   (count (get forward-edges id-to-compile)))
+                "Each child should be compiled.")
+
+        (when (not= ::root-condition node-to-compile)
+          (hf/assoc! id-to-compiled-nodes
+                     id-to-compile
+                     (beta-node->engine-node node-to-compile
+                                             id-to-compile
+                                             (root-node? backward-edges id-to-compile)
+                                             children
+                                             expr-fn-lookup)))))
+    id-to-compiled-nodes))
 
 (sc/defn to-alpha-graph :- [schema/AlphaNode]
-  "Returns a sequence of [condition-fn, [node-ids]] tuples to represent the alpha side of the network.
-   Beta nodes share one alpha node when the `:compilable-expr-fn` of `opts` returns equal values for
-   their `[condition env]` pairs; see the option of `to-beta-graph`."
+  "Returns the alpha nodes for the condition nodes of `beta-graph`: one for each distinct fact
+   condition and env, with an id from `create-id-fn`, and the ids of the beta nodes it activates as
+   `:beta-children`. Test conditions get no alpha node. Beta nodes share one alpha node when the
+   `:compilable-expr-fn` of `opts` returns equal values for their `[condition env]` pairs; see the
+   option of `to-beta-graph`."
   ([beta-graph :- schema/BetaGraph
     create-id-fn :- IFn]
    (to-alpha-graph beta-graph create-id-fn {}))
@@ -1954,46 +1955,40 @@
     create-id-fn :- IFn
     opts :- {sc/Keyword sc/Any}]
    (let [compilable-expr-fn (get-compilable-expr-fn opts)
+         condition-to-node-map (hf/mut-map)]
 
-         ;; Create a sequence of tuples of conditions + env to beta node ids.
-         condition-to-node-ids (for [[id node] (:id-to-condition-node beta-graph)
-                                     :when (:condition node)]
-                                 [[(:condition node) (:env node)] id])
+     ;; Group the beta node ids by condition and env, keyed by what compilable-expr-fn returns for
+     ;; them. Each entry keeps the first condition and env, since the key may be any value.
+     (doseq [[node-id {:keys [condition env]}] (:id-to-condition-node beta-graph)
+             :when condition]
+       (hm/compute! condition-to-node-map
+                    (compilable-expr-fn [condition env])
+                    (fn add-beta-node-id
+                      [_ entry]
+                      (if entry
+                        (update entry :node-ids conj node-id)
+                        {:condition condition
+                         :env env
+                         :node-ids [node-id]}))))
 
-         ;; Merge common conditions together, keyed by what compilable-expr-fn returns for them. Each
-         ;; entry keeps the first condition and env, since the key may be any value.
-         condition-to-node-map (reduce
-                                (fn [node-map [[condition env] node-id]]
-
-                                  ;; Can't use simple update-in because we need to ensure
-                                  ;; the value is a vector, not a list.
-                                  (hm/compute! node-map (compilable-expr-fn [condition env])
-                                               (fn update-condition-to-node
-                                                 [_ entry]
-                                                 (if entry
-                                                   (update entry :node-ids conj node-id)
-                                                   {:condition condition
-                                                    :env env
-                                                    :node-ids [node-id]})))
-                                  node-map)
-                                (hf/mut-map)
-                                condition-to-node-ids)
-
-         ;; We sort the alpha nodes by the ordered sequence of the node ids they correspond to
-         ;; in order to make the order of alpha nodes for any given type consistent.  Note that we
-         ;; coerce to a vector because we need a type that is comparable.
-         condition-to-node-entries (sort-by #(-> % :node-ids sort vec)
-                                            (vals condition-to-node-map))]
-
-     ;; Compile conditions into functions.
-     (vec
-      (for [{:keys [condition env node-ids]} condition-to-node-entries
-            :when (:type condition)] ; Exclude test conditions.
-
-        (cond-> {:id (create-id-fn)
-                 :condition condition
-                 :beta-children (distinct node-ids)}
-          (seq env) (assoc :env env)))))))
+     ;; Order the alpha nodes by the sorted ids of their beta nodes, so the order of the alpha nodes
+     ;; for any type is consistent. Each sort key is computed once, ahead of the sort, as a vector
+     ;; so that keys compare.
+     (->> (vals condition-to-node-map)
+          (map (fn ->sortable-entry
+                 [entry]
+                 [(-> entry :node-ids sort vec) entry]))
+          (sort-by first)
+          (into []
+                (comp (map second)
+                      ;; Test conditions have no fact type and no alpha node.
+                      (filter (comp :type :condition))
+                      (map (fn ->alpha-node
+                             [{:keys [condition env node-ids]}]
+                             (cond-> {:id (create-id-fn)
+                                      :condition condition
+                                      :beta-children (into [] (distinct) node-ids)}
+                               (seq env) (assoc :env env))))))))))
 
 (sc/defn compile-alpha-nodes :- [{:id sc/Int
                                   :type sc/Any
@@ -2003,7 +1998,7 @@
   [alpha-nodes :- [schema/AlphaNode]
    expr-fn-lookup :- schema/NodeFnLookup]
   (vec
-   (for [{:keys [id condition beta-children env] :as node} alpha-nodes]
+   (for [{:keys [id condition beta-children env] :as _node} alpha-nodes]
      (cond-> {:id id
               :type (effective-type (:type condition))
               :alpha-fn (first (safe-get expr-fn-lookup [id :alpha-expr]))
@@ -2142,9 +2137,12 @@
                              query-name (conj [query-name node])))
                          (into (hf/hash-map) cat))
         alpha-map (hf/mut-map)]
-    ;; Merge the alpha nodes into a multi-map
+    ;; Merge the alpha nodes into a multi-map of type to its alpha nodes. Each type's alpha nodes are
+    ;; a list, so each node is added to the front and the list ends up in the reverse order of
+    ;; `alpha-fns`. This is to preserve the order the compiler has used prior to refactors to the
+    ;; underlying implementation details of how this is built, i.e. backwards compatibility.
     (doseq [{:keys [id type alpha-fn children env]} alpha-fns
-            :let [beta-children (map id-to-node children)
+            :let [beta-children (mapv id-to-node children)
                   alpha-node (eng/->AlphaNode id env beta-children alpha-fn type)]]
       (hf/assoc! id-to-node (:id alpha-node) alpha-node)
       (hm/compute! alpha-map type
@@ -2152,10 +2150,8 @@
                      [_ alpha-nodes]
                      (if alpha-nodes
                        (conj alpha-nodes alpha-node)
-                       (list alpha-node))))
-      [type alpha-node])
+                       (list alpha-node)))))
     (let [get-alphas-fn (create-get-alphas-fn fact-type-fn ancestors-fn alpha-map)]
-      #_{:clj-kondo/ignore [:unresolved-symbol]}
       (strict-map->Rulebase
        {:alpha-roots (hf/persistent! alpha-map)
         :beta-roots beta-roots
@@ -2228,7 +2224,7 @@
                       exprs)
                 exprs)
 
-        beta-tree (compile-beta-graph beta-graph exprs)
+        beta-tree (beta-graph->engine-nodes beta-graph exprs)
         beta-root-ids (-> beta-graph :forward-edges (get 0)) ; 0 is the id of the virtual root node.
         beta-roots (vals (select-keys beta-tree beta-root-ids))
         alpha-nodes (compile-alpha-nodes alpha-graph exprs)
