@@ -939,13 +939,23 @@
 
 (sc/defn ^:private add-beta-node! :- schema/BetaGraph
   "Adds `target-node` to `beta-graph` under `target-id`, with edges from each of `source-ids`, by
-   mutating the graph's maps. Returns `beta-graph`."
+   mutating the graph's maps. Returns `beta-graph`.
+
+   `target-id` must be larger than every id in `source-ids`, so that every child in the graph has a
+   larger id than its parents; `beta-graph->engine-nodes` relies on that order. Ids from a
+   `create-id-fn` as `to-beta-graph` describes it always are, since a node is only ever added under
+   parents that already exist."
   [beta-graph :- schema/BetaGraph
    source-ids :- [sc/Int]
    target-id :- sc/Int
    target-node :- (sc/conditional
                    (comp #{:production :query} :node-type) schema/ProductionNode
                    :else schema/ConditionNode)]
+  (when-not (every? #(< % target-id) source-ids)
+    (throw (ex-info (str "Beta node id " target-id " is not larger than the ids of its parents. "
+                         "The create-id-fn must return a larger id on each call.")
+                    {:target-id target-id
+                     :source-ids source-ids})))
   (hf/assoc! (:id-to-new-bindings beta-graph) target-id
              ;; A ProductionNode will not have the set of new bindings previously created,
              ;; so we assign them an empty set here.  A ConditionNode will always have a set of new bindings,
@@ -1340,6 +1350,11 @@
 
 (sc/defn to-beta-graph :- schema/BetaGraph
   "Produces a description of the beta network.
+
+   `create-id-fn` is a fn of no arguments that returns a new node id on each call, larger than every
+   id it returned before, such as an incrementing counter. A node is only ever added under parents
+   that already exist, so every child gets a larger id than its parents. Building the network's
+   nodes relies on that order, and adding a node whose id is not larger than its parents' throws.
 
    Options:
    * `:compilable-expr-fn` - a fn of a node description that returns the value nodes are compared by:
@@ -1889,26 +1904,12 @@
    `beta-node->engine-node` with the compiled expressions of `expr-fn-lookup`."
   [{:keys [id-to-production-node id-to-condition-node forward-edges backward-edges]} :- schema/BetaGraph
    expr-fn-lookup :- schema/NodeFnLookup]
-  (let [;; Order the ids so that each node comes after all of its children, since a node is built
-        ;; with its built children. Each round takes the pending ids whose children are all in
-        ;; earlier rounds; the order within a round does not matter.
-        ids-to-compile (loop [pending-ids (into #{} cat [(keys id-to-production-node) (keys id-to-condition-node)])
-                              node-deps forward-edges
-                              sorted-nodes []]
-
-                         (if (empty? pending-ids)
-                           sorted-nodes
-
-                           (let [newly-satisfied-ids (into #{}
-                                                           (filter #(empty? (get node-deps %)))
-                                                           pending-ids)
-
-                                 updated-edges (into {} (for [[dependent-id dependencies]  node-deps]
-                                                          [dependent-id (set/difference dependencies newly-satisfied-ids)]))]
-
-                             (recur (set/difference pending-ids newly-satisfied-ids)
-                                    updated-edges
-                                    (into sorted-nodes newly-satisfied-ids)))))
+  (let [;; A node is built with its built children, so each node must come after all of its children.
+        ;; Every child has a larger id than its parents, which `add-beta-node!` checks, so ids in
+        ;; descending order are in that order.
+        ids-to-compile (->> (keys id-to-condition-node)
+                            (concat (keys id-to-production-node))
+                            (sort >))
         id-to-compiled-nodes (hf/mut-long-map)]
 
     (doseq [id-to-compile ids-to-compile]
@@ -1947,7 +1948,11 @@
    condition and env, with an id from `create-id-fn`, and the ids of the beta nodes it activates as
    `:beta-children`. Test conditions get no alpha node. Beta nodes share one alpha node when the
    `:compilable-expr-fn` of `opts` returns equal values for their `[condition env]` pairs; see the
-   option of `to-beta-graph`."
+   option of `to-beta-graph`.
+
+   `create-id-fn` is a fn of no arguments that returns a new node id on each call. Alpha and beta
+   nodes share one id space in the network, so its ids must differ from every id in `beta-graph`;
+   continuing the `create-id-fn` given to `to-beta-graph` does that."
   ([beta-graph :- schema/BetaGraph
     create-id-fn :- IFn]
    (to-alpha-graph beta-graph create-id-fn {}))

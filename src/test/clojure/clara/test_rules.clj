@@ -1029,6 +1029,20 @@
           (is (= [{:?w (->WindSpeed 30 "MCI")}]
                  (query session q))))))))
 
+(deftest test-beta-node-ids-must-increase
+  ;; Building the network's nodes relies on every child having a larger id than its parents, so an
+  ;; id fn that does not return larger ids is rejected while the beta graph is built.
+  (let [cold-windy-query (dsl/parse-query [] [[Temperature (< temperature 20)]
+                                              [?w <- WindSpeed (> windspeed 25)]])
+        increasing-id-fn (let [x (atom 0)] #(swap! x inc))
+        decreasing-id-fn (let [x (atom 100)] #(swap! x dec))]
+    (testing "increasing ids build the graph"
+      (is (some? (com/to-beta-graph #{cold-windy-query} increasing-id-fn))))
+    (testing "decreasing ids are rejected"
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                            #"is not larger than the ids of its parents"
+                            (com/to-beta-graph #{cold-windy-query} decreasing-id-fn))))))
+
 (def external-type :temperature)
 
 (def external-constant 20)
