@@ -1,4 +1,4 @@
-(ns clara.test-compilable-expr
+(ns clara.test-expr-strict-equiv
   (:require [clara.rules :as r]
             [clara.rules.compiler :as com]
             [clara.rules.engine :as eng]
@@ -8,15 +8,15 @@
             [ham-fisted.api :as hf]
             [ham-fisted.mut-map :as hm]))
 
-(def ^:private ->compilable-expr
-  (expr/->compilable-expr-builder))
+(def ^:private ->expr-strict-equiv
+  (expr/->expr-strict-equiv-builder))
 
-(defn- same-code?
-  "Returns true when `a` and `b` are equal as wrapped by `->compilable-expr`, after checking that
+(defn- strict-equiv?
+  "Returns true when `a` and `b` are equal as wrapped by `->expr-strict-equiv`, after checking that
    equal wrappers hash alike, as any map keyed by them requires."
   [a b]
-  (let [wrapped-a (->compilable-expr a)
-        wrapped-b (->compilable-expr b)
+  (let [wrapped-a (->expr-strict-equiv a)
+        wrapped-b (->expr-strict-equiv b)
         same? (= wrapped-a wrapped-b)]
     (when same?
       (is (= (hash wrapped-a) (hash wrapped-b))
@@ -25,70 +25,68 @@
 
 (defrecord RecordForm [a])
 
-(deftest test-same-code
-  (testing "The same code in different objects is equal"
-    (is (same-code? '(= x 1) (list '= 'x 1)))
-    (is (same-code? '(f [a {:b #{1 2}}]) (list 'f ['a {:b #{2 1}}]))))
+(deftest test-strict-equiv
+  (testing "Strictly equivalent expressions in different objects are equal"
+    (is (strict-equiv? '(= x 1) (list '= 'x 1)))
+    (is (strict-equiv? '(f [a {:b #{1 2}}]) (list 'f ['a {:b #{2 1}}]))))
 
   (testing "A seq of any class is a seq"
-    (is (same-code? '(f a) (cons 'f '(a))))
-    (is (same-code? '(f a) (lazy-seq (list 'f 'a)))))
+    (is (strict-equiv? '(f a) (cons 'f '(a))))
+    (is (strict-equiv? '(f a) (lazy-seq (list 'f 'a)))))
 
   (testing "Forms that = equates but that compile to different code are not equal"
-    (is (not (same-code? '(= x 1) '(= x 1N))))
-    (is (not (same-code? '(= x 1.0) '(= x 1.0M))))
-    (is (not (same-code? '(= x 0.0) '(= x -0.0))))
-    (is (not (same-code? '(str [a b]) '(str (a b)))))
-    (is (not (same-code? {:a 1} (->RecordForm 1))))
-    (is (not (same-code? '(f #{1}) '(f #{1N})))))
+    (is (not (strict-equiv? '(= x 1) '(= x 1N))))
+    (is (not (strict-equiv? '(= x 1.0) '(= x 1.0M))))
+    (is (not (strict-equiv? '(= x 0.0) '(= x -0.0))))
+    (is (not (strict-equiv? '(str [a b]) '(str (a b)))))
+    (is (not (strict-equiv? {:a 1} (->RecordForm 1))))
+    (is (not (strict-equiv? '(f #{1}) '(f #{1N})))))
 
   (testing "Metadata counts at every nested level"
-    (is (not (same-code? (list '.length (with-meta 's {:tag 'String}))
+    (is (not (strict-equiv? (list '.length (with-meta 's {:tag 'String}))
                          (list '.length 's))))
-    (is (not (same-code? (list 'f (list 'g (with-meta 'x {:tag 'long})))
+    (is (not (strict-equiv? (list 'f (list 'g (with-meta 'x {:tag 'long})))
                          (list 'f (list 'g 'x)))))
-    (is (not (same-code? (list 'f (with-meta ['x] {:custom true}))
+    (is (not (strict-equiv? (list 'f (with-meta ['x] {:custom true}))
                          (list 'f ['x])))))
 
   (testing "Ignored metadata keys do not count, at any level"
-    (is (same-code? (list 'f (with-meta (list 'g 'x) {:line 1 :column 2 :file "a.clj"}))
+    (is (strict-equiv? (list 'f (with-meta (list 'g 'x) {:line 1 :column 2 :file "a.clj"}))
                     (list 'f (with-meta (list 'g 'x) {:line 9 :column 8 :file "b.clj"})))))
 
   (testing "A regex is equal only to itself"
     (let [pattern #"a+"]
-      (is (same-code? (list 're-find pattern 's) (list 're-find pattern 's)))
-      (is (not (same-code? (list 're-find #"a+" 's) (list 're-find #"a+" 's))))))
+      (is (strict-equiv? (list 're-find pattern 's) (list 're-find pattern 's)))
+      (is (not (strict-equiv? (list 're-find #"a+" 's) (list 're-find #"a+" 's))))))
 
   (testing "nil compares as a value"
-    (is (same-code? '(f nil) '(f nil)))
-    (is (not (same-code? '(f nil) '(f false))))))
+    (is (strict-equiv? '(f nil) '(f nil)))
+    (is (not (strict-equiv? '(f nil) '(f false))))))
 
 (deftest test-ignored-meta-keys-option
   (let [hinted (list '.length (with-meta 's {:tag 'String :line 3}))
         plain (list '.length 's)
-        ignore-tags (expr/->compilable-expr-builder {:ignored-meta-keys #{:tag :line}})
-        only-tags (expr/->compilable-expr-builder {:ignored-meta-keys #{:tag}})]
+        ignore-tags (expr/->expr-strict-equiv-builder {:ignored-meta-keys #{:tag :line}})
+        only-tags (expr/->expr-strict-equiv-builder {:ignored-meta-keys #{:tag}})]
     (is (= (ignore-tags hinted) (ignore-tags plain))
         "Keys passed as :ignored-meta-keys do not count.")
     (is (not= (only-tags hinted) (only-tags plain))
         "Keys missing from :ignored-meta-keys count, including the default ones.")
-    (is (not= (ignore-tags plain) (->compilable-expr plain))
+    (is (not= (ignore-tags plain) (->expr-strict-equiv plain))
         "Wrappers from builders with other ignored keys are never equal.")
-    (is (expr/same-code? #{:tag :line} hinted plain)
-        "expr/same-code? takes the ignored keys directly.")
-    (is (= plain (expr/unwrap-expr (ignore-tags plain))))))
+    (is (= plain (expr/unwrap-expr-strict-equiv (ignore-tags plain))))))
 
-(deftest test-compilable-exprs-as-map-keys
+(deftest test-expr-strict-equivs-as-map-keys
   (let [conditions [{:constraints ['(= x 1)]}
                     {:constraints [(list '= 'x 1)]}
                     {:constraints ['(= x 1N)]}
                     {:constraints [(list '= (with-meta 'x {:tag 'Long}) 1)]}]
         mut-map (hf/mut-map)]
     (doseq [condition conditions]
-      (hm/compute! mut-map (->compilable-expr condition) (fn [_ n] (inc (or n 0)))))
+      (hm/compute! mut-map (->expr-strict-equiv condition) (fn [_ n] (inc (or n 0)))))
     (is (= [2 1 1] (sort > (vals mut-map)))
         "Equal code shares a key; 1N and a type hint each get their own.")
-    (is (= 3 (count (into #{} (map ->compilable-expr) conditions))))))
+    (is (= 3 (count (into #{} (map ->expr-strict-equiv) conditions))))))
 
 ;; Rules whose conditions = equates but whose code behaves differently. For an Order with amount 1:
 ;; (pr-str (+ 1 1)) is "2" but (pr-str (+ 1 1N)) is "2N", and (str [status amount]) is "[:open 1]"
@@ -114,7 +112,7 @@
 (defn- ->expr-sharing-key
   "An `:expr-sharing-key-fn` that tells apart what = equates, as a real key fn must."
   [{:keys [expr-kind expr ns-name]}]
-  (->compilable-expr [expr-kind expr ns-name]))
+  (->expr-strict-equiv [expr-kind expr ns-name]))
 
 (defn- fire
   [productions]
@@ -151,10 +149,10 @@
     {:alpha alpha-count
      :beta (- (count id-to-node) alpha-count)}))
 
-(deftest test-node-sharing-of-equal-code
+(deftest test-node-sharing-of-strictly-equivalent-exprs
   (let [constraint '(= "2" (pr-str (+ amount 1)))
         hinted (list '= "2" (list 'pr-str (list '+ (with-meta 'amount {:tag 'Long}) 1)))]
-    (testing "The same code in two rules, read at different source lines, shares its nodes"
+    (testing "Strictly equivalent expressions in two rules, read at different source lines, share their nodes"
       (is (= {:alpha 1 :beta 3}
              (count-nodes [(->order-rule "a" constraint)
                            (->order-rule "b" (with-meta (list '= "2" (list 'pr-str (list '+ 'amount 1)))
@@ -164,19 +162,19 @@
       (is (= {:alpha 2 :beta 4}
              (count-nodes [(->order-rule "a" constraint)
                            (->order-rule "b" hinted)]))))
-    (testing "A :compilable-expr-fn from a builder that ignores :tag shares them"
+    (testing "A :expr-strict-equiv-fn from a builder that ignores :tag shares them"
       (is (= {:alpha 1 :beta 3}
              (count-nodes [(->order-rule "a" constraint)
                            (->order-rule "b" hinted)]
-                          :compilable-expr-fn (expr/->compilable-expr-builder
+                          :expr-strict-equiv-fn (expr/->expr-strict-equiv-builder
                                                {:ignored-meta-keys #{:line :column :file :tag}})))))))
 
-(deftest test-identity-compilable-expr-fn
+(deftest test-identity-expr-strict-equiv-fn
   (let [productions [(->order-rule "long" '(= "2" (pr-str (+ amount 1))))
                      (->order-rule "big" '(= "2" (pr-str (+ amount 1N))))]]
     (testing "identity compares node descriptions by =, as earlier versions did"
       (is (= {:alpha 1 :beta 3}
-             (count-nodes productions :compilable-expr-fn identity))
+             (count-nodes productions :expr-strict-equiv-fn identity))
           "The pair = equates shares one alpha and one join node.")
       (is (= {:alpha 2 :beta 4}
              (count-nodes productions))

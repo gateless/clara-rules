@@ -1059,11 +1059,11 @@
    beta-graph :- schema/BetaGraph
    production :- schema/Production
    create-id-fn
-   compilable-expr-fn]
+   expr-strict-equiv-fn]
   (when-let [{:keys [new-expression
                      generated-rule]} (get-complex-negation previous-expressions expression
                                                             ancestor-bindings production)]
-    (add-beta-production! generated-rule beta-graph create-id-fn compilable-expr-fn)
+    (add-beta-production! generated-rule beta-graph create-id-fn expr-strict-equiv-fn)
     new-expression))
 
 ;; A beta graph with no nodes.
@@ -1078,28 +1078,28 @@
 
 (defn- ->condition-sharing-key
   "Returns the key that decides which condition node a conjunction shares: the set of `parent-ids`
-   and what `compilable-expr-fn` returns for its `node` description.
+   and what `expr-strict-equiv-fn` returns for its `node` description.
 
    At most one condition node has each key. A node is created only when no node has its key, and is
    reused only by a conjunction with exactly its parents, so its parents, and so its key, never
    change. Equal descriptions under other parents are other nodes: a condition after an `:or` has a
    parent for each branch, and the same condition after one branch alone has only that parent, so
    the two cannot share. See https://github.com/oracle-samples/clara-rules/issues/433."
-  [parent-ids node compilable-expr-fn]
-  [(set parent-ids) (compilable-expr-fn node)])
+  [parent-ids node expr-strict-equiv-fn]
+  [(set parent-ids) (expr-strict-equiv-fn node)])
 
 (defn- get-or-add-beta-condition-id!
   "Returns the id of the condition node in `beta-graph` that has `parent-ids` and `node` as its node
-   description, compared by `compilable-expr-fn`; see `->condition-sharing-key`. When there is none,
+   description, compared by `expr-strict-equiv-fn`; see `->condition-sharing-key`. When there is none,
    adds `node` under `parent-ids` with an id from `create-id-fn` and returns that id.
 
    A node that exists is left as it is, keeping the description of the first conjunct that added
    it, as the alpha merge keeps the first condition. A later description it shares with can differ
-   only in what `compilable-expr-fn` ignores, such as source position metadata. Nothing else needs
+   only in what `expr-strict-equiv-fn` ignores, such as source position metadata. Nothing else needs
    adding: its parents are part of the key, so its edges are already in the graph."
-  [{:keys [beta-graph parent-ids node compilable-expr-fn create-id-fn]}]
+  [{:keys [beta-graph parent-ids node expr-strict-equiv-fn create-id-fn]}]
   (hm/compute-if-absent! (:sharing-key-to-condition-id beta-graph)
-                         (->condition-sharing-key parent-ids node compilable-expr-fn)
+                         (->condition-sharing-key parent-ids node expr-strict-equiv-fn)
                          (fn add-condition-node [_]
                            (let [node-id (create-id-fn)]
                              (add-beta-node! beta-graph parent-ids node-id node)
@@ -1129,7 +1129,7 @@
   "Adds one conjunction to `beta-graph` as a chain of condition nodes: the first of `conjuncts`
    under `parent-ids`, and each later one under the node of the one before. The conjuncts are the
    flat leaf conditions of one disjunct of a production's condition. Each conjunct reuses the one
-   node that has its parents and its node description, compared by `compilable-expr-fn`, or else
+   node that has its parents and its node description, compared by `expr-strict-equiv-fn`, or else
    adds it; see `->condition-sharing-key`.
 
    Returns `:new-ids`, the id of the chain's last node, and `:bindings`, `ancestor-bindings` with the
@@ -1140,7 +1140,7 @@
    ancestor-bindings :- #{sc/Keyword}
    beta-graph :- schema/BetaGraph
    create-id-fn
-   compilable-expr-fn]
+   expr-strict-equiv-fn]
   (loop [parent-ids parent-ids
          bindings ancestor-bindings
          [expression & remaining-expressions] conjuncts]
@@ -1158,7 +1158,7 @@
             node-id (get-or-add-beta-condition-id! {:beta-graph beta-graph
                                                     :parent-ids parent-ids
                                                     :node node
-                                                    :compilable-expr-fn compilable-expr-fn
+                                                    :expr-strict-equiv-fn expr-strict-equiv-fn
                                                     :create-id-fn create-id-fn})]
 
         (recur [node-id]
@@ -1242,7 +1242,7 @@
   [production :- schema/Production
    beta-graph :- schema/BetaGraph
    create-id-fn
-   compilable-expr-fn]
+   expr-strict-equiv-fn]
 
   ;; Flatten conditions, removing an extraneous ands so we can process them independently.
   (let [flattened-conditions (for [condition (:lhs production)
@@ -1267,7 +1267,7 @@
                                                         beta-graph
                                                         production
                                                         create-id-fn
-                                                        compilable-expr-fn)
+                                                        expr-strict-equiv-fn)
                             current-condition)
 
               ;; Extract disjunctions from the condition.
@@ -1297,7 +1297,7 @@
                                                                 ancestor-bindings
                                                                 beta-graph
                                                                 create-id-fn
-                                                                compilable-expr-fn)]
+                                                                expr-strict-equiv-fn)]
 
                           ;; Combine the node ids and bindings for use in descendent nodes.
                           {:new-ids (into (:new-ids previous-result) (:new-ids new-result))
@@ -1338,15 +1338,15 @@
                              :available-bindings ancestor-bindings
                              :query (:name production)}))))))))
 
-(def ^:private default-compilable-expr-fn
-  "The `:compilable-expr-fn` when none is given: wraps a value in a
-   `clara.rules.compiler.expr/CompilableExpr` with the default ignored metadata keys."
-  (expr/->compilable-expr-builder))
+(def ^:private default-expr-strict-equiv-fn
+  "The `:expr-strict-equiv-fn` when none is given: wraps a value in an
+   `clara.rules.compiler.expr/ExprStrictEquiv` with the default ignored metadata keys."
+  (expr/->expr-strict-equiv-builder))
 
-(defn- get-compilable-expr-fn
-  "Returns the `:compilable-expr-fn` of `opts`, or `default-compilable-expr-fn`."
+(defn- get-expr-strict-equiv-fn
+  "Returns the `:expr-strict-equiv-fn` of `opts`, or `default-expr-strict-equiv-fn`."
   [opts]
-  (:compilable-expr-fn opts default-compilable-expr-fn))
+  (:expr-strict-equiv-fn opts default-expr-strict-equiv-fn))
 
 (sc/defn to-beta-graph :- schema/BetaGraph
   "Produces a description of the beta network.
@@ -1357,11 +1357,12 @@
    nodes relies on that order, and adding a node whose id is not larger than its parents' throws.
 
    Options:
-   * `:compilable-expr-fn` - a fn of a node description that returns the value nodes are compared by:
+   * `:expr-strict-equiv-fn` - a fn of a node description that returns the value nodes are compared by:
      a condition reuses an existing node of the same parents when the two values are equal by Java
-     `equals` and `hashCode`. Defaults to wrapping the description in a
-     `clara.rules.compiler.expr/CompilableExpr` from `clara.rules.compiler.expr/->compilable-expr-builder`
-     with its default options, so nodes share only when their descriptions are the same code. Pass
+     `equals` and `hashCode`. Defaults to wrapping the description in an
+     `clara.rules.compiler.expr/ExprStrictEquiv` from `clara.rules.compiler.expr/->expr-strict-equiv-builder`
+     with its default options, so nodes share only when their whole descriptions are strictly
+     equivalent. That includes the values of `:env`, which the node's expressions see as locals. Pass
      another builder's fn for other ignored metadata keys, or `identity` to compare descriptions by
      `=` as earlier versions did."
   ([productions :- #{schema/Production}
@@ -1370,11 +1371,11 @@
   ([productions :- #{schema/Production}
     create-id-fn :- IFn
     opts :- {sc/Keyword sc/Any}]
-   (let [compilable-expr-fn (get-compilable-expr-fn opts)
+   (let [expr-strict-equiv-fn (get-expr-strict-equiv-fn opts)
          beta-graph (empty-beta-graph)]
      (doseq [production productions]
        (binding [*compile-ctx* {:production production}]
-         (add-beta-production! production beta-graph create-id-fn compilable-expr-fn)))
+         (add-beta-production! production beta-graph create-id-fn expr-strict-equiv-fn)))
      ;; The sharing keys only decide reuse while productions are added.
      (dissoc beta-graph :sharing-key-to-condition-id))))
 
@@ -1947,7 +1948,7 @@
   "Returns the alpha nodes for the condition nodes of `beta-graph`: one for each distinct fact
    condition and env, with an id from `create-id-fn`, and the ids of the beta nodes it activates as
    `:beta-children`. Test conditions get no alpha node. Beta nodes share one alpha node when the
-   `:compilable-expr-fn` of `opts` returns equal values for their `[condition env]` pairs; see the
+   `:expr-strict-equiv-fn` of `opts` returns equal values for their `[condition env]` pairs; see the
    option of `to-beta-graph`.
 
    `create-id-fn` is a fn of no arguments that returns a new node id on each call. Alpha and beta
@@ -1959,15 +1960,15 @@
   ([beta-graph :- schema/BetaGraph
     create-id-fn :- IFn
     opts :- {sc/Keyword sc/Any}]
-   (let [compilable-expr-fn (get-compilable-expr-fn opts)
+   (let [expr-strict-equiv-fn (get-expr-strict-equiv-fn opts)
          condition-to-node-map (hf/mut-map)]
 
-     ;; Group the beta node ids by condition and env, keyed by what compilable-expr-fn returns for
+     ;; Group the beta node ids by condition and env, keyed by what expr-strict-equiv-fn returns for
      ;; them. Each entry keeps the first condition and env, since the key may be any value.
      (doseq [[node-id {:keys [condition env]}] (:id-to-condition-node beta-graph)
              :when condition]
        (hm/compute! condition-to-node-map
-                    (compilable-expr-fn [condition env])
+                    (expr-strict-equiv-fn [condition env])
                     (fn add-beta-node-id
                       [_ entry]
                       (if entry
@@ -2204,9 +2205,9 @@
         id-counter (atom 0)
         create-id-fn (fn [] (swap! id-counter inc))
 
-        ;; Nodes share as the :compilable-expr-fn option decides, by default when their descriptions are the same
-        ;; code, see to-beta-graph.
-        graph-opts (select-keys options [:compilable-expr-fn])
+        ;; Nodes share as the :expr-strict-equiv-fn option decides, by default when their descriptions are strictly
+        ;; equivalent, see to-beta-graph.
+        graph-opts (select-keys options [:expr-strict-equiv-fn])
 
         beta-graph (to-beta-graph productions create-id-fn graph-opts)
         alpha-graph (to-alpha-graph beta-graph create-id-fn graph-opts)
