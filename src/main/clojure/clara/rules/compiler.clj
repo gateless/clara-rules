@@ -601,9 +601,10 @@
           (let [disjunctions (mapcat rest (filter #(#{:or} (expr-type %)) children))]
             (cons :or (concat disjunctions conjunctions))))))))
 
-(defn- non-equality-unification? [expression previously-bound]
+(defn- non-equality-unification?
   "Returns true if the given expression does a non-equality unification against a variable that
    is not in the previously-bound set, indicating it can't be solved by simple unification."
+  [expression previously-bound]
   (let [found-complex (atom false)
         process-form (fn [form]
                        (when (and (seq? form)
@@ -1322,157 +1323,163 @@
    node-id :- sc/Int]
   (= #{0} (get backward-edges node-id)))
 
+(defn- add-extracted-expr!
+  [{:keys [node-expr-lookup id expr-node-type s-expr compilation-ctx]}]
+  ;; clj-kondo 2026.08.04 infers a numeric key from ham-fisted's assoc!, so ignore it.
+  #_{:clj-kondo/ignore [:type-mismatch]}
+  (hf/assoc! node-expr-lookup
+             [id expr-node-type]
+             [s-expr (assoc compilation-ctx expr-node-type s-expr)])
+  node-expr-lookup)
+
+(defn- add-join-filter-expr!
+  [{{:keys [join-filter-expressions join-filter-join-bindings new-bindings env]} :beta-node
+    :keys [node-expr-lookup id condition node-type msg]}]
+  (add-extracted-expr! {:node-expr-lookup node-expr-lookup
+                        :id id
+                        :expr-node-type :join-filter-expr
+                        :s-expr (compile-join-filter id
+                                                     node-type
+                                                     join-filter-expressions
+                                                     join-filter-join-bindings
+                                                     new-bindings
+                                                     env)
+                        :compilation-ctx {:compile-ctx {:condition condition
+                                                        :join-filter-expressions join-filter-expressions
+                                                        :env env
+                                                        :msg msg}}}))
+
+(defn- extract-exprs-from-alpha-node!
+  [node-expr-lookup alpha-node]
+  (let [{:keys [id condition env]} alpha-node
+        {:keys [type constraints fact-binding args]} condition
+        cmeta (meta condition)]
+    (add-extracted-expr! {:node-expr-lookup node-expr-lookup
+                          :id id
+                          :expr-node-type :alpha-expr
+                          :s-expr (with-meta (compile-condition
+                                              type id (first args) constraints
+                                              fact-binding env)
+                                    ;; Remove all metadata but file and line number
+                                    ;; to protect from evaluating unsafe metadata
+                                    ;; See PR 243 for more detailed discussion
+                                    (select-keys cmeta [:line :file]))
+                          :compilation-ctx {:file (or (:file cmeta) *file*)
+                                            :compile-ctx {:condition condition
+                                                          :env env
+                                                          :msg "compiling alpha node"}}})))
+
+(defn- extract-exprs-from-production-node!
+  [node-expr-lookup id {:keys [production bindings] :as _production-node}]
+  (let [{:keys [rhs env] p-ns-name :ns-name} production]
+    (add-extracted-expr! {:node-expr-lookup node-expr-lookup
+                          :id id
+                          :expr-node-type :action-expr
+                          :s-expr (with-meta (compile-action id bindings rhs env)
+                                    (meta rhs))
+                          ;; ProductionNode expressions can be arbitrary code, therefore we need the
+                          ;; ns where the production was defined so that we can compile the expression
+                          ;; later.
+                          :compilation-ctx {:ns p-ns-name
+                                            :file (-> rhs meta :file)
+                                            :compile-ctx {:production production
+                                                          :msg "compiling production node"}}})))
+
+(defn- extract-exprs-from-beta-node!
+  [{:keys [node-expr-lookup id beta-node is-root]}]
+  (let [{:keys [condition node-type join-filter-expressions accumulator env]} beta-node
+        condition (if (symbol? condition)
+                    (clojure.lang.RT/classForName ^String (name condition))
+                    condition)]
+    (case (or node-type
+              ;; If there is no :node-type then the node is the ::root-condition
+              ;; however, creating a case for nil could potentially cause weird effects if something about the
+              ;; compilation of the beta graph changes. Therefore making an explicit case for ::root-condition
+              ;; and if there was anything that wasn't ::root-condition this case statement will fail rather than
+              ;; failing somewhere else.
+              beta-node)
+      ::root-condition node-expr-lookup
+
+      :join (if (or is-root
+                    (not join-filter-expressions))
+              ;; This is either a RootJoin or HashJoin node, in either case they do not have an expression
+              ;; to capture.
+              node-expr-lookup
+              (add-join-filter-expr! {:node-expr-lookup node-expr-lookup
+                                      :id id
+                                      :beta-node beta-node
+                                      :condition condition
+                                      :node-type "ExpressionJoinNode"
+                                      :msg "compiling expression join node"}))
+      :negation (if join-filter-expressions
+                  (add-join-filter-expr! {:node-expr-lookup node-expr-lookup
+                                          :id id
+                                          :beta-node beta-node
+                                          :condition condition
+                                          :node-type "NegationWithJoinFilterNode"
+                                          :msg "compiling negation with join filter node"})
+                  node-expr-lookup)
+      :test (add-extracted-expr! {:node-expr-lookup node-expr-lookup
+                                  :id id
+                                  :expr-node-type :test-expr
+                                  :s-expr (compile-test id (:constraints condition) env)
+                                  :compilation-ctx {:compile-ctx {:condition condition
+                                                                  :env env
+                                                                  :msg "compiling test node"}}})
+      :accumulator (let [join-filter? (some? join-filter-expressions)]
+                     (add-extracted-expr! {:node-expr-lookup node-expr-lookup
+                                           :id id
+                                           :expr-node-type :accum-expr
+                                           :s-expr (compile-accum id
+                                                                  (if join-filter?
+                                                                    "AccumulateWithJoinFilterNode"
+                                                                    "AccumulateNode")
+                                                                  accumulator
+                                                                  env)
+                                           :compilation-ctx {:compile-ctx {:condition condition
+                                                                           :accumulator accumulator
+                                                                           :env env
+                                                                           :msg "compiling accumulator"}}})
+                     (when join-filter?
+                       (add-join-filter-expr! {:node-expr-lookup node-expr-lookup
+                                               :id id
+                                               :beta-node beta-node
+                                               :condition condition
+                                               :node-type "AccumulateWithJoinFilterNode"
+                                               :msg "compiling accumulate with join filter node"}))
+                     node-expr-lookup)
+      :query node-expr-lookup
+
+      ;; This error should only be thrown if there are changes to the compilation of the beta-graph
+      ;; such as an addition of a node type.
+      (throw (ex-info "Invalid node type encountered while compiling rulebase."
+                      {:node beta-node})))))
+
 (sc/defn extract-exprs :- schema/NodeExprLookup
-  "Walks the Alpha and Beta graphs and extracts the expressions that will be used in the construction of the final network.
-   The extracted expressions are stored by their key, [<node-id> <field-key>], this allows for the function to be retrieved
-   after it has been compiled.
+  "Walks the alpha and beta graphs and extracts the expressions the final network is built from.
+   Returns a map of `[node-id expr-node-type]` to `[s-expr compilation-ctx]`, so each compiled fn can
+   be found by its key.
 
-   Note: The keys of the map returned carry the metadata that can be used during evaluation. This metadata will contain,
-   if available, the compile context, file and ns. This metadata is not stored on the expression itself because it will
-   contain forms that will fail to eval."
-  [beta-graph :- schema/BetaGraph
+   The compilation-ctx holds what evaluation may use: the compile context, and the file and ns when
+   known. It is kept beside the expression, not on it, because it holds forms that would fail to
+   eval."
+  [{:keys [backward-edges id-to-production-node id-to-condition-node]} :- schema/BetaGraph
    alpha-graph :- [schema/AlphaNode]]
-  (let [backward-edges (:backward-edges beta-graph)
-        handle-expr (fn [id->expr s-expr id expr-node-type compilation-ctx]
-                      ;; clj-kondo 2026.08.04 infers a numeric key from ham-fisted's assoc!, so ignore it.
-                      #_{:clj-kondo/ignore [:type-mismatch]}
-                      (hf/assoc! id->expr
-                                 [id expr-node-type]
-                                 [s-expr (assoc compilation-ctx expr-node-type s-expr)])
-                      id->expr)
+  (let [node-expr-lookup (hf/mut-map)]
 
-        ;; Like handle-expr, mutates and returns id->expr.
-        add-join-filter-expr! (fn [{:keys [prev id condition node-type msg]
-                                   {:keys [join-filter-expressions
-                                           join-filter-join-bindings
-                                           new-bindings
-                                           env]} :beta-node}]
-                               (handle-expr prev
-                                            (compile-join-filter id
-                                                                 node-type
-                                                                 join-filter-expressions
-                                                                 join-filter-join-bindings
-                                                                 new-bindings
-                                                                 env)
-                                            id
-                                            :join-filter-expr
-                                            {:compile-ctx {:condition condition
-                                                           :join-filter-expressions join-filter-expressions
-                                                           :env env
-                                                           :msg msg}}))
+    (doseq [alpha-node alpha-graph]
+      (extract-exprs-from-alpha-node! node-expr-lookup alpha-node))
 
-        id->expr (reduce (fn add-alpha-nodes
-                           [prev alpha-node]
-                           (let [{:keys [id condition env]} alpha-node
-                                 {:keys [type constraints fact-binding args]} condition
-                                 cmeta (meta condition)]
-                             (handle-expr prev
-                                          (with-meta (compile-condition
-                                                      type id (first args) constraints
-                                                      fact-binding env)
-                                                        ;; Remove all metadata but file and line number
-                                                        ;; to protect from evaluating unsafe metadata
-                                                        ;; See PR 243 for more detailed discussion
-                                            (select-keys cmeta [:line :file]))
-                                          id
-                                          :alpha-expr
-                                          {:file (or (:file cmeta) *file*)
-                                           :compile-ctx {:condition condition
-                                                         :env env
-                                                         :msg "compiling alpha node"}})))
-                         (hf/mut-map)
-                         alpha-graph)
-        id->expr (reduce-kv (fn add-action-nodes
-                              [prev id production-node]
-                              (let [production (-> production-node :production)]
-                                (handle-expr prev
-                                             (with-meta (compile-action id
-                                                                        (:bindings production-node)
-                                                                        (:rhs production)
-                                                                        (:env production))
-                                               (meta (:rhs production)))
-                                             id
-                                             :action-expr
-                                             ;; ProductionNode expressions can be arbitrary code, therefore we need the
-                                             ;; ns where the production was define so that we can compile the expression
-                                             ;; later.
-                                             {:ns (:ns-name production)
-                                              :file (-> production :rhs meta :file)
-                                              :compile-ctx {:production production
-                                                            :msg "compiling production node"}})))
-                            id->expr
-                            (:id-to-production-node beta-graph))
-        id->expr (reduce-kv
-                  (fn add-conditions [prev id beta-node]
-                    (let [condition (:condition beta-node)
-                          condition (if (symbol? condition)
-                                      (clojure.lang.RT/classForName ^String (name condition))
-                                      condition)]
-                      (case (or (:node-type beta-node)
-                                 ;; If there is no :node-type then the node is the ::root-condition
-                                 ;; however, creating a case for nil could potentially cause weird effects if something about the
-                                 ;; compilation of the beta graph changes. Therefore making an explicit case for ::root-condition
-                                 ;; and if there was anything that wasn't ::root-condition this case statement will fail rather than
-                                 ;; failing somewhere else.
-                                beta-node)
-                        ::root-condition prev
+    (doseq [[id production-node] id-to-production-node]
+      (extract-exprs-from-production-node! node-expr-lookup id production-node))
 
-                        :join (if (or (root-node? backward-edges id)
-                                      (not (:join-filter-expressions beta-node)))
-                                 ;; This is either a RootJoin or HashJoin node, in either case they do not have an expression
-                                 ;; to capture.
-                                prev
-                                (add-join-filter-expr! {:prev prev
-                                                       :id id
-                                                       :beta-node beta-node
-                                                       :condition condition
-                                                       :node-type "ExpressionJoinNode"
-                                                       :msg "compiling expression join node"}))
-                        :negation (if (:join-filter-expressions beta-node)
-                                    (add-join-filter-expr! {:prev prev
-                                                           :id id
-                                                           :beta-node beta-node
-                                                           :condition condition
-                                                           :node-type "NegationWithJoinFilterNode"
-                                                           :msg "compiling negation with join filter node"})
-                                    prev)
-                        :test (handle-expr prev
-                                           (compile-test id (:constraints condition) (:env beta-node))
-                                           id
-                                           :test-expr
-                                           {:compile-ctx {:condition condition
-                                                          :env (:env beta-node)
-                                                          :msg "compiling test node"}})
-                        :accumulator (let [accum-result (handle-expr prev
-                                                                     (compile-accum id
-                                                                                    (if (:join-filter-expressions beta-node)
-                                                                                      "AccumulateWithJoinFilterNode"
-                                                                                      "AccumulateNode")
-                                                                                    (:accumulator beta-node)
-                                                                                    (:env beta-node))
-                                                                     id
-                                                                     :accum-expr
-                                                                     {:compile-ctx {:condition condition
-                                                                                    :accumulator (:accumulator beta-node)
-                                                                                    :env (:env beta-node)
-                                                                                    :msg "compiling accumulator"}})]
-                                       (if (:join-filter-expressions beta-node)
-                                         (add-join-filter-expr! {:prev accum-result
-                                                                :id id
-                                                                :beta-node beta-node
-                                                                :condition condition
-                                                                :node-type "AccumulateWithJoinFilterNode"
-                                                                :msg "compiling accumulate with join filter node"})
-                                         accum-result))
-                        :query prev
+    (doseq [[id beta-node] id-to-condition-node]
+      (extract-exprs-from-beta-node! {:node-expr-lookup node-expr-lookup
+                                      :id id
+                                      :beta-node beta-node
+                                      :is-root (root-node? backward-edges id)}))
 
-                         ;; This error should only be thrown if there are changes to the compilation of the beta-graph
-                         ;; such as an addition of a node type.
-                        (throw (ex-info "Invalid node type encountered while compiling rulebase."
-                                        {:node beta-node})))))
-                  id->expr
-                  (:id-to-condition-node beta-graph))]
-    (persistent! id->expr)))
+    (persistent! node-expr-lookup)))
 
 (def forms-per-eval-default
   "The default max number of forms that will be evaluated together as a single batch.
