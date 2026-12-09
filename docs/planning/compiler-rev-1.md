@@ -46,11 +46,17 @@ compile-time performance, and node sharing, with a priority summary at the end.
       `handle-expr` through the first is now two plain sequential steps (`let` + `if`).
       Verified by the full `make test` suite (`test-compiler` covers all three join-filter
       node types) — passing.
-- [ ] **B1, B3, C1, C2, C3 — not started.** Note that A1 did *not* address
-      B1: the fold still calls `to-dnf` via `condition-conjunctions`, and
-      `sort-conditions`/`analyze-condition` still call it separately, so the repeated
-      `to-dnf` + schema validation per condition remains until B1 is done. B2's remaining
-      flattenings (`field-name->accessors-used`, `compile-constraints`) happen in the
+- [x] **B1 — done.** The repeated `to-dnf` + `sc/validate` pass is gone.
+      `analyze-condition` now returns the `:dnf` it already computed; `sort-conditions` is a
+      thin public wrapper over a new private `analyze-and-sort-conditions` that returns those
+      analyzed maps; and the fold reuses each condition's `:dnf` (via `dnf->conjunctions`,
+      split out of `condition-conjunctions`) instead of calling `to-dnf` a second time.
+      Complex negations — where the fold replaces the condition — still recompute from the
+      replacement, since the analyzed `:dnf` is of the original. `condition-conjunctions` is
+      now `(dnf->conjunctions (to-dnf condition))`. Verified by the full `make test` suite —
+      passing.
+- [ ] **B3, C1, C2, C3 — not started.** B2's remaining flattenings
+      (`field-name->accessors-used`, `compile-constraints`) happen in the
       expression-compile phase (`extract-exprs`), per node id after sharing — a separate
       phase from `condition-to-node`, not addressed here.
 
@@ -102,7 +108,7 @@ thing more plainly.
 
 ## B. Compile-time performance
 
-### B1. Every condition goes through `to-dnf` (and `sc/validate schema/Condition`) at least twice per session build
+### B1. Every condition goes through `to-dnf` (and `sc/validate schema/Condition`) at least twice per session build — ✅ implemented
 
 `sort-conditions` → `analyze-condition` → `to-dnf` runs first, then `add-beta-production!`
 calls `to-dnf` again on each sorted condition, and `build-rule-node` did it again at
@@ -189,9 +195,8 @@ need care — but it's plausibly free sharing.
 1. **A1 + B1 together** — one analyzed-conditions pass, eliminating the duplicate
    `build-rule-node` traversal and the repeated `to-dnf` + schema validation.
    - [x] A1 implemented (fold extracted; see Status).
-   - [ ] B1 still outstanding — the fold's `condition-conjunctions` still re-runs
-         `to-dnf` (and its `sc/validate`) on conditions `analyze-condition` already
-         converted inside `sort-conditions`.
+   - [x] B1 implemented — `analyze-condition` returns `:dnf`, and the fold reuses it via
+         `dnf->conjunctions`, so `to-dnf` runs once per condition (see Status).
 2. **A2 + B2** — single constraint walk in `condition-to-node`.
    - [x] Implemented; see Status. The expression-phase flattenings noted in B2
          (`field-name->accessors-used`, `compile-constraints`) run per node id in

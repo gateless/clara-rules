@@ -710,6 +710,9 @@
                                ;; The condition that was analyzed
                                :condition schema/Condition
 
+                               ;; The condition converted to disjunctive normal form.
+                               :dnf schema/Condition
+
                                ;; Flag indicating it is an accumulator.
                                :is-accumulator sc/Bool}
   [condition :- schema/Condition]
@@ -727,7 +730,7 @@
                                                  [nested-condition])]
                             leaf-condition)
 
-;; A top level and of nested conditions, so just use them
+                          ;; A top level and of nested conditions, so just use them
                           :and
                           (rest dnf-condition)
 
@@ -737,7 +740,7 @@
     (reduce
      (fn [{:keys [bound unbound condition is-accumulator]} leaf-condition]
 
-;; The effective leaf for variable purposes may be contained in a negation or
+       ;; The effective leaf for variable purposes may be contained in a negation or
        ;; an accumulator, so extract it.
        (let [effective-leaf (condp = (condition-type leaf-condition)
                               :accumulator (:from leaf-condition)
@@ -772,6 +775,7 @@
          {:bound all-bound
           :unbound all-unbound
           :condition condition
+          :dnf dnf-condition
           :is-accumulator (or is-accumulator
                               (= :accumulator
                                  (condition-type leaf-condition)))}))
@@ -779,13 +783,14 @@
      {:bound #{}
       :unbound #{}
       :condition condition
+      :dnf dnf-condition
       :is-accumulator false}
      leaf-conditions)))
 
-(sc/defn sort-conditions :- [schema/Condition]
-  "Performs a topologic sort of conditions to ensure variables needed by
-   child conditions are bound."
-  [conditions :- [schema/Condition]]
+(defn- analyze-and-sort-conditions
+  "Topologically sorts `conditions` so that variables needed by later conditions are bound by
+   earlier ones. Returns each condition paired with its `analyze-condition` result."
+  [conditions]
   ;; Get the bound and unbound variables for all conditions and sort them.
   (let [classified-conditions (map analyze-condition conditions)]
 
@@ -794,9 +799,9 @@
            remaining-conditions classified-conditions]
 
       (if (empty? remaining-conditions)
-        ;; No more conditions to sort, so return the raw conditions
+        ;; No more conditions to sort, so return the analyzed conditions
         ;; in sorted order.
-        (map :condition sorted-conditions)
+        sorted-conditions
 
         ;; Unsatisfied conditions remain, so find ones we can satisfy.
         (let [satisfied? (fn [classified-condition]
@@ -849,10 +854,16 @@
                  updated-bindings
                  still-unsatisfied))))))
 
+(sc/defn sort-conditions :- [schema/Condition]
+  "Performs a topologic sort of conditions to ensure variables needed by
+   child conditions are bound."
+  [conditions :- [schema/Condition]]
+  (map :condition (analyze-and-sort-conditions conditions)))
+
 (defn- non-equality-unifications
   "Returns a set of unifications that do not use equality-based checks."
   [constraints]
-  (let [[bound-variables unbound-variables] (classify-variables constraints)]
+  (let [[bound-variables _unbound-variables] (classify-variables constraints)]
     (into (hs/set)
           (for [constraint constraints
                 :when (non-equality-unification? constraint bound-variables)]
@@ -1155,20 +1166,23 @@
       {:new-ids parent-ids
        :bindings bindings})))
 
-(defn- ^:private condition-conjunctions
-  "Returns the conjunctions of `condition`, converted to disjunctive normal form, as a sequence
-   of conjunctions, each a sequence of the leaf conditions of one disjunct."
-  [condition]
-  (let [dnf-expression (to-dnf condition)]
-    (for [expression (if (= :or (first dnf-expression)) ; Ignore top-level or in DNF.
-                       (rest dnf-expression)
-                       [dnf-expression])]
-      (if (= :and (first expression)) ; Ignore nested ands in DNF.
-        (rest expression)
-        [expression]))))
+(defn- dnf->conjunctions
+  "Splits an already-computed DNF expression into its conjunctions: a sequence of conjunctions, each
+   a sequence of the leaf conditions of one disjunct."
+  [dnf-expression]
+  (for [expression (if (= :or (first dnf-expression)) ; Ignore top-level or in DNF.
+                     (rest dnf-expression)
+                     [dnf-expression])]
+    (if (= :and (first expression)) ; Ignore nested ands in DNF.
+      (rest expression)
+      [expression])))
 
-(defn- ^:private fold-production-conditions
-  "Walks the conditions of `production`, in the order `sort-conditions` places them, replacing
+(defn- condition->conjunctions
+  [condition]
+  (dnf->conjunctions (to-dnf condition)))
+
+(defn- fold-production-conditions
+  "Walks the conditions of `production`, in the order `analyze-and-sort-conditions` places them, replacing
    each complex negation with its NegationResult trigger, as `get-complex-negation` describes,
    and extracting each condition's conjunctions, one per disjunct of its disjunctive normal
    form. Delegates to the given fns:
@@ -1188,10 +1202,10 @@
    so a pass that builds nodes can leave the ids each disjunct ended on there for the next
    condition to use as its parents. Returns the final `build-state`, folded from
    `seed-build-state`."
-  [production
-   seed-build-state
-   process-generated-rule-fn
-   process-conjunctions-fn]
+  [{:keys [production
+           seed-build-state
+           process-generated-rule-fn
+           process-conjunctions-fn]}]
   ;; Flatten conditions, removing an extraneous ands so we can process them independently.
   (let [flattened-conditions (for [condition (:lhs production)
                                    child-condition (if (#{'and :and} (first condition))
@@ -1199,27 +1213,31 @@
                                                      [condition])]
                                child-condition)
 
-        sorted-conditions (sort-conditions flattened-conditions)]
+        sorted-conditions (analyze-and-sort-conditions flattened-conditions)]
     (loop [previous-conditions []
-           [current-condition & remaining-conditions] sorted-conditions
+           [{:keys [condition dnf]} & remaining-conditions] sorted-conditions
            build-state seed-build-state]
-      (if current-condition
+      (if condition
         (let [ancestor-bindings (:bindings build-state)
               parent-ids (:new-ids build-state)
 
               {:keys [new-expression generated-rule]}
               (get-complex-negation previous-conditions
-                                    current-condition
+                                    condition
                                     ancestor-bindings
                                     production)
 
-              condition (or new-expression
-                            current-condition)]
+              ;; A complex negation replaces the condition, so its conjunctions must come from
+              ;; the replacement; otherwise reuse the :dnf the analysis already computed, so
+              ;; to-dnf is not run a second time for this condition.
+              conjunctions (if new-expression
+                             (condition->conjunctions new-expression)
+                             (dnf->conjunctions dnf))]
 
           (when (and generated-rule process-generated-rule-fn)
             (process-generated-rule-fn generated-rule))
 
-          (recur (conj previous-conditions current-condition)
+          (recur (conj previous-conditions condition)
                  remaining-conditions
                  (reduce (fn [build-state conjuncts]
                            (process-conjunctions-fn build-state
@@ -1230,24 +1248,24 @@
                          ;; Reset for this condition: each disjunct adds its own ending id.
                          (assoc build-state :new-ids [])
                          ;; Each disjunction contains a sequence of conjunctions.
-                         (condition-conjunctions condition))))
+                         conjunctions)))
 
         build-state))))
 
 (sc/defn build-rule-node :- schema/ProductionNode
   [production :- schema/Production]
   (when (:rhs production)
-    (let [{:keys [bindings]}
-          (fold-production-conditions production
-                                      {:bindings #{}}
-                                      nil
-                                      (fn add-conjunction-bindings
-                                        [build-state conjuncts ancestor-bindings _parent-ids production]
-                                        (let [{:keys [bindings]}
-                                              (get-condition-bindings conjuncts
-                                                                      (:env production)
-                                                                      ancestor-bindings)]
-                                          (update build-state :bindings set/union bindings))))]
+    (let [add-conjunction-bindings (fn add-conjunction-bindings
+                                     [build-state conjuncts ancestor-bindings _parent-ids production]
+                                     (let [{:keys [bindings]}
+                                           (get-condition-bindings conjuncts
+                                                                   (:env production)
+                                                                   ancestor-bindings)]
+                                       (update build-state :bindings set/union bindings)))
+          {:keys [bindings]}
+          (fold-production-conditions {:production production
+                                       :seed-build-state {:bindings #{}}
+                                       :process-conjunctions-fn add-conjunction-bindings})]
       {:node-type :production
        :production production
        :bindings bindings})))
@@ -1261,31 +1279,33 @@
    create-id-fn
    expr-strict-equiv-fn]
 
-  (let [{:keys [new-ids bindings]}
-        (fold-production-conditions production
-                                    ;; 0 is the id of the virtual root node, the parent of the
-                                    ;; first condition of a production that has none of its own.
-                                    {:new-ids [0]
-                                     :bindings #{}}
-                                    (fn add-generated-rule
-                                      [generated-rule]
-                                      (add-beta-production! generated-rule
-                                                            beta-graph
-                                                            create-id-fn
-                                                            expr-strict-equiv-fn))
-                                    (fn add-conjunction-nodes
-                                      [build-state conjuncts ancestor-bindings parent-ids production]
-                                      (let [{:keys [new-ids bindings]}
-                                            (add-beta-conjunction! conjuncts
-                                                                   parent-ids
-                                                                   (:env production)
-                                                                   ancestor-bindings
-                                                                   beta-graph
-                                                                   create-id-fn
-                                                                   expr-strict-equiv-fn)]
-                                        (-> build-state
-                                            (update :new-ids into new-ids)
-                                            (update :bindings set/union bindings)))))]
+  (let [add-generated-rule (fn add-generated-rule
+                             [generated-rule]
+                             (add-beta-production! generated-rule
+                                                   beta-graph
+                                                   create-id-fn
+                                                   expr-strict-equiv-fn))
+        add-conjunction-nodes (fn add-conjunction-nodes
+                                [build-state conjuncts ancestor-bindings parent-ids production]
+                                (let [{:keys [new-ids bindings]}
+                                      (add-beta-conjunction! conjuncts
+                                                             parent-ids
+                                                             (:env production)
+                                                             ancestor-bindings
+                                                             beta-graph
+                                                             create-id-fn
+                                                             expr-strict-equiv-fn)]
+                                  (-> build-state
+                                      (update :new-ids into new-ids)
+                                      (update :bindings set/union bindings))))
+        {:keys [new-ids bindings]}
+        (fold-production-conditions {:production production
+                                     ;; 0 is the id of the virtual root node, the parent of the
+                                     ;; first condition of a production that has none of its own.
+                                     :seed-build-state {:new-ids [0]
+                                                        :bindings #{}}
+                                     :process-generated-rule-fn add-generated-rule
+                                     :process-conjunctions-fn add-conjunction-nodes})]
 
     ;; No more conditions to add, so connect the production.
     (if (:rhs production)
