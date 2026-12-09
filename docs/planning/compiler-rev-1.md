@@ -38,7 +38,15 @@ compile-time performance, and node sharing, with a priority summary at the end.
       instead of a whole condition is a possible follow-up, but it is cross-cutting (schema,
       `compile-join-filter`, `beta-node->engine-node`, and the accumulator tooling merge all
       read it).
-- [ ] **A3, B1, B3, C1, C2, C3 — not started.** Note that A1 did *not* address
+- [x] **A3 — done.** Extracted a local `add-join-filter-expr` helper inside `extract-exprs`
+      that the `:join`, `:negation`, and `:accumulator` branches share; they differ only in
+      the node-type string and the compile message. The helper takes a map of named args
+      (six parameters) and destructures `beta-node` once, so its join-filter fields are bound
+      rather than pulled repeatedly. The accumulator's `cond->` that threaded a second
+      `handle-expr` through the first is now two plain sequential steps (`let` + `if`).
+      Verified by the full `make test` suite (`test-compiler` covers all three join-filter
+      node types) — passing.
+- [ ] **B1, B3, C1, C2, C3 — not started.** Note that A1 did *not* address
       B1: the fold still calls `to-dnf` via `condition-conjunctions`, and
       `sort-conditions`/`analyze-condition` still call it separately, so the repeated
       `to-dnf` + schema validation per condition remains until B1 is done. B2's remaining
@@ -83,7 +91,7 @@ The second call re-flattens/re-walks the same constraints the first just walked.
 `(set/difference constraint-bindings parent-bindings)` is the same thing. Trivial on its
 own, but representative of the multiple-walks problem in B2.
 
-### A3. `extract-exprs` repeats the join-filter block four times
+### A3. `extract-exprs` repeats the join-filter block four times — ✅ implemented
 
 The `compile-join-filter` call for `:join`, `:negation`, `:accumulator`, and inside the
 accumulator's `cond->` differ only in the node-type string and the `:msg`. A local helper
@@ -189,4 +197,5 @@ need care — but it's plausibly free sharing.
          (`field-name->accessors-used`, `compile-constraints`) run per node id in
          `extract-exprs`, after node sharing — out of scope for this item.
 3. **A3** — cosmetic, but cheap.
+   - [x] Implemented; see Status.
 4. **C2** — a research item with the largest potential payoff (network size / runtime).

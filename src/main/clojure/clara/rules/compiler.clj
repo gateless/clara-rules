@@ -922,7 +922,7 @@
         ;; structure on the constraint forms themselves: `=` would conflate code forms that are not
         ;; semantically equal as evaluable code; see clara.rules.compiler.expr.)
         join-filter-bindings (when join-filter-expressions
-                              (variables-as-keywords (:constraints join-filter-expressions)))]
+                               (variables-as-keywords (:constraints join-filter-expressions)))]
 
     (cond-> {:node-type node-type
              :condition condition
@@ -1366,6 +1366,26 @@
                                  [s-expr (assoc compilation-ctx expr-node-type s-expr)])
                       id->expr)
 
+        ;; Adds the join filter expression for a condition node. The :join, :negation, and
+        ;; :accumulator branches below all build one, differing only in the node-type string
+        ;; and the compile message, so they share this helper. Like handle-expr, it mutates
+        ;; and returns the id->expr map.
+        add-join-filter-expr (fn [{:keys [prev id condition node-type msg]
+                                   {:keys [join-filter-expressions join-filter-join-bindings new-bindings env]} :beta-node}]
+                               (handle-expr prev
+                                            (compile-join-filter id
+                                                                 node-type
+                                                                 join-filter-expressions
+                                                                 join-filter-join-bindings
+                                                                 new-bindings
+                                                                 env)
+                                            id
+                                            :join-filter-expr
+                                            {:compile-ctx {:condition condition
+                                                           :join-filter-expressions join-filter-expressions
+                                                           :env env
+                                                           :msg msg}}))
+
         id->expr (reduce (fn add-alpha-nodes
                            [prev alpha-node]
                            (let [{:keys [id condition env]} alpha-node
@@ -1427,33 +1447,19 @@
                                  ;; This is either a RootJoin or HashJoin node, in either case they do not have an expression
                                  ;; to capture.
                                 prev
-                                (handle-expr prev
-                                             (compile-join-filter id
-                                                                  "ExpressionJoinNode"
-                                                                  (:join-filter-expressions beta-node)
-                                                                  (:join-filter-join-bindings beta-node)
-                                                                  (:new-bindings beta-node)
-                                                                  (:env beta-node))
-                                             id
-                                             :join-filter-expr
-                                             {:compile-ctx {:condition condition
-                                                            :join-filter-expressions (:join-filter-expressions beta-node)
-                                                            :env (:env beta-node)
-                                                            :msg "compiling expression join node"}}))
+                                (add-join-filter-expr {:prev prev
+                                                       :id id
+                                                       :beta-node beta-node
+                                                       :condition condition
+                                                       :node-type "ExpressionJoinNode"
+                                                       :msg "compiling expression join node"}))
                         :negation (if (:join-filter-expressions beta-node)
-                                    (handle-expr prev
-                                                 (compile-join-filter id
-                                                                      "NegationWithJoinFilterNode"
-                                                                      (:join-filter-expressions beta-node)
-                                                                      (:join-filter-join-bindings beta-node)
-                                                                      (:new-bindings beta-node)
-                                                                      (:env beta-node))
-                                                 id
-                                                 :join-filter-expr
-                                                 {:compile-ctx {:condition condition
-                                                                :join-filter-expressions (:join-filter-expressions beta-node)
-                                                                :env (:env beta-node)
-                                                                :msg "compiling negation with join filter node"}})
+                                    (add-join-filter-expr {:prev prev
+                                                           :id id
+                                                           :beta-node beta-node
+                                                           :condition condition
+                                                           :node-type "NegationWithJoinFilterNode"
+                                                           :msg "compiling negation with join filter node"})
                                     prev)
                         :test (handle-expr prev
                                            (compile-test id (:constraints condition) (:env beta-node))
@@ -1462,34 +1468,27 @@
                                            {:compile-ctx {:condition condition
                                                           :env (:env beta-node)
                                                           :msg "compiling test node"}})
-                        :accumulator (cond-> (let [node-type (if (:join-filter-expressions beta-node)
-                                                               "AccumulateWithJoinFilterNode"
-                                                               "AccumulateNode")]
-                                               (handle-expr prev
-                                                            (compile-accum id
-                                                                           node-type
-                                                                           (:accumulator beta-node)
-                                                                           (:env beta-node))
-                                                            id
-                                                            :accum-expr
-                                                            {:compile-ctx {:condition condition
-                                                                           :accumulator (:accumulator beta-node)
-                                                                           :env (:env beta-node)
-                                                                           :msg "compiling accumulator"}}))
-
-                                       (:join-filter-expressions beta-node)
-                                       (handle-expr (compile-join-filter id
-                                                                         "AccumulateWithJoinFilterNode"
-                                                                         (:join-filter-expressions beta-node)
-                                                                         (:join-filter-join-bindings beta-node)
-                                                                         (:new-bindings beta-node)
-                                                                         (:env beta-node))
-                                                    id
-                                                    :join-filter-expr
-                                                    {:compile-ctx {:condition condition
-                                                                   :join-filter-expressions (:join-filter-expressions beta-node)
-                                                                   :env (:env beta-node)
-                                                                   :msg "compiling accumulate with join filter node"}}))
+                        :accumulator (let [accum-result (handle-expr prev
+                                                                     (compile-accum id
+                                                                                    (if (:join-filter-expressions beta-node)
+                                                                                      "AccumulateWithJoinFilterNode"
+                                                                                      "AccumulateNode")
+                                                                                    (:accumulator beta-node)
+                                                                                    (:env beta-node))
+                                                                     id
+                                                                     :accum-expr
+                                                                     {:compile-ctx {:condition condition
+                                                                                    :accumulator (:accumulator beta-node)
+                                                                                    :env (:env beta-node)
+                                                                                    :msg "compiling accumulator"}})]
+                                       (if (:join-filter-expressions beta-node)
+                                         (add-join-filter-expr {:prev accum-result
+                                                                :id id
+                                                                :beta-node beta-node
+                                                                :condition condition
+                                                                :node-type "AccumulateWithJoinFilterNode"
+                                                                :msg "compiling accumulate with join filter node"})
+                                         accum-result))
                         :query prev
 
                          ;; This error should only be thrown if there are changes to the compilation of the beta-graph
