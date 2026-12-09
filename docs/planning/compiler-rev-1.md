@@ -1,0 +1,144 @@
+# Compiler review 1: simplifications for building the rete network
+
+Review of `clara.rules.compiler` (`src/main/clojure/clara/rules/compiler.clj`), with
+`clara.rules.compiler.expr` (`src/main/clojure/clara/rules/compiler/expr.clj`) consulted
+for the sharing machinery. Findings only — no code changed. Grouped into simplifications,
+compile-time performance, and node sharing, with a priority summary at the end.
+
+## A. Simplifications
+
+### A1. `build-rule-node` is a read-only clone of `add-beta-production!`'s analysis pass
+
+`build-rule-node` exists only so `clara.rules/defrule` can compute the RHS `bindings` at
+macro-expansion time, before any session exists. To do that it reimplements the entire
+loop of `add-beta-production!`:
+
+- flatten `:lhs`,
+- `sort-conditions`,
+- `get-complex-negation`,
+- `to-dnf` and disjunction extraction,
+- `extract-exists`,
+- `get-condition-bindings` — which itself duplicates the `condition-to-node` / binding
+  math from `add-beta-conjunction!`.
+
+This is a drift hazard: any semantic change to how bindings are computed (like the #417
+and #357 fixes) has to be mirrored in both places. Worse, in `build-rule-node` the
+`get-complex-negation` call constructs the whole `generated-rule` map and immediately
+discards it, keeping only `:new-expression` — pure waste on top of the duplication.
+
+**Consolidation idea:** extract one analysis fn ("`analyze-conditions`") that walks sorted
+conditions and returns, per condition, its DNF conjunctions and the bindings they add.
+`build-rule-node` consumes just the bindings; `add-beta-production!` consumes the
+conjunctions *and* builds nodes from them. One analysis, two consumers.
+
+### A2. `new-bindings` is literally recomputed in `condition-to-node`
+
+```clojure
+constraint-bindings (variables-as-keywords (:constraints condition))
+new-bindings (set/difference (variables-as-keywords (:constraints condition)) parent-bindings)
+```
+
+The second call re-flattens/re-walks the same constraints the first just walked.
+`(set/difference constraint-bindings parent-bindings)` is the same thing. Trivial on its
+own, but representative of the multiple-walks problem in B2.
+
+### A3. `extract-exprs` repeats the join-filter block four times
+
+The `compile-join-filter` call for `:join`, `:negation`, `:accumulator`, and inside the
+accumulator's `cond->` differ only in the node-type string and the `:msg`. A local helper
+(e.g. `add-join-filter-expr!`) keyed on those two values would cut the ~120-line `case`
+noticeably. The `cond->` for `:accumulator` that threads a second `handle-expr` result
+through the first is also hard to read; two sequential `handle-expr` calls say the same
+thing more plainly.
+
+## B. Compile-time performance
+
+### B1. Every condition goes through `to-dnf` (and `sc/validate schema/Condition`) at least twice per session build
+
+`sort-conditions` → `analyze-condition` → `to-dnf` runs first, then `add-beta-production!`
+calls `to-dnf` again on each sorted condition, and `build-rule-node` did it again at
+`defrule` time. Schema validation inside `to-dnf` runs on every one of those calls. Since
+`analyze-condition` already computes the DNF leaf structure that the graph pass then
+re-derives, threading the analyzed result through (as in A1) eliminates a full DNF +
+validation pass per condition per compile. For large rulebases recompiled often, this is
+probably the largest single compile-time win available.
+
+### B2. `condition-to-node` walks the same constraints several times
+
+Per condition it does:
+
+- `variables-as-keywords` (×2–3 full `tree-seq` flattens),
+- `non-equality-unifications` (a `walk/postwalk` per constraint),
+- and later `field-name->accessors-used` / `compile-constraints` flatten again.
+
+These all happen once per *shared-node miss*, but the inputs are the same constraint
+sequence. A single per-condition analysis (one traversal producing constraint var sets,
+non-equality unifications, used fields) would collapse all of it.
+
+### B3. Minor: `sort-conditions`' loop re-scans `remaining-conditions` twice per iteration
+
+`some`/`filter`/`remove` each traverse `remaining-conditions` per loop iteration. With
+analyzed conditions memoized (B1) this becomes cheaper anyway; an O(n²) scan is
+acceptable for typical rule sizes, so leave the algorithm and just make its inputs free.
+
+## C. Node sharing opportunities
+
+### C1. The sharing key carries data that is a function of the key itself
+
+`->condition-sharing-key` wraps the whole node description from `condition-to-node`, which
+includes derived fields: `:new-bindings`, `:used-bindings`, `:join-bindings`,
+`:join-filter-join-bindings`. All of those are pure functions of (condition, env,
+ancestor-bindings), and ancestor-bindings is itself determined by the parent ids (same
+parent ids ⇒ same chain of conditions ⇒ same bindings). So they can never *differ* between
+two descriptions with an equal key — they only make the `ExprStrictEquiv`
+comparison/hash do more work. Keying on condition + env alone would be strictly safe and
+produce a smaller key. No sharing is gained, only per-node compare cost.
+
+### C2. The real missed sharing: parent-independent conditions — worth investigating, but subtle
+
+Today a condition node is shared only when its *exact* parent-id set matches. Consider a
+condition with empty `join-bindings` (it references nothing bound upstream — e.g.
+`[Person (= city "Boston")]` appearing as a second conjunct in one rule and a first
+conjunct in another). Its output token depends only on its own fact; the parent's token
+contributes nothing to matching or to element bindings. Semantically such a node is
+parent-independent, yet it currently gets a distinct beta node per parent context — and
+its alpha sibling is already globally shared, so you get one alpha and N structurally
+near-identical beta join nodes evaluating the same predicate.
+
+The catch is token *flow*, not token *content*: downstream join nodes expect tokens from
+their specific predecessor, and a merged node would activate from every parent that
+pointed at it, fanning extra activations into contexts that never wanted them — and the
+"chain position" that accumulates bindings for later conjuncts would no longer be unique.
+So this is a genuine structural idea (a "shared context-free condition node" keyed by
+description alone, with parent edges merged), but it needs engine-level thought about how
+a shared node's activations reach contexts with different expected parent sets. It's the
+one place where real network-size reduction is available.
+
+### C3. Alpha nodes keyed by `[condition env]` — verify whether `env` matters at all there
+
+`compile-condition` generates a fn taking `destructured-env`, but the body (assignments
+from accessors + `compile-constraints`) never references env-bound names in the normal
+case. If env genuinely cannot influence alpha matching (worth an audit of whether
+constraints may reference env locals), the alpha sharing key could drop env, letting
+conditions with equal constraints but different production `:env` share one alpha node.
+Given `env` is also carried on the `AlphaNode` record for tooling/inspection, this would
+need care — but it's plausibly free sharing.
+
+## Things that looked wrong but are actually fine
+
+- **Descending-id compile order** in `beta-graph->engine-nodes` and the child-ordering
+  comment — correct and well-justified.
+- **`sorted-set` for edges** — compile-time only, ordering requirement is documented; no
+  runtime cost.
+- **`gensym` in unnamed productions' complex-negation rule names** — doesn't leak into the
+  session cache key since generated rules never enter `productions`; only affects
+  determinism across recompiles, which the `:clara-rules/internal-salience` naming path
+  already special-cases.
+
+## Priority summary
+
+1. **A1 + B1 together** — one analyzed-conditions pass, eliminating the duplicate
+   `build-rule-node` traversal and the repeated `to-dnf` + schema validation.
+2. **A2 + B2** — single constraint walk in `condition-to-node`.
+3. **A3** — cosmetic, but cheap.
+4. **C2** — a research item with the largest potential payoff (network size / runtime).
