@@ -5,9 +5,24 @@ Review of `clara.rules.compiler` (`src/main/clojure/clara/rules/compiler.clj`), 
 for the sharing machinery. Findings only — no code changed. Grouped into simplifications,
 compile-time performance, and node sharing, with a priority summary at the end.
 
+## Status
+
+- [x] **A1 — done.** Extracted `fold-production-conditions` (with helper
+      `condition-conjunctions`), the single walk over a production's sorted conditions;
+      `build-rule-node` and `add-beta-production!` are now thin consumers of it, and
+      `add-beta-complex-negation!` is gone (its graph-side job moved to the fold's
+      `process-generated-rule-fn` callback). Verified against `test-rules`,
+      `test-negation`, `test-node-sharing`, `test-accumulation`, `test-exists`,
+      `test-bindings`, `test-dsl`, `test-queries`, `test-expr-strict-equiv`, and
+      `test-compiler` — all passing.
+- [ ] **A2, A3, B1, B2, B3, C1, C2, C3 — not started.** Note that A1 did *not* address
+      B1: the fold still calls `to-dnf` via `condition-conjunctions`, and
+      `sort-conditions`/`analyze-condition` still call it separately, so the repeated
+      `to-dnf` + schema validation per condition remains until B1 is done.
+
 ## A. Simplifications
 
-### A1. `build-rule-node` is a read-only clone of `add-beta-production!`'s analysis pass
+### A1. `build-rule-node` is a read-only clone of `add-beta-production!`'s analysis pass — ✅ implemented
 
 `build-rule-node` exists only so `clara.rules/defrule` can compute the RHS `bindings` at
 macro-expansion time, before any session exists. To do that it reimplements the entire
@@ -139,6 +154,10 @@ need care — but it's plausibly free sharing.
 
 1. **A1 + B1 together** — one analyzed-conditions pass, eliminating the duplicate
    `build-rule-node` traversal and the repeated `to-dnf` + schema validation.
+   - [x] A1 implemented (fold extracted; see Status).
+   - [ ] B1 still outstanding — the fold's `condition-conjunctions` still re-runs
+         `to-dnf` (and its `sc/validate`) on conditions `analyze-condition` already
+         converted inside `sort-conditions`.
 2. **A2 + B2** — single constraint walk in `condition-to-node`.
 3. **A3** — cosmetic, but cheap.
 4. **C2** — a research item with the largest potential payoff (network size / runtime).
