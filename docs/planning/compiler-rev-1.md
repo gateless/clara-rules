@@ -2,7 +2,8 @@
 
 Review of `clara.rules.compiler` (`src/main/clojure/clara/rules/compiler.clj`), with
 `clara.rules.compiler.expr` (`src/main/clojure/clara/rules/compiler/expr.clj`) consulted
-for the sharing machinery. Findings only — no code changed. Grouped into simplifications,
+for the sharing machinery. The review itself changed no code; the Status section below tracks
+what has since been implemented or skipped. Findings are grouped into simplifications,
 compile-time performance, and node sharing, with a priority summary at the end.
 
 ## Status
@@ -55,10 +56,34 @@ compile-time performance, and node sharing, with a priority summary at the end.
       replacement, since the analyzed `:dnf` is of the original. `condition-conjunctions` is
       now `(dnf->conjunctions (to-dnf condition))`. Verified by the full `make test` suite —
       passing.
-- [ ] **B3, C1, C2, C3 — not started.** B2's remaining flattenings
-      (`field-name->accessors-used`, `compile-constraints`) happen in the
-      expression-compile phase (`extract-exprs`), per node id after sharing — a separate
-      phase from `condition-to-node`, not addressed here.
+- [x] **B3 — skipped (not enough value).** The loop's `filter` + `remove` are two
+      traversals with the same predicate and could collapse to a single partition pass, but
+      this runs at compile time, once per production, over a short list — negligible. group-by
+      is not the right tool for a binary split (it builds an intermediate map), and the
+      predicate isn't fixed (the accumulator-deferral gate picks `satisfied-non-accum?` vs.
+      `satisfied?`), so a clean single pass isn't available. Left as-is.
+- [x] **C1 — skipped (risk outweighs benefit).** Shrinking the sharing key by dropping the
+      `parent-bindings`-derived fields (`:new-bindings`, `:used-bindings`, `:join-bindings`,
+      `:join-filter-join-bindings`) is only safe if same `parent-ids` ⇒ same `parent-bindings`.
+      The binding fold accumulates condition-determined `:used-bindings`, so the invariant
+      probably holds — but it cannot be proven across accumulators, complex negations, and
+      `:exists`, and the failure mode is incorrect node sharing (a correctness bug), while the
+      payoff is compile-time compare cost only. Too much risk for not enough benefit.
+- [x] **C2 — skipped (too dramatic for this branch).** Merging parent-independent condition
+      nodes is an engine-level restructure — a shared node's activations must reach contexts
+      with different expected parent sets — and its runtime/network payoff is unproven.
+- [x] **C3 — skipped (env must stay in the alpha key).** The alpha sharing key is `[condition env]`
+      (`to-alpha-graph` groups by what `expr-strict-equiv-fn` returns for `[condition env]`).
+      `env` genuinely affects alpha matching: `compile-condition` destructures env's keys into
+      locals (`destructured-env`), and constraints reference them — that is env's entire purpose
+      (e.g. `(let [x 1] (defrule r [:t (= x (:x this))]))`). Dropping `env` would merge rules
+      differing only in env (x=1 vs x=2) into one alpha node and match the wrong value — a
+      correctness bug. The only safe drop case (constraint references no env local) is degenerate
+      and would need free-variable analysis over constraint code. Nothing safe to gain.
+
+      (Note: B2's remaining flattenings — `field-name->accessors-used`, `compile-constraints` —
+      happen in the expression-compile phase (`extract-exprs`), per node id after sharing; a
+      separate phase from `condition-to-node`, deliberately out of B2's scope.)
 
 ## A. Simplifications
 
@@ -130,15 +155,19 @@ These all happen once per *shared-node miss*, but the inputs are the same constr
 sequence. A single per-condition analysis (one traversal producing constraint var sets,
 non-equality unifications, used fields) would collapse all of it.
 
-### B3. Minor: `sort-conditions`' loop re-scans `remaining-conditions` twice per iteration
+### B3. Minor: `sort-conditions`' loop re-scans `remaining-conditions` twice per iteration — skipped (not enough value)
 
-`some`/`filter`/`remove` each traverse `remaining-conditions` per loop iteration. With
-analyzed conditions memoized (B1) this becomes cheaper anyway; an O(n²) scan is
-acceptable for typical rule sizes, so leave the algorithm and just make its inputs free.
+`some`/`filter`/`remove` each traverse `remaining-conditions` per loop iteration. The
+`filter` + `remove` pair is the real redundancy (same predicate, complementary results — a
+single partition pass would yield both), but this runs at compile time, once per production,
+over a short list, so the win is negligible. group-by would build an intermediate map for a
+binary split, and the predicate isn't fixed (the accumulator-deferral gate chooses
+`satisfied-non-accum?` vs. `satisfied?`), so a clean single pass isn't available.
+**Decision: skip.**
 
 ## C. Node sharing opportunities
 
-### C1. The sharing key carries data that is a function of the key itself
+### C1. The sharing key carries data that is a function of the key itself — skipped (risk outweighs benefit)
 
 `->condition-sharing-key` wraps the whole node description from `condition-to-node`, which
 includes derived fields: `:new-bindings`, `:used-bindings`, `:join-bindings`,
@@ -149,7 +178,12 @@ two descriptions with an equal key — they only make the `ExprStrictEquiv`
 comparison/hash do more work. Keying on condition + env alone would be strictly safe and
 produce a smaller key. No sharing is gained, only per-node compare cost.
 
-### C2. The real missed sharing: parent-independent conditions — worth investigating, but subtle
+**Decision: skip.** The safety claim is not airtight on inspection: same `parent-ids` ⇒ same
+`parent-bindings` is not provable across accumulators, complex negations, and `:exists`, and the
+failure mode is incorrect node sharing — a correctness bug — for a compile-time compare-cost win
+only. Too much risk for not enough benefit.
+
+### C2. The real missed sharing: parent-independent conditions — skipped (too dramatic for this branch)
 
 Today a condition node is shared only when its *exact* parent-id set matches. Consider a
 condition with empty `join-bindings` (it references nothing bound upstream — e.g.
@@ -169,7 +203,10 @@ description alone, with parent edges merged), but it needs engine-level thought 
 a shared node's activations reach contexts with different expected parent sets. It's the
 one place where real network-size reduction is available.
 
-### C3. Alpha nodes keyed by `[condition env]` — verify whether `env` matters at all there
+**Decision: skip.** Too dramatic an engine-level change for this branch, and the
+runtime/network payoff is unproven.
+
+### C3. Alpha nodes keyed by `[condition env]` — skipped (env does affect matching)
 
 `compile-condition` generates a fn taking `destructured-env`, but the body (assignments
 from accessors + `compile-constraints`) never references env-bound names in the normal
@@ -178,6 +215,13 @@ constraints may reference env locals), the alpha sharing key could drop env, let
 conditions with equal constraints but different production `:env` share one alpha node.
 Given `env` is also carried on the `AlphaNode` record for tooling/inspection, this would
 need care — but it's plausibly free sharing.
+
+**Decision: skip.** The audit shows env *does* matter: `compile-condition` destructures env's
+keys into locals (`destructured-env`), and constraints reference them — that is env's entire
+purpose. So the `[condition env]` alpha key must keep env; dropping it would merge rules
+differing only in env and match the wrong value. The only safe drop case (constraint references
+no env local) is degenerate and would need free-variable analysis over constraint code. Nothing
+safe to gain.
 
 ## Things that looked wrong but are actually fine
 
@@ -203,4 +247,4 @@ need care — but it's plausibly free sharing.
          `extract-exprs`, after node sharing — out of scope for this item.
 3. **A3** — cosmetic, but cheap.
    - [x] Implemented; see Status.
-4. **C2** — a research item with the largest potential payoff (network size / runtime).
+4. **C2** — skipped: too dramatic a change for this branch, and the payoff is unproven.
