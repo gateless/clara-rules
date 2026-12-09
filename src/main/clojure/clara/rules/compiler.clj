@@ -905,7 +905,8 @@
 
                     condition)
 
-        ;; Variables used in the constraints
+        ;; Variables used in the constraints this node keeps. Walked once here; new-bindings
+        ;; below reuses this set instead of re-walking the same constraints.
         constraint-bindings (variables-as-keywords (:constraints condition))
 
         ;; Variables used in the condition.
@@ -913,16 +914,19 @@
                         (conj constraint-bindings (:fact-binding condition))
                         constraint-bindings)
 
-        new-bindings (set/difference (variables-as-keywords (:constraints condition))
-                                     parent-bindings)
-
-        join-filter-bindings (if join-filter-expressions
-                               (variables-as-keywords join-filter-expressions)
-                               nil)]
+        ;; Variables used by the join filter: the logic variables in the constraints moved to it.
+        ;; Those constraints are the only part of join-filter-expressions that can hold them; its
+        ;; other keys are metadata the filter compiler needs but never contains logic variables —
+        ;; :type is a class or namespaced symbol, :fact-binding is a keyword, and :args holds
+        ;; destructuring locals (never ?-prefixed). (We also deliberately avoid keying any
+        ;; structure on the constraint forms themselves: `=` would conflate code forms that are not
+        ;; semantically equal as evaluable code; see clara.rules.compiler.expr.)
+        join-filter-bindings (when join-filter-expressions
+                              (variables-as-keywords (:constraints join-filter-expressions)))]
 
     (cond-> {:node-type node-type
              :condition condition
-             :new-bindings new-bindings
+             :new-bindings (set/difference constraint-bindings parent-bindings)
              :used-bindings (set/union cond-bindings join-filter-bindings)}
       (seq env) (assoc :env env)
 

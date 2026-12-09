@@ -15,10 +15,36 @@ compile-time performance, and node sharing, with a priority summary at the end.
       `test-negation`, `test-node-sharing`, `test-accumulation`, `test-exists`,
       `test-bindings`, `test-dsl`, `test-queries`, `test-expr-strict-equiv`, and
       `test-compiler` — all passing.
-- [ ] **A2, A3, B1, B2, B3, C1, C2, C3 — not started.** Note that A1 did *not* address
+- [x] **A2 + B2 — done.** The duplicated `variables-as-keywords` re-walk (A2) is gone:
+      `new-bindings` reuses `constraint-bindings`. `join-filter-bindings` now walks only the
+      moved constraints (`:constraints` of `join-filter-expressions`); the old whole-map walk
+      also walked the non-`:constraints` keys, but those are metadata that never hold logic
+      variables (`:type` is a class/namespaced symbol, `:fact-binding` a keyword, `:args`
+      destructuring locals), so that part always yielded `#{}` and is dropped. Each constraint
+      is still walked exactly once (kept and moved are disjoint). Deliberately does **not**
+      build a map keyed on the constraint forms: that would compare them by `=`, conflating code
+      forms `=` equates but that are not semantically equal as evaluable code — the exact trap
+      `clara.rules.compiler.expr` exists to avoid. A first attempt keyed a per-constraint
+      variable map on the constraint forms and was reverted for this reason. Verified by a
+      differential check of old vs. new `condition-to-node` over a corpus of 12 conditions ×
+      envs × parent-binding sets (96 combinations, byte-identical output) plus the full
+      `make test` suite — all passing.
+
+      **Structural note (not yet acted on):** `join-filter-expressions` is typed as a
+      `LeafCondition` but is really "the filter predicate + the metadata the filter compiler
+      needs (`:type`, `:args`)" — a full condition map whose `:constraints` hold only the
+      non-equality predicates. The node's own `:condition` keeps the equality predicates and
+      `:original-constraints` preserves the full list. Restructuring it into a minimal descriptor
+      instead of a whole condition is a possible follow-up, but it is cross-cutting (schema,
+      `compile-join-filter`, `beta-node->engine-node`, and the accumulator tooling merge all
+      read it).
+- [ ] **A3, B1, B3, C1, C2, C3 — not started.** Note that A1 did *not* address
       B1: the fold still calls `to-dnf` via `condition-conjunctions`, and
       `sort-conditions`/`analyze-condition` still call it separately, so the repeated
-      `to-dnf` + schema validation per condition remains until B1 is done.
+      `to-dnf` + schema validation per condition remains until B1 is done. B2's remaining
+      flattenings (`field-name->accessors-used`, `compile-constraints`) happen in the
+      expression-compile phase (`extract-exprs`), per node id after sharing — a separate
+      phase from `condition-to-node`, not addressed here.
 
 ## A. Simplifications
 
@@ -46,7 +72,7 @@ conditions and returns, per condition, its DNF conjunctions and the bindings the
 `build-rule-node` consumes just the bindings; `add-beta-production!` consumes the
 conjunctions *and* builds nodes from them. One analysis, two consumers.
 
-### A2. `new-bindings` is literally recomputed in `condition-to-node`
+### A2. `new-bindings` is literally recomputed in `condition-to-node` — ✅ implemented
 
 ```clojure
 constraint-bindings (variables-as-keywords (:constraints condition))
@@ -78,7 +104,7 @@ re-derives, threading the analyzed result through (as in A1) eliminates a full D
 validation pass per condition per compile. For large rulebases recompiled often, this is
 probably the largest single compile-time win available.
 
-### B2. `condition-to-node` walks the same constraints several times
+### B2. `condition-to-node` walks the same constraints several times — ✅ implemented (within `condition-to-node`)
 
 Per condition it does:
 
@@ -159,5 +185,8 @@ need care — but it's plausibly free sharing.
          `to-dnf` (and its `sc/validate`) on conditions `analyze-condition` already
          converted inside `sort-conditions`.
 2. **A2 + B2** — single constraint walk in `condition-to-node`.
+   - [x] Implemented; see Status. The expression-phase flattenings noted in B2
+         (`field-name->accessors-used`, `compile-constraints`) run per node id in
+         `extract-exprs`, after node sharing — out of scope for this item.
 3. **A3** — cosmetic, but cheap.
 4. **C2** — a research item with the largest potential payoff (network size / runtime).
