@@ -213,3 +213,45 @@
                                    :compiler-cache false]))]
     (is (= #{{:?out {:type :out :v 2}}}
            (fire-out-query session {:type :in/a :v 1})))))
+
+(defn- build-session-recording-requires
+  "Builds a session of `rules` with no expression cache, recording each symbol passed to
+  `requiring-resolve` while it builds. Returns `{:session :required}`."
+  [rules]
+  (let [required (atom [])
+        requiring-resolve* requiring-resolve
+        session (with-redefs [requiring-resolve (fn [sym]
+                                                  (swap! required conj sym)
+                                                  (requiring-resolve* sym))]
+                  (com/mk-session [rules
+                                   :fact-type-fn :type
+                                   :cache false
+                                   :compiler-cache false]))]
+    {:session session
+     :required @required}))
+
+(deftest test-unresolved-handler-in-an-existing-namespace
+  ;; As for rules loaded from data: the namespace exists, the rule var does not, and the
+  ;; namespace is not on the classpath under its name.
+  (let [data-ns (create-ns 'clara.test-expr-cache.from-data)
+        _ (binding [*ns* data-ns] (refer 'clojure.core))
+        {:keys [session required]} (build-session-recording-requires
+                                    [(assoc rule-a
+                                            :ns-name (ns-name data-ns)
+                                            :handler 'clara.test-expr-cache.from-data/rule-a)
+                                     out-query])]
+    (testing "the namespace is not required again"
+      (is (empty? required)))
+    (testing "the RHS is eval'd"
+      (is (= #{{:?out {:type :out :v 2}}}
+             (fire-out-query session {:type :in/a :v 1}))))))
+
+(deftest test-handler-in-a-missing-namespace
+  (let [{:keys [session required]} (build-session-recording-requires
+                                    [(assoc rule-a :handler 'clara.test-expr-cache.never-defined/rule-a)
+                                     out-query])]
+    (testing "a namespace that does not exist is required from the classpath"
+      (is (= ['clara.test-expr-cache.never-defined/rule-a] required)))
+    (testing "when it is not there, the RHS is eval'd"
+      (is (= #{{:?out {:type :out :v 2}}}
+             (fire-out-query session {:type :in/a :v 1}))))))

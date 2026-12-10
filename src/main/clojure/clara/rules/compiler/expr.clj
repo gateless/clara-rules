@@ -155,9 +155,17 @@
 
 (defn- resolve-precompiled
   "Returns the rule var that holds the precompiled RHS fn, or nil when it is not available.
-   requiring-resolve loads its namespace from the classpath when needed."
+
+   A handler whose namespace exists resolves by `resolve` alone, so a missing var costs a map
+   lookup. Only a namespace that does not exist yet is loaded from the classpath, by
+   `requiring-resolve`, as when a rulebase is restored before its rule namespaces are loaded. A
+   namespace that exists without having been loaded by `require`, such as one built from data or
+   from class bytes, is not on the classpath: requiring it would search the classpath and throw,
+   once for every RHS of every compile."
   [handler]
-  (try (requiring-resolve handler) (catch Exception _ nil)))
+  (if (some-> handler namespace symbol find-ns)
+    (resolve handler)
+    (try (requiring-resolve handler) (catch Exception _ nil))))
 
 (def ^:private lhs-eval-ns
   "The namespace each expression without an `:ns`, i.e. every one but an RHS, is eval'd in. It
