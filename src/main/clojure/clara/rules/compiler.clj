@@ -5,6 +5,7 @@
   (:require [clara.rules.engine :as eng]
             [clara.rules.schema :as schema]
             [clara.rules.platform :refer [jeq-wrap] :as platform]
+            [clara.rules.compiler.codegen :as codegen]
             [clara.rules.compiler.expr :as expr]
             [clojure.core.cache.wrapped :as cache]
             [ham-fisted.api :as hf]
@@ -254,13 +255,14 @@
          ;; bind ?x to value-1, and then ensure value-1 and value-2 are equal below.
 
          ;; First assign each value in a let, so it is visible to subsequent expressions.
-         `(let [~@(for [variable variables
-                        let-expression [variable (first expression-values)]]
-                    let-expression)
+         ;; Every target is a simple symbol, so `let*`, which skips macroexpansion.
+         `(let* [~@(for [variable variables
+                         let-expression [variable (first expression-values)]]
+                     let-expression)
                 ;; Update the bindings produced by this expression.
                 ;; intentional shadowing here of the ?__bindings__ variable with each newly
                 ;; bound variables associated.
-                ~'?__bindings__ (assoc ~'?__bindings__ ~@(mapcat (juxt keyword identity) variables))]
+                 ~'?__bindings__ (assoc ~'?__bindings__ ~@(mapcat (juxt keyword identity) variables))]
 
             ;; If there is more than one expression value, we need to ensure they are
             ;; equal as well as doing the bind. This ensures that value-1 and value-2 are
@@ -315,7 +317,7 @@
   (let [fact-type (if (symbol? fact-type)
                     (try
                       (resolve fact-type)
-                      (catch Exception e
+                      (catch Exception _e
                         ;; We shouldn't have to worry about exceptions being thrown here according
                         ;; to `resolve`s docs.
                         ;; However, due to http://dev.clojure.org/jira/browse/CLJ-1403 being open
@@ -358,41 +360,32 @@
                                         [name (list accessor '?__fact__)])
                                       accessors)))
 
-        ;; The destructured environment, if any
-        destructured-env (if (> (count env) 0)
-                           {:keys (mapv #(symbol (name %)) (keys env))}
-                           '?__env__)
-
         ;; Initial bindings used in the return of the compiled condition expresion.
         initial-bindings (if result-binding {result-binding '?__fact__}  {})
 
         ;; Hardcoding the node-type and fn-type as we would only ever expect 'compile-condition' to be used for this scenario
         fn-name (mk-node-fn-name "AlphaNode" node-id "AE")]
-    `(fn ~fn-name [~(add-meta '?__fact__ type)
-                   ~destructured-env]
-       (let [~@assignments
-             ~'?__bindings__ ~initial-bindings]
-         ~(compile-constraints constraints)))))
+    `(fn* ~fn-name [~(add-meta '?__fact__ type)
+                    ~'?__env__]
+          ~(codegen/->nested-let-forms (-> (codegen/->keyword-lookup-bindings '?__env__ (keys env))
+                                           (into assignments)
+                                           (conj '?__bindings__ initial-bindings))
+                                       (compile-constraints constraints)))))
 
 (defn compile-test-handler [node-id constraints env]
   (let [binding-keys (variables-as-keywords constraints)
 
-        ;; The destructured environment, if any
-        destructured-env (if (> (count env) 0)
-                           {:keys (mapv #(symbol (name %)) (keys env))}
-                           '?__env__)
-
         ;; Hardcoding the node-type and fn-type as we would only ever expect 'compile-test' to be used for this scenario
         fn-name (mk-node-fn-name "TestNode" node-id "TE")]
-    `(fn ~fn-name [~'?__token__ ~destructured-env]
-       ;; exceedingly unlikely that we'd have a test node without bound variables to be tested,
-       ;; however since the contract is that of arbitrary clojure there is nothing preventing users
-       ;; from defining tests that look outside the Session here. In such event, those without bound variables,
-       ;; we can avoid the bindings entirely.
-       ~(if (seq binding-keys)
-          `(let [{:keys [~@(map (comp symbol name) binding-keys)]} (:bindings ~'?__token__)]
-             (and ~@constraints))
-          `(and ~@constraints)))))
+    ;; exceedingly unlikely that we'd have a test node without bound variables to be tested,
+    ;; however since the contract is that of arbitrary clojure there is nothing preventing users
+    ;; from defining tests that look outside the Session here. In such event, those without bound variables,
+    ;; we can avoid the bindings entirely.
+    ;; The env is bound before the token's bindings, so a binding shadows an env key of its name.
+    `(fn* ~fn-name [~'?__token__ ~'?__env__]
+          ~(codegen/->nested-let-forms (into (codegen/->keyword-lookup-bindings '?__env__ (keys env))
+                                             (codegen/->token-binding-lookups binding-keys))
+                                       `(and ~@constraints)))))
 
 (defn compile-test [node-id constraints env]
   (compile-test-handler node-id constraints env))
@@ -408,20 +401,17 @@
         rhs-bindings-used (variables-as-keywords rhs)
         token-binding-keys (sequence
                             (filter rhs-bindings-used)
-                            binding-keys)
-
-        ;; The destructured environment, if any.
-        destructured-env (if (pos? (count env))
-                           {:keys (mapv (comp symbol name) (keys env)) :as '?__env__}
-                           '?__env__)
-        destructured-bindings (if (pos? (count token-binding-keys))
-                                {{:keys (mapv (comp symbol name) token-binding-keys)} :bindings
-                                 :as '?__token__}
-                                '?__token__)]
-    `(fn ~action-name [~destructured-bindings ~destructured-env]
-       ;; similar to test nodes, nothing in the contract of an RHS enforces that bound variables must be used.
-       ;; similarly we will not bind anything in this event, and thus the let block would be superfluous.
-       ~rhs)))
+                            binding-keys)]
+    ;; similar to test nodes, nothing in the contract of an RHS enforces that bound variables must be used.
+    ;; similarly we will not bind anything in this event, and thus the let block would be superfluous.
+    ;; The token's bindings are bound before the env, so an env key shadows a binding of its name, as
+    ;; when both were destructured in the fn's params in that order.
+    ;; `clara.rules/defrule` splices this fn's params and body into an arity of its own, so the shape
+    ;; `(fn* name [params] body)` is relied on.
+    `(fn* ~action-name [~'?__token__ ~'?__env__]
+          ~(codegen/->nested-let-forms (into (codegen/->token-binding-lookups token-binding-keys)
+                                             (codegen/->keyword-lookup-bindings '?__env__ (keys env)))
+                                       rhs))))
 
 (defn compile-action
   "Compile the right-hand-side action of a rule, returning a function to execute it."
@@ -434,15 +424,11 @@
 (defn compile-accum
   "Used to create accumulators that take the environment into account."
   [node-id node-type accum env]
-  (let [destructured-env
-        (if (> (count env) 0)
-          {:keys (mapv #(symbol (name %)) (keys env))}
-          '?__env__)
-
-        ;; AccE will stand for AccumExpr
+  (let [;; AccE will stand for AccumExpr
         fn-name (mk-node-fn-name node-type node-id "AccE")]
-    `(fn ~fn-name [~destructured-env]
-       ~accum)))
+    `(fn* ~fn-name [~'?__env__]
+          ~(codegen/->nested-let-forms (codegen/->keyword-lookup-bindings '?__env__ (keys env))
+                                       accum))))
 
 (defn compile-join-filter
   "Compiles to a predicate function that ensures the given items can be unified. Returns a ready-to-eval
@@ -456,10 +442,6 @@
   The function created here returns truthy if the given fact satisfies the criteria."
   [node-id node-type {:keys [type constraints args] :as unification-condition} ancestor-bindings element-bindings env]
   (let [accessors (field-name->accessors-used type constraints)
-
-        destructured-env (if (> (count env) 0)
-                           {:keys (mapv #(symbol (name %)) (keys env))}
-                           '?__env__)
 
         destructured-fact (first args)
 
@@ -482,20 +464,19 @@
 
         ;; JFE will stand for JoinFilterExpr
         fn-name (mk-node-fn-name node-type node-id "JFE")]
-    `(fn ~fn-name
-       [~'?__token__
-        ~(add-meta '?__fact__ type)
-        ~'?__element-bindings__
-        ~destructured-env]
-       (let [~@fact-assignments
-             ;; We should always have some form of bound variables here, however in the event that we ever didn't
-             ;; there would be no need to generate non-existent bindings.
-             ~@(when (seq element-bindings)
-                 [{:keys (mapv (comp symbol name) element-bindings)} '?__element-bindings__])
-             ~@(when (seq token-binding-keys)
-                 [{:keys (mapv (comp symbol name) token-binding-keys)} (list :bindings '?__token__)])
-             ~'?__bindings__ {}]
-         ~(compile-constraints constraints equality-only-variables)))))
+    ;; We should always have some form of bound variables here, however in the event that we ever didn't
+    ;; there would be no need to generate non-existent bindings.
+    `(fn* ~fn-name
+          [~'?__token__
+           ~(add-meta '?__fact__ type)
+           ~'?__element-bindings__
+           ~'?__env__]
+          ~(codegen/->nested-let-forms (-> (codegen/->keyword-lookup-bindings '?__env__ (keys env))
+                                           (into fact-assignments)
+                                           (into (codegen/->keyword-lookup-bindings '?__element-bindings__ element-bindings))
+                                           (into (codegen/->token-binding-lookups token-binding-keys))
+                                           (conj '?__bindings__ {}))
+                                       (compile-constraints constraints equality-only-variables)))))
 
 (defn- expr-type [expression]
   (if (map? expression)
