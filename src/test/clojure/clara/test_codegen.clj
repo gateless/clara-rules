@@ -1,13 +1,13 @@
 (ns clara.test-codegen
   "The node expressions `com/compile-condition` and the other generators build with
-   `clara.rules.compiler.codegen`: `fn*` and `let*` with keys looked up by keyword, and no map
+   `clara.rules.compiler.expr`: `fn*` and `let*` with keys looked up by keyword, and no map
    destructuring but a condition's `:args`, which stay in a `let` of their own. Most tests build a
    session from rules that use the env, `:args`, result bindings, a test, an accumulator, a join
    filter and an RHS, then check both what the rules do and the forms."
   (:require [clara.rules :as r]
             [clara.rules.accumulators :as acc]
             [clara.rules.compiler :as com]
-            [clara.rules.compiler.codegen :as codegen]
+            [clara.rules.compiler.expr :as expr]
             [clara.rules.dsl :as dsl]
             [clojure.core.cache.wrapped :as cache]
             [clojure.test :refer [deftest is testing]]))
@@ -155,27 +155,78 @@
 
 (deftest test-keyword-lookup-bindings
   (is (= '[limit (:limit ?__env__) offset (:offset ?__env__)]
-         (codegen/->keyword-lookup-bindings '?__env__ [:limit :offset]))
+         (expr/->keyword-lookup-bindings '?__env__ [:limit :offset]))
       "a simple keyword is its own lookup")
   (is (= '[limit (:limit ?__env__) ns-key (:ns-key ?__env__)]
-         (codegen/->keyword-lookup-bindings '?__env__ ['limit :a/ns-key]))
+         (expr/->keyword-lookup-bindings '?__env__ ['limit :a/ns-key]))
       "a symbol or namespaced key is looked up by its name alone, as `{:keys [...]}` did")
-  (is (= [] (codegen/->keyword-lookup-bindings '?__env__ nil))))
+  (is (= [] (expr/->keyword-lookup-bindings '?__env__ nil))))
 
 (deftest test-token-binding-lookups
   (is (= '[?__token-bindings__ (:bindings ?__token__) ?v (:?v ?__token-bindings__)]
-         (codegen/->token-binding-lookups [:?v])))
-  (is (= [] (codegen/->token-binding-lookups []))
+         (expr/->token-binding-lookups [:?v])))
+  (is (= [] (expr/->token-binding-lookups []))
       "no bindings, no lookup of the token's `:bindings`"))
 
 (deftest test-nested-let-forms
-  (is (= 'body (codegen/->nested-let-forms [] 'body))
+  (is (= 'body (expr/->nested-let-forms [] 'body))
       "no bindings, no let")
   (is (= '(let* [a 1 b 2] body)
-         (codegen/->nested-let-forms '[a 1 b 2] 'body))
+         (expr/->nested-let-forms '[a 1 b 2] 'body))
       "simple symbol targets share one `let*`")
   (is (= `(~'let* [~'a 1]
                   (let [{:keys [~'v]} ~'?__fact__]
                     (~'let* [~'b 2] ~'body)))
-         (codegen/->nested-let-forms '[a 1 {:keys [v]} ?__fact__ b 2] 'body))
+         (expr/->nested-let-forms '[a 1 {:keys [v]} ?__fact__ b 2] 'body))
       "a destructuring target gets a `clojure.core/let` of its own, in binding order"))
+
+(deftest test-generated-forms-hold-no-source-position
+  (testing "a form clara builds carries no `:line` or `:column` of clara's own source"
+    ;; Read by `read-string`, so the rule's own code carries no position either.
+    (let [rule (assoc (read-string "{:name \"no-position-rule\"
+                                     :env {:limit 10}
+                                     :lhs [{:type :in/a :constraints [(= ?v (:v this)) (< ?v limit)]}
+                                           {:type :in/b
+                                            :args [{:keys [w]}]
+                                            :constraints [(= ?w w) (> ?w ?v)]}]
+                                     :rhs (clara.rules/insert! {:type :out :v ?v :limit limit})}")
+                      :ns-name (ns-name *ns*))
+          {:keys [exprs]} (build-session-recording-exprs [rule])
+          positioned (for [[_ expr] exprs
+                           subform (tree-seq coll? seq expr)
+                           :let [{:keys [line column]} (meta subform)]
+                           :when (or line column)]
+                       subform)]
+      (is (seq exprs))
+      (is (empty? positioned)
+          (pr-str (mapv #(binding [*print-meta* true] (pr-str %)) positioned))))))
+
+(defn- record-generator-calls
+  "Calls `f` with each node expression generator var of `com` replaced by one that records its kind
+   in the returned set, then calls the original."
+  [f]
+  (let [called (atom #{})
+        ->recording-generator (fn [kind generator]
+                                (fn record-call [& args]
+                                  (swap! called conj kind)
+                                  (apply generator args)))]
+    (with-redefs [com/compile-condition (->recording-generator :condition com/compile-condition)
+                  com/compile-test (->recording-generator :test com/compile-test)
+                  com/compile-test-handler (->recording-generator :test-handler com/compile-test-handler)
+                  com/compile-action (->recording-generator :action com/compile-action)
+                  com/compile-action-handler (->recording-generator :action-handler com/compile-action-handler)
+                  com/compile-accum (->recording-generator :accum com/compile-accum)
+                  com/compile-join-filter (->recording-generator :join-filter com/compile-join-filter)]
+      (f))
+    @called))
+
+(deftest test-generators-are-called-by-their-compiler-vars
+  (testing "replacing a generator var's root changes the forms clara compiles, as callers rely on"
+    (is (= #{:condition :test :test-handler :action :action-handler :accum :join-filter}
+           (record-generator-calls #(build-session-recording-exprs (->env-productions 10 1))))))
+  (testing "`defrule` generates its RHS by the `compile-action-handler` var"
+    (is (= #{:action-handler}
+           (record-generator-calls #(macroexpand-1 '(clara.rules/defrule recorded-rule
+                                                      [:in/a [{:keys [v]}] (= ?v v)]
+                                                      =>
+                                                      (clara.rules/insert! {:type :out :v ?v}))))))))

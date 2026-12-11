@@ -5,14 +5,13 @@
   (:require [clara.rules.engine :as eng]
             [clara.rules.schema :as schema]
             [clara.rules.platform :refer [jeq-wrap] :as platform]
-            [clara.rules.compiler.codegen :as codegen]
+            [clara.rules.compiler.eval :as ceval]
             [clara.rules.compiler.expr :as expr]
             [clojure.core.cache.wrapped :as cache]
             [ham-fisted.api :as hf]
             [ham-fisted.set :as hs]
             [ham-fisted.mut-map :as hm]
             [clojure.set :as set]
-            [clojure.string :as string]
             [clojure.walk :as walk]
             [schema.core :as sc])
   (:import [clara.rules.platform
@@ -33,8 +32,6 @@
             Accumulator
             NegationResult
             ISystemFact]
-           [java.beans
-            PropertyDescriptor]
            [clojure.lang
             IFn]))
 
@@ -117,74 +114,6 @@
                         ;; A map of [node-id field-name] to function.
                         node-expr-fn-lookup :- schema/NodeFnLookup])
 
-(defn- is-variable?
-  "Returns true if the given expression is a variable (a symbol prefixed by ?)"
-  [expr]
-  (and (symbol? expr)
-       (.startsWith (name expr) "?")))
-
-(defn- get-field-accessors
-  "Given a clojure.lang.IRecord subclass, returns a map of field name to a
-   symbol representing the function used to access it."
-  [cls]
-  (into {}
-        (for [field-name (clojure.lang.Reflector/invokeStaticMethod ^Class cls
-                                                                    "getBasis"
-                                                                    ^"[Ljava.lang.Object;" (make-array Object 0))]
-          ;; Do not preserve the metadata on the field names returned from
-          ;; IRecord.getBasis() since it may not be safe to eval this metadata
-          ;; in other contexts.  This mostly applies to :tag metadata that may
-          ;; be unqualified class names symbols at this point.
-          [(with-meta field-name {}) (symbol (str ".-" field-name))])))
-
-(defn- get-bean-accessors
-  "Returns a map of bean property name to a symbol representing the function used to access it."
-  [cls]
-  (into {}
-        ;; Iterate through the bean properties, returning tuples and the corresponding methods.
-        (for [^PropertyDescriptor property (seq (.. java.beans.Introspector
-                                                    (getBeanInfo cls)
-                                                    (getPropertyDescriptors)))
-              :let [read-method (.getReadMethod property)]
-              ;; In the event that there the class has an indexed property without a basic accessor we will simply skip
-              ;; the accessor as we will not know how to retrieve the value. see https://github.com/cerner/clara-rules/issues/446
-              :when read-method]
-          [(symbol (string/replace (.getName property) #"_" "-")) ; Replace underscore with idiomatic dash.
-           (symbol (str "." (.getName read-method)))])))
-
-(defn- effective-type*
-  [type]
-  (if (symbol? type)
-    (clojure.lang.RT/classForName ^String (name type))
-    type))
-
-(def effective-type
-  (memoize effective-type*))
-
-(defn- get-fields*
-  "Returns a map of field name to a symbol representing the function used to access it."
-  [type]
-  (let [type (effective-type type)]
-    (cond
-      (isa? type clojure.lang.IRecord) (get-field-accessors type)
-      (class? type) (get-bean-accessors type) ; Treat unrecognized classes as beans.
-      :else [])))
-
-(def get-fields
-  (memoize get-fields*))
-
-(defn- equality-expression? [expression]
-  (let [qualify-when-sym #(when-let [resolved (and (symbol? %)
-                                                   (resolve %))]
-                            (and (var? resolved)
-                                 (symbol (-> resolved meta :ns ns-name name)
-                                         (-> resolved meta :name name))))
-        op (first expression)]
-    ;; Check for unqualified = or == to support original Clara unification
-    ;; syntax where clojure.core/== was supposed to be excluded explicitly.
-    (boolean (or (#{'= '== 'clojure.core/= 'clojure.core/==} op)
-                 (#{'clojure.core/= 'clojure.core/==} (qualify-when-sym op))))))
-
 (defn read-only-expr
   [& _]
   true)
@@ -210,273 +139,147 @@
                         edata
                         e))))))
 
-(defn- compile-constraints
-  "Compiles a sequence of constraints into a structure that can be evaluated.
+;; Public API implemented in `expr`, each by the function of the same name with a `*` suffix. Only
+;; the public var below calls its `*` function; every other caller, this namespace included, calls
+;; the public var. The node expression generators among these are extension points whose roots a
+;; caller may replace, so a direct call of a `*` function would bypass a replacement. The project's
+;; clj-kondo config makes any other call of a `*` function a lint error.
 
-   Callers may also pass a collection of equality-only-variables, which instructs
-   this function to only do an equality check on them rather than create a unification binding."
-  ([exp-seq]
-   (compile-constraints exp-seq #{}))
-  ([exp-seq equality-only-variables]
+(def effective-type
+  "Returns the class the fact type `type` names when it is a symbol, else `type` itself. Memoized."
+  #_{:clj-kondo/ignore [:discouraged-var]}
+  expr/effective-type*)
 
-   (if (empty? exp-seq)
-     '?__bindings__
-     (let [[exp & rest-exp] exp-seq
-           variables (into #{}
-                           (filter (fn [item]
-                                     (and (symbol? item)
-                                          (= \? (first (name item)))
-                                          (not (equality-only-variables item))))
-                                   exp))
-           expression-values (remove variables (rest exp))
-           binds-variables? (and (equality-expression? exp)
-                                 (seq variables))
-
-           ;; if we intend on binding any variables at this level of the
-           ;; expression then future layers should not be able to rebind them.
-           ;; see https://github.com/cerner/clara-rules/issues/417 for more info
-           equality-only-variables (if binds-variables?
-                                     (into equality-only-variables
-                                           variables)
-                                     equality-only-variables)
-
-           compiled-rest (compile-constraints rest-exp equality-only-variables)]
-
-       (when (and binds-variables?
-                  (empty? expression-values))
-         (throw (ex-info (str "Malformed variable binding for " variables ". No associated value.")
-                         {:variables (map keyword variables)})))
-
-       (cond
-         binds-variables?
-         ;; Bind each variable with the first value we encounter.
-         ;; The additional equality checks are handled below so which value
-         ;; we bind to is not important. So an expression like (= ?x value-1 value-2) will
-         ;; bind ?x to value-1, and then ensure value-1 and value-2 are equal below.
-
-         ;; First assign each value in a let, so it is visible to subsequent expressions.
-         ;; Every target is a simple symbol, so `let*`, which skips macroexpansion.
-         `(let* [~@(for [variable variables
-                         let-expression [variable (first expression-values)]]
-                     let-expression)
-                ;; Update the bindings produced by this expression.
-                ;; intentional shadowing here of the ?__bindings__ variable with each newly
-                ;; bound variables associated.
-                 ~'?__bindings__ (assoc ~'?__bindings__ ~@(mapcat (juxt keyword identity) variables))]
-
-            ;; If there is more than one expression value, we need to ensure they are
-            ;; equal as well as doing the bind. This ensures that value-1 and value-2 are
-            ;; equal.
-            ~(if (> (count expression-values) 1)
-
-               `(if ~(cons '= expression-values) ~compiled-rest nil)
-               ;; No additional values to check, so move on to the rest of
-               ;; the expression
-               compiled-rest))
-
-         ;; A contraint that is empty doesn't need to be added as a check,
-         ;; simply move on to the rest
-         (empty? exp)
-         compiled-rest
-
-         ;; No variables to unify, so simply check the expression and
-         ;; move on to the rest.
-         :else
-         `(if ~exp ~compiled-rest nil))))))
+(def get-fields
+  "Returns a map of each field name of the fact type `type` to the symbol of its accessor: a record's
+   fields, by `.-field`, or a Java bean's properties, by their read method, with underscores in the
+   name replaced by dashes. Empty for any other type. Memoized."
+  #_{:clj-kondo/ignore [:discouraged-var]}
+  expr/get-fields*)
 
 (defn flatten-expression
-  "Flattens expression as clojure.core/flatten does, except will flatten
-   anything that is a collection rather than specifically sequential."
+  "Flattens `expression` as `clojure.core/flatten` does, except that it flattens any collection,
+   not only sequential ones."
   [expression]
-  (filter (complement coll?)
-          (tree-seq coll? seq expression)))
+  #_{:clj-kondo/ignore [:discouraged-var]}
+  (expr/flatten-expression* expression))
 
 (defn variables-as-keywords
-  "Returns a set of the symbols in the given s-expression that start with '?' as keywords"
+  "Returns the set of variables in the s-expression `expression`, the symbols that start with `?`,
+   as keywords."
   [expression]
-  (into #{} (for [item (flatten-expression expression)
-                  :when (is-variable? item)]
-              (keyword  item))))
+  #_{:clj-kondo/ignore [:discouraged-var]}
+  (expr/variables-as-keywords* expression))
 
 (defn field-name->accessors-used
-  "Returns a map of field name to accessors for any field names of type used
-   in the constraints."
+  "Returns a map of the field names of the fact type `type` that `constraints` use to the symbols
+   of their accessors, see `get-fields`."
   [type constraints]
-  (let [field-name->accessor (get-fields type)
-        all-fields (set (keys field-name->accessor))
-        fields-used (into #{}
-                          (filter all-fields)
-                          (flatten-expression constraints))]
-    (into {}
-          (filter (comp fields-used key))
-          field-name->accessor)))
-
-(defn- add-meta
-  "Helper function to add metadata."
-  [fact-symbol fact-type]
-  (let [fact-type (if (symbol? fact-type)
-                    (try
-                      (resolve fact-type)
-                      (catch Exception _e
-                        ;; We shouldn't have to worry about exceptions being thrown here according
-                        ;; to `resolve`s docs.
-                        ;; However, due to http://dev.clojure.org/jira/browse/CLJ-1403 being open
-                        ;; still, it is safer to catch any exceptions thrown.
-                        fact-type))
-                    fact-type)]
-    (if (class? fact-type)
-      (vary-meta fact-symbol assoc :tag (symbol (.getName ^Class fact-type)))
-      fact-symbol)))
+  #_{:clj-kondo/ignore [:discouraged-var]}
+  (expr/field-name->accessors-used* type constraints))
 
 (defn mk-node-fn-name
-  "A simple helper function to maintain a consistent pattern for naming anonymous functions in the rulebase.
+  "Returns the name of a generated node fn, for a consistent naming pattern across the rulebase.
 
-   node-type - expected to align with one of the types of nodes defined in clara.rules.engine, and node-type->abbreviated-type.
-   node-id - expected to be an integer
-   fn-type - an identifier for what the function means to the node
-
-   fn-type is required as some nodes might have multiple functions associated to them, ex. Accumulator nodes containing
-   filter functions."
+   * `node-type` - one of the node types of `clara.rules.engine`, a key of
+     `eng/node-type->abbreviated-type`.
+   * `node-id` - the node's id, reported when `node-type` is unknown.
+   * `fn-type` - what the fn is for the node, since a node can have more than one fn, e.g. an
+     accumulate node with a join filter."
   [node-type node-id fn-type]
-  (if-let [abbreviated-node-type (get eng/node-type->abbreviated-type node-type)]
-    (symbol (str abbreviated-node-type "-" fn-type))
-    (throw (ex-info "Unrecognized node type"
-                    {:node-type node-type
-                     :node-id node-id
-                     :fn-type fn-type}))))
+  #_{:clj-kondo/ignore [:discouraged-var]}
+  (expr/mk-node-fn-name* node-type node-id fn-type))
 
 (defn compile-condition
-  "Returns a function definition that can be used in alpha nodes to test the condition."
+  "Returns the form of the fn an alpha node tests a fact with, for a condition on the fact type
+   `type`. The fn takes the fact and the env, and returns the bindings that `constraints` make, with
+   the fact under `result-binding` when given, or nil when the fact fails a constraint.
+
+   `destructured-fact`, the condition's first `:args`, binds the fact for the constraints when given.
+   Else the constraints see the fact as `this`, and each field of `type` they use by its name. The
+   env's keys are bound by name.
+
+   An extension point: clara generates every alpha node's form by this var, so a caller may replace
+   its root, e.g. with `alter-var-root`, to transform the forms."
   [type node-id destructured-fact constraints result-binding env]
-  (let [;; Get a map of fieldnames to access function symbols.
-        accessors (field-name->accessors-used type constraints)
-        ;; The assignments should use the argument destructuring if provided, or default to accessors otherwise.
-        assignments (if destructured-fact
-                      ;; Simply destructure the fact if arguments are provided.
-                      [destructured-fact '?__fact__]
-                      ;; No argument provided, so use our default destructuring logic.
-                      (concat '(this ?__fact__)
-                              (mapcat (fn [[name accessor]]
-                                        [name (list accessor '?__fact__)])
-                                      accessors)))
+  #_{:clj-kondo/ignore [:discouraged-var]}
+  (expr/compile-condition* type node-id destructured-fact constraints result-binding env))
 
-        ;; Initial bindings used in the return of the compiled condition expresion.
-        initial-bindings (if result-binding {result-binding '?__fact__}  {})
+(defn compile-test-handler
+  "Returns the form of a test node's fn. The fn takes a token and the env, and returns whether every
+   one of `constraints` holds, with the token's bindings that they use and the env's keys bound by
+   name. A binding shadows an env key of the same name.
 
-        ;; Hardcoding the node-type and fn-type as we would only ever expect 'compile-condition' to be used for this scenario
-        fn-name (mk-node-fn-name "AlphaNode" node-id "AE")]
-    `(fn* ~fn-name [~(add-meta '?__fact__ type)
-                    ~'?__env__]
-          ~(codegen/->nested-let-forms (-> (codegen/->keyword-lookup-bindings '?__env__ (keys env))
-                                           (into assignments)
-                                           (conj '?__bindings__ initial-bindings))
-                                       (compile-constraints constraints)))))
+   An extension point: clara generates every test node's form by this var, through `compile-test`,
+   so a caller may replace its root, e.g. with `alter-var-root`, to transform the forms."
+  [node-id constraints env]
+  #_{:clj-kondo/ignore [:discouraged-var]}
+  (expr/compile-test-handler* node-id constraints env))
 
-(defn compile-test-handler [node-id constraints env]
-  (let [binding-keys (variables-as-keywords constraints)
+(defn compile-test
+  "Returns the form of a test node's fn, by calling the `compile-test-handler` var.
 
-        ;; Hardcoding the node-type and fn-type as we would only ever expect 'compile-test' to be used for this scenario
-        fn-name (mk-node-fn-name "TestNode" node-id "TE")]
-    ;; exceedingly unlikely that we'd have a test node without bound variables to be tested,
-    ;; however since the contract is that of arbitrary clojure there is nothing preventing users
-    ;; from defining tests that look outside the Session here. In such event, those without bound variables,
-    ;; we can avoid the bindings entirely.
-    ;; The env is bound before the token's bindings, so a binding shadows an env key of its name.
-    `(fn* ~fn-name [~'?__token__ ~'?__env__]
-          ~(codegen/->nested-let-forms (into (codegen/->keyword-lookup-bindings '?__env__ (keys env))
-                                             (codegen/->token-binding-lookups binding-keys))
-                                       `(and ~@constraints)))))
-
-(defn compile-test [node-id constraints env]
+   An extension point: clara generates every test node's form by this var, so a caller may replace
+   its root, or `compile-test-handler`'s, e.g. with `alter-var-root`, to transform the forms."
+  [node-id constraints env]
   (compile-test-handler node-id constraints env))
 
 (defn compile-action-handler
+  "Returns the form of an RHS fn, `(fn* action-name [?__token__ ?__env__] body)`. The body runs `rhs`
+   with the token's bindings in `binding-keys` that `rhs` uses, and the env's keys, bound by name. An
+   env key shadows a binding of the same name.
+
+   `clara.rules/defrule` splices the params and body into an arity of the rule's var, so that shape
+   is part of this fn's contract.
+
+   An extension point: clara generates every RHS form by this var, through `compile-action` and
+   `clara.rules/defrule`, so a caller may replace its root, e.g. with `alter-var-root`, to transform
+   the forms."
   [action-name binding-keys rhs env]
-  (let [;; Avoid creating let bindings in the compile code that aren't actually used in the body.
-        ;; The bindings only exist in the scope of the RHS body, not in any code called by it,
-        ;; so this scanning strategy will detect all possible uses of binding variables in the RHS.
-        ;; Note that some strategies with macros could introduce bindings, but these aren't something
-        ;; we're trying to support.  If necessary a user could macroexpand their RHS code manually before
-        ;; providing it to Clara.
-        rhs-bindings-used (variables-as-keywords rhs)
-        token-binding-keys (sequence
-                            (filter rhs-bindings-used)
-                            binding-keys)]
-    ;; similar to test nodes, nothing in the contract of an RHS enforces that bound variables must be used.
-    ;; similarly we will not bind anything in this event, and thus the let block would be superfluous.
-    ;; The token's bindings are bound before the env, so an env key shadows a binding of its name, as
-    ;; when both were destructured in the fn's params in that order.
-    ;; `clara.rules/defrule` splices this fn's params and body into an arity of its own, so the shape
-    ;; `(fn* name [params] body)` is relied on.
-    `(fn* ~action-name [~'?__token__ ~'?__env__]
-          ~(codegen/->nested-let-forms (into (codegen/->token-binding-lookups token-binding-keys)
-                                             (codegen/->keyword-lookup-bindings '?__env__ (keys env)))
-                                       rhs))))
+  #_{:clj-kondo/ignore [:discouraged-var]}
+  (expr/compile-action-handler* action-name binding-keys rhs env))
 
 (defn compile-action
-  "Compile the right-hand-side action of a rule, returning a function to execute it."
+  "Returns the form of production node `node-id`'s RHS fn, by calling the `compile-action-handler`
+   var.
+
+   An extension point: clara generates the RHS form of every production node by this var, so a
+   caller may replace its root, or `compile-action-handler`'s, e.g. with `alter-var-root`, to
+   transform the forms."
   [node-id binding-keys rhs env]
   (let [;; Hardcoding the node-type and fn-type as we would only ever expect 'compile-action' to be used for this scenario
-        fn-name (mk-node-fn-name "ProductionNode" node-id "AE")
-        handler (compile-action-handler fn-name binding-keys rhs env)]
-    `~handler))
+        fn-name (mk-node-fn-name "ProductionNode" node-id "AE")]
+    (compile-action-handler fn-name binding-keys rhs env)))
 
 (defn compile-accum
-  "Used to create accumulators that take the environment into account."
+  "Returns the form of the fn that builds an accumulator node's accumulator. The fn takes the env
+   and returns the value of the `accum` expression, with the env's keys bound by name.
+
+   An extension point: clara generates every accumulator's form by this var, so a caller may replace
+   its root, e.g. with `alter-var-root`, to transform the forms."
   [node-id node-type accum env]
-  (let [;; AccE will stand for AccumExpr
-        fn-name (mk-node-fn-name node-type node-id "AccE")]
-    `(fn* ~fn-name [~'?__env__]
-          ~(codegen/->nested-let-forms (codegen/->keyword-lookup-bindings '?__env__ (keys env))
-                                       accum))))
+  #_{:clj-kondo/ignore [:discouraged-var]}
+  (expr/compile-accum* node-id node-type accum env))
 
 (defn compile-join-filter
-  "Compiles to a predicate function that ensures the given items can be unified. Returns a ready-to-eval
-  function that accepts the following:
+  "Returns the form of a join filter fn, a predicate that is truthy when a fact unifies with a token.
+   The fn takes:
 
-  * a token from the parent node
-  * the fact
-  * a map of bindings from the fact, which was typically computed on the alpha side
-  * an environment
+   * a token from the parent node
+   * the fact
+   * a map of bindings from the fact, typically computed on the alpha side
+   * the env
 
-  The function created here returns truthy if the given fact satisfies the criteria."
-  [node-id node-type {:keys [type constraints args] :as unification-condition} ancestor-bindings element-bindings env]
-  (let [accessors (field-name->accessors-used type constraints)
+   `unification-condition` is the condition whose `:constraints` unify, with its `:type` and
+   optional `:args`, which bind the fact as in `compile-condition`. `ancestor-bindings` are the
+   variables the token already binds, which the constraints only check for equality.
+   `element-bindings` are the variables the fact's bindings hold.
 
-        destructured-fact (first args)
-
-        fact-assignments (if destructured-fact
-                           ;; Simply destructure the fact if arguments are provided.
-                           [destructured-fact '?__fact__]
-                           ;; No argument provided, so use our default destructuring logic.
-                           (concat '(this ?__fact__)
-                                   (mapcat (fn [[name accessor]]
-                                             [name (list accessor '?__fact__)])
-                                           accessors)))
-
-        ;; Get the bindings used in the join filter expression that are pulled from
-        ;; the token. This is simply the bindings in the constraints with the newly
-        ;; created element bindings for this condition removed.
-        token-binding-keys (remove element-bindings (variables-as-keywords constraints))
-
-        equality-only-variables (into #{} (for [binding ancestor-bindings]
-                                            (symbol (name (keyword binding)))))
-
-        ;; JFE will stand for JoinFilterExpr
-        fn-name (mk-node-fn-name node-type node-id "JFE")]
-    ;; We should always have some form of bound variables here, however in the event that we ever didn't
-    ;; there would be no need to generate non-existent bindings.
-    `(fn* ~fn-name
-          [~'?__token__
-           ~(add-meta '?__fact__ type)
-           ~'?__element-bindings__
-           ~'?__env__]
-          ~(codegen/->nested-let-forms (-> (codegen/->keyword-lookup-bindings '?__env__ (keys env))
-                                           (into fact-assignments)
-                                           (into (codegen/->keyword-lookup-bindings '?__element-bindings__ element-bindings))
-                                           (into (codegen/->token-binding-lookups token-binding-keys))
-                                           (conj '?__bindings__ {}))
-                                       (compile-constraints constraints equality-only-variables)))))
+   An extension point: clara generates every join filter's form by this var, so a caller may replace
+   its root, e.g. with `alter-var-root`, to transform the forms."
+  [node-id node-type unification-condition ancestor-bindings element-bindings env]
+  #_{:clj-kondo/ignore [:discouraged-var]}
+  (expr/compile-join-filter* node-id node-type unification-condition ancestor-bindings element-bindings env))
 
 (defn- expr-type [expression]
   (if (map? expression)
@@ -589,7 +392,7 @@
   (let [found-complex (atom false)
         process-form (fn [form]
                        (when (and (seq? form)
-                                  (not (equality-expression? form))
+                                  (not (expr/equality-expression? form))
                                   (some (fn [sym] (and (symbol? sym)
                                                        (.startsWith (name sym) "?")
                                                        (not (previously-bound sym))))
@@ -655,9 +458,9 @@
             ;; Only top-level constraint forms can introduce new variable bindings.
             ;; If the top-level constraint is an equality expression, add the
             ;; bound variables to the set of bound variables.
-            (if (and (seq? constraint) (equality-expression? constraint))
+            (if (and (seq? constraint) (expr/equality-expression? constraint))
               [(->> (rest constraint)
-                    (filterv is-variable?)
+                    (filterv expr/is-variable?)
                     ;; A variable that was marked unbound in a previous expression should
                     ;; not be considered bound.
                     (remove free-variables)
@@ -667,7 +470,7 @@
                     ;; We already have checked this level symbols for bound variables.
                     (remove symbol?)
                     flatten-expression
-                    (filter is-variable?)
+                    (filter expr/is-variable?)
                     ;; Variables previously bound in an expression are not free.
                     (remove bound-variables)
                     (into free-variables))]
@@ -676,7 +479,7 @@
               ;; any variables that occur now are considered "free" variables.
               [bound-variables
                (->> (flatten-expression constraint)
-                    (filterv is-variable?)
+                    (filterv expr/is-variable?)
                     ;; Variables previously bound in an expression are not free.
                     (remove bound-variables)
                     (into free-variables))]))
@@ -1509,7 +1312,7 @@
 
    An expression found in the expression cache (the `:compiler-cache` option) under its key is not eval'd again.
    The key comes from the `:expr-sharing-key-fn` option when it is given, else from the `:hash-expr-fn` option as in
-   earlier versions, see `expr/compile-exprs`. Expressions with equal keys share one compiled fn, whichever batches
+   earlier versions, see `ceval/compile-exprs`. Expressions with equal keys share one compiled fn, whichever batches
    they are in. With `:expr-sharing-key-fn`, an expression whose key is nil is neither looked up nor cached, and is
    eval'd on its own.
 
@@ -1517,14 +1320,14 @@
    only `clojure.core`."
   [key->expr :- schema/NodeExprLookup
    options :- {sc/Keyword sc/Any}]
-  (expr/compile-exprs key->expr
-                      (into (select-keys options [:expr-sharing-key-fn :hash-expr-fn])
-                            {:read-only? (:read-only? options false)
-                             :read-only-expr read-only-expr
-                             :try-eval-fn try-eval-in-compilation-ctx
-                             :expr-cache (resolve-cache (:compiler-cache options) default-compiler-cache)
-                             :forms-per-eval (or (:forms-per-eval options)
-                                                 forms-per-eval-default)})))
+  (ceval/compile-exprs key->expr
+                       (into (select-keys options [:expr-sharing-key-fn :hash-expr-fn])
+                             {:read-only? (:read-only? options false)
+                              :read-only-expr read-only-expr
+                              :try-eval-fn try-eval-in-compilation-ctx
+                              :expr-cache (resolve-cache (:compiler-cache options) default-compiler-cache)
+                              :forms-per-eval (or (:forms-per-eval options)
+                                                  forms-per-eval-default)})))
 
 (defn safe-get
   "A helper function for retrieving a given key from the provided map. If the key doesn't exist within the map this
@@ -1776,13 +1579,13 @@
 ;; even though this is placed in a Java map.
 (deftype AlphaRootsWrapper [^JavaEqualityWrapper fact-type wrapped]
   Object
-  (equals [this other]
+  (equals [_this other]
     (let [other ^AlphaRootsWrapper other]
       (.equals fact-type (.fact_type other))))
 
   ;; Since know we will need to find the hashcode of this object in all cases just eagerly calculate it upfront
   ;; and avoid extra calls to hash later.
-  (hashCode [this] (.hash_code fact-type)))
+  (hashCode [_this] (.hash_code fact-type)))
 
 (defn alpha-roots-wrap
   [fact-type roots]

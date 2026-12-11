@@ -1,5 +1,6 @@
 (ns clara.rules.compiler.expr
-  "Compares the compiler's expressions strictly, and compiles them in batches.
+  "Rule expressions as data: the ?variables they bind and use, strict equivalence for node sharing,
+   and the node expression forms the compiler generates from them.
 
    Clojure's `=` equates expressions that compile differently: `1` and `1N`, `[a b]` and `(a b)`,
    `0.0` and `-0.0`, or a symbol with a type hint and one without. An
@@ -17,12 +18,11 @@
    The compiler shares network nodes by these comparisons; see the `:expr-strict-equiv-fn` option of
    `clara.rules.compiler/to-beta-graph`.
 
-   `compile-exprs` evals the expressions of a network's nodes in batches. Expressions with equal
-   cache keys share one compiled fn, within a batch and, through the expression cache, across
-   batches and sessions; see the `:expr-sharing-key-fn` option of `clara.rules/mk-session`."
-  (:require [clojure.core.cache.wrapped :as cache]
-            [ham-fisted.api :as hf])
-  (:import [clojure.lang IHashEq IRecord]))
+   This namespace is for internal use and may change without notice."
+  (:require [clara.rules.engine :as eng]
+            [clojure.string :as string])
+  (:import [clojure.lang IHashEq IRecord]
+           [java.beans PropertyDescriptor]))
 
 (def default-ignored-meta-keys
   "The metadata keys a comparison skips by default: the source position that the reader and
@@ -153,209 +153,369 @@
   [opts]
   (:expr-strict-equiv-fn opts default-expr-strict-equiv-fn))
 
-(defn- resolve-precompiled
-  "Returns the rule var that holds the precompiled RHS fn, or nil when it is not available.
+(defn ->keyword-lookup-bindings
+  "Returns `let*` bindings, a flat vector, that bind a local for each key of `ks` to its value in
+   the map named by the symbol `map-sym`, looked up by keyword invocation, `(:k map-sym)`. The
+   local and the lookup take the key's name alone, as `{:keys [...]}` destructuring of
+   `(symbol (name k))` did, so a key may be a keyword or a symbol.
 
-   A handler whose namespace exists resolves by `resolve` alone, so a missing var costs a map
-   lookup. Only a namespace that does not exist yet is loaded from the classpath, by
-   `requiring-resolve`, as when a rulebase is restored before its rule namespaces are loaded. A
-   namespace that exists without having been loaded by `require`, such as one built from data or
-   from class bytes, is not on the classpath: requiring it would search the classpath and throw,
-   once for every RHS of every compile."
-  [handler]
-  (if (some-> handler namespace symbol find-ns)
-    (resolve handler)
-    (try (requiring-resolve handler) (catch Exception _ nil))))
+   A simple keyword, the usual key, is its own lookup and gives its own symbol, so only other keys
+   pay to intern a keyword."
+  [map-sym ks]
+  (into []
+        (mapcat (fn [k]
+                  (if (simple-keyword? k)
+                    [(symbol k) (list k map-sym)]
+                    (let [key-name (name k)]
+                      [(symbol key-name) (list (keyword key-name) map-sym)]))))
+        ks))
 
-(def ^:private lhs-eval-ns
-  "The namespace each expression without an `:ns`, i.e. every one but an RHS, is eval'd in. It
-   refers `clojure.core` and nothing else: an LHS form qualifies every other var it references,
-   so it compiles to the same code whatever namespace the compiling thread is in."
-  (let [lhs-ns (create-ns 'clara.rules.compiler.gen.lhs-eval)]
-    (binding [*ns* lhs-ns]
-      (refer 'clojure.core))
-    lhs-ns))
+(defn ->token-binding-lookups
+  "Returns `let*` bindings, a flat vector, that bind a local for each of `binding-keys` to its value
+   in the `:bindings` of `?__token__`, or an empty vector when there are none."
+  [binding-keys]
+  (if (seq binding-keys)
+    ;; Built by `list`, not quoted: a quoted list carries this file's `:line` and `:column`
+    ;; into every generated form.
+    (into ['?__token-bindings__ (list :bindings '?__token__)]
+          (->keyword-lookup-bindings '?__token-bindings__ binding-keys))
+    []))
 
-(defn- build-sharing-cache-key
-  "Returns an expression's cache key from `expr-sharing-key-fn`, the `:expr-sharing-key-fn` option,
-   given `{:expr-kind :expr :ns-name}`, `:ns-name` for an RHS only."
-  [expr-sharing-key-fn expr-kind expr {:keys [ns]}]
-  (expr-sharing-key-fn (cond-> {:expr-kind expr-kind
-                                :expr expr}
-                         ns (assoc :ns-name ns))))
+(defn ->nested-let-forms
+  "Returns `body` inside nested lets that bind `bindings`, a flat vector of targets and inits, in
+   order. Each run of pairs whose targets are simple symbols becomes one `let*`. Any other target,
+   such as a condition's `:args` destructuring, keeps a `clojure.core/let` of its own. Returns `body`
+   alone when there are no bindings."
+  [bindings body]
+  (let [simple-target? (comp simple-symbol? first)]
+    (->> bindings
+         (partition 2)
+         (partition-by simple-target?)
+         reverse
+         (reduce (fn wrap-in-let [inner pairs]
+                   (list (if (simple-target? (first pairs)) 'let* `let)
+                         (into [] cat pairs)
+                         inner))
+                 body))))
 
-(defn- build-hash-cache-key
-  "Returns an expression's cache key from the `:hash-expr-fn` option `hash-expr-fn`, as in earlier
-   versions."
-  [hash-expr-fn _ expr compilation-ctx]
-  [(hash-expr-fn expr) (hash-expr-fn compilation-ctx)])
+(defn is-variable?
+  "Returns true if the given expression is a variable (a symbol prefixed by ?)"
+  [expr]
+  (and (symbol? expr)
+       (.startsWith (name expr) "?")))
 
-(defn- drop-cache-key
-  "Returns `compilation-ctx` without a `:cache-key`. A key from the `:expr-sharing-key-fn` option is
-   computed again from the form on every compile, so a stored copy is never read; it would only
-   be serialized with each rulebase, and go stale when the key fn changes. This also drops the
-   `:cache-key` that a rulebase compiled without the option holds."
-  [compilation-ctx _]
-  (dissoc compilation-ctx :cache-key))
+(defn- get-field-accessors
+  "Given a clojure.lang.IRecord subclass, returns a map of field name to a
+   symbol representing the function used to access it."
+  [cls]
+  (into {}
+        (for [field-name (clojure.lang.Reflector/invokeStaticMethod ^Class cls
+                                                                    "getBasis"
+                                                                    ^"[Ljava.lang.Object;" (make-array Object 0))]
+          ;; Do not preserve the metadata on the field names returned from
+          ;; IRecord.getBasis() since it may not be safe to eval this metadata
+          ;; in other contexts.  This mostly applies to :tag metadata that may
+          ;; be unqualified class names symbols at this point.
+          [(with-meta field-name {}) (symbol (str ".-" field-name))])))
 
-(defn- store-cache-key
-  [compilation-ctx cache-key]
-  (cond-> compilation-ctx
-    cache-key (assoc :cache-key cache-key)))
+(defn- get-bean-accessors
+  "Returns a map of bean property name to a symbol representing the function used to access it."
+  [cls]
+  (into {}
+        ;; Iterate through the bean properties, returning tuples and the corresponding methods.
+        (for [^PropertyDescriptor property (seq (.. java.beans.Introspector
+                                                    (getBeanInfo cls)
+                                                    (getPropertyDescriptors)))
+              :let [read-method (.getReadMethod property)]
+              ;; In the event that there the class has an indexed property without a basic accessor we will simply skip
+              ;; the accessor as we will not know how to retrieve the value. see https://github.com/cerner/clara-rules/issues/446
+              :when read-method]
+          [(symbol (string/replace (.getName property) #"_" "-")) ; Replace underscore with idiomatic dash.
+           (symbol (str "." (.getName read-method)))])))
 
-(defn- ->expr-cache-fns
-  "Returns the fns `compile-exprs` keys expressions in the expression cache with, as a map of:
+(defn- resolve-effective-type
+  [type]
+  (if (symbol? type)
+    (clojure.lang.RT/classForName ^String (name type))
+    type))
 
-   * `:cache-key-fn` - a fn of an expression's kind, form and compilation-ctx that returns its key.
-   * `:compilation-ctx-fn` - a fn of a compilation-ctx and that key that returns the ctx kept with
-     the compiled fn.
+(def effective-type*
+  "Returns the class a fact type symbol names, else the type. Memoized."
+  (memoize resolve-effective-type))
 
-   With the `:expr-sharing-key-fn` option, the key is what that fn returns, and the ctx holds no
-   `:cache-key`, see `drop-cache-key`. Without it, expressions are keyed as in earlier versions, by
-   the `:hash-expr-fn` option, `hash` by default, and the ctx holds the key as `:cache-key`."
-  [{:keys [expr-sharing-key-fn hash-expr-fn]
-    :or {hash-expr-fn hash}}]
-  (if expr-sharing-key-fn
-    {:cache-key-fn (partial build-sharing-cache-key expr-sharing-key-fn)
-     :compilation-ctx-fn drop-cache-key}
-    {:cache-key-fn (partial build-hash-cache-key hash-expr-fn)
-     :compilation-ctx-fn store-cache-key}))
+(defn- resolve-fields
+  "Returns a map of field name to a symbol representing the function used to access it."
+  [type]
+  (let [type (effective-type* type)]
+    (cond
+      (isa? type clojure.lang.IRecord) (get-field-accessors type)
+      (class? type) (get-bean-accessors type) ; Treat unrecognized classes as beans.
+      :else [])))
 
-(defn- get-handler
-  "Returns the symbol naming the var that holds an RHS precompiled, or nil. A deserialized
-   `compilation-ctx` holds it as `:handler`; in `clara.rules.compiler/mk-session` it comes from the
-   production, e.g. from `defrule`."
-  [compilation-ctx]
-  (or (:handler compilation-ctx)
-      (some-> compilation-ctx :compile-ctx :production :handler)))
+(def get-fields*
+  "Returns a map of a fact type's field names to their accessor symbols. Memoized."
+  (memoize resolve-fields))
 
-(defn- prepare-expr
-  "Returns `[:compiled [node-expr-key [fn compilation-ctx]]]` for an expression that needs no eval,
-   checked in this order:
+(defn equality-expression? [expression]
+  (let [qualify-when-sym #(when-let [resolved (and (symbol? %)
+                                                   (resolve %))]
+                            (and (var? resolved)
+                                 (symbol (-> resolved meta :ns ns-name name)
+                                         (-> resolved meta :name name))))
+        op (first expression)]
+    ;; Check for unqualified = or == to support original Clara unification
+    ;; syntax where clojure.core/== was supposed to be excluded explicitly.
+    (boolean (or (#{'= '== 'clojure.core/= 'clojure.core/==} op)
+                 (#{'clojure.core/= 'clojure.core/==} (qualify-when-sym op))))))
 
-   * a read-only session's, which is replaced by `read-only-expr`;
-   * an RHS whose `:handler` var resolves, see `resolve-precompiled`, whichever the `expr-cache`.
-     The var is used for normal var semantics, and is not cached since it already exists. Its ctx
-     keeps the `:handler`, so a serialized rulebase points at the var again;
-   * one found in `expr-cache` under its key.
+(defn- compile-constraints
+  "Compiles a sequence of constraints into a structure that can be evaluated.
 
-   Else returns `[:prepared prepared-expr]`, `prepared-expr` a map of `:node-expr-key`, `:expr`,
-   `:compilation-ctx`, `:cache-key` and `:dedupe-key` for `eval-prepared-exprs`. No key is computed
-   for an expression of the first two kinds. `expr-cache-fns` is from `->expr-cache-fns`."
-  [{:keys [read-only? read-only-expr expr-cache expr-cache-fns]}
-   [node-expr-key [expr compilation-ctx]]]
-  (let [{:keys [cache-key-fn compilation-ctx-fn]} expr-cache-fns
-        handler (when-not read-only?
-                  (get-handler compilation-ctx))
-        precompiled (some-> handler resolve-precompiled)
-        cache-key (when (and expr-cache
-                             (not read-only?)
-                             (not precompiled))
-                    (cache-key-fn (second node-expr-key) expr compilation-ctx))
-        compilation-ctx (cond-> (compilation-ctx-fn compilation-ctx cache-key)
-                          precompiled (assoc :handler handler))
-        compiled-expr (cond
-                        read-only? read-only-expr
-                        precompiled precompiled
-                        cache-key (cache/lookup expr-cache cache-key))]
-    (if compiled-expr
-      [:compiled [node-expr-key [compiled-expr compilation-ctx]]]
-      [:prepared {:node-expr-key node-expr-key
-                  :expr expr
-                  :compilation-ctx compilation-ctx
-                  :cache-key cache-key
-                  :dedupe-key (or cache-key node-expr-key)}])))
+   Callers may also pass a collection of equality-only-variables, which instructs
+   this function to only do an equality check on them rather than create a unification binding."
+  ([exp-seq]
+   (compile-constraints exp-seq #{}))
+  ([exp-seq equality-only-variables]
 
-(defn- batch-eval-exprs
-  "Evals the `:expr` of each of `prepared` as one batch and returns their fns in order, adding each to
-   `expr-cache` under its `:cache-key` when that is non-nil. When the batch fails, evals each
-   expression on its own with `try-eval-fn`, given the expression and its `:compilation-ctx`, so the
-   failing expression is reported with its context."
-  [expr-cache try-eval-fn prepared]
-  (try
-    (mapv (fn cache-compiled-expr [compiled-expr {:keys [cache-key]}]
-            (when cache-key
-              (cache/miss expr-cache cache-key compiled-expr))
-            compiled-expr)
-          (eval (mapv :expr prepared))
-          prepared)
-    (catch Exception e
-      ;; Using mapv here rather than map to avoid laziness, otherwise compilation failure might
-      ;; fall into the throw below for the wrong reason.
-      (mapv (fn [{:keys [expr compilation-ctx]}]
-              (try-eval-fn expr compilation-ctx))
-            prepared)
-      ;; If none of the rules are the issue, it is likely that the
-      ;; size of the code trying to be evaluated has exceeded the limit
-      ;; set by java.
-      (throw (ex-info (str "There was a failure while batch evaling the node expressions, " \newline
-                           "but wasn't present when evaling them individually. This likely indicates " \newline
-                           "that the method size exceeded the maximum set by the jvm, see the cause for the actual error.")
-                      {:compilation-ctxs (mapv :compilation-ctx prepared)}
-                      e)))))
+   (if (empty? exp-seq)
+     '?__bindings__
+     (let [[exp & rest-exp] exp-seq
+           variables (into #{}
+                           (filter (fn [item]
+                                     (and (symbol? item)
+                                          (= \? (first (name item)))
+                                          (not (equality-only-variables item))))
+                                   exp))
+           expression-values (remove variables (rest exp))
+           binds-variables? (and (equality-expression? exp)
+                                 (seq variables))
 
-(defn- eval-prepared-exprs
-  "Evals the `prepared` expressions of one batch, each a map from `prepare-expr`, and returns
-   `[node-expr-key [fn compilation-ctx]]` for each. Expressions with equal `:dedupe-key`s are
-   eval'd once and share the one fn. A batch looks up all its expressions before it evals any, so
-   this is what lets equal keys in one batch share, as equal keys in different batches do through
-   the cache, and makes sharing independent of where `:forms-per-eval` cuts the batches."
-  [expr-cache try-eval-fn prepared]
-  (let [distinct-prepared (->> prepared
-                               (group-by :dedupe-key)
-                               vals
-                               (mapv first))
-        dedupe-key->fn (zipmap (mapv :dedupe-key distinct-prepared)
-                               (batch-eval-exprs expr-cache try-eval-fn distinct-prepared))]
-    (mapv (fn [{:keys [node-expr-key compilation-ctx dedupe-key]}]
-            [node-expr-key [(dedupe-key->fn dedupe-key) compilation-ctx]])
-          prepared)))
+           ;; if we intend on binding any variables at this level of the
+           ;; expression then future layers should not be able to rebind them.
+           ;; see https://github.com/cerner/clara-rules/issues/417 for more info
+           equality-only-variables (if binds-variables?
+                                     (into equality-only-variables
+                                           variables)
+                                     equality-only-variables)
 
-(defn compile-exprs
-  "Evals the expressions of `key->expr`, a map of node expression key to `[expr compilation-ctx]`,
-   in batches, and returns a map of each key to `[fn compilation-ctx]`.
+           compiled-rest (compile-constraints rest-exp equality-only-variables)]
 
-   An expression found in `expr-cache` under its key is not eval'd again. The key comes from
-   `expr-sharing-key-fn` when it is given, else from `hash-expr-fn` as in earlier versions, see
-   `->expr-cache-fns`. Expressions with equal keys share one compiled fn, whichever batches they are
-   in. With `expr-sharing-key-fn`, an expression whose key is nil is neither looked up nor cached,
-   and is eval'd on its own.
+       (when (and binds-variables?
+                  (empty? expression-values))
+         (throw (ex-info (str "Malformed variable binding for " variables ". No associated value.")
+                         {:variables (map keyword variables)})))
 
-   RHS expressions are eval'd in their production's namespace, every other expression in a
-   namespace that refers only `clojure.core`.
+       (cond
+         binds-variables?
+         ;; Bind each variable with the first value we encounter.
+         ;; The additional equality checks are handled below so which value
+         ;; we bind to is not important. So an expression like (= ?x value-1 value-2) will
+         ;; bind ?x to value-1, and then ensure value-1 and value-2 are equal below.
 
-   Options:
-   * `:read-only?` - when true, nothing is eval'd and every expression is replaced by
-     `read-only-expr`.
-   * `:read-only-expr` - the fn that replaces each expression when `read-only?`.
-   * `:try-eval-fn` - a fn of an expression and its compilation-ctx that evals it alone, reporting a
-     failure with that context. Used when a batch fails to eval.
-   * `:expr-cache` - the cache atom of compiled fns, or nil for none.
-   * `:forms-per-eval` - the max number of expressions eval'd together as one batch.
-   * `:expr-sharing-key-fn` - optional, see `->expr-cache-fns`.
-   * `:hash-expr-fn` - optional, see `->expr-cache-fns`."
-  [key->expr {:keys [read-only? read-only-expr try-eval-fn expr-cache forms-per-eval]
-              :as options}]
-  (let [prepare-opts {:read-only? read-only?
-                      :read-only-expr read-only-expr
-                      :expr-cache expr-cache
-                      :expr-cache-fns (->expr-cache-fns options)}]
-    (into (hf/hash-map)
-          cat
-          ;; Grouping by ns, most expressions will not have a defined ns, only expressions from production nodes.
-          ;; These expressions must be evaluated in the ns where they were defined, as they will likely contain code
-          ;; that is namespace dependent.
-          (for [[nspace ns-expr-group] (sort-by key (group-by (comp :ns second val) key->expr))
-                ;; Partitioning the number of forms to be evaluated, Java has a limit to the size of methods if we were
-                ;; evaluate all expressions at once it would likely exceed this limit and throw an exception.
-                expr-batch (partition-all forms-per-eval ns-expr-group) ;;;; [<node-expr-keys> [<expr> <ctx>]]
-                :let [{:keys [compiled prepared]} (group-by first (mapv (partial prepare-expr prepare-opts) expr-batch))
-                      next-compiled-exprs (with-bindings (if read-only?
-                                                           {}
-                                                           {#'*ns* (if nspace
-                                                                     (the-ns nspace)
-                                                                     lhs-eval-ns)})
-                                            (->> prepared
-                                                 (mapv second)
-                                                 (eval-prepared-exprs expr-cache try-eval-fn)))]]
-            (into (mapv second compiled) next-compiled-exprs)))))
+         ;; First assign each value in a let, so it is visible to subsequent expressions.
+         ;; Every target is a simple symbol, so `let*`, which skips macroexpansion.
+         `(let* [~@(for [variable variables
+                         let-expression [variable (first expression-values)]]
+                     let-expression)
+                ;; Update the bindings produced by this expression.
+                ;; intentional shadowing here of the ?__bindings__ variable with each newly
+                ;; bound variables associated.
+                 ~'?__bindings__ (assoc ~'?__bindings__ ~@(mapcat (juxt keyword identity) variables))]
+
+            ;; If there is more than one expression value, we need to ensure they are
+            ;; equal as well as doing the bind. This ensures that value-1 and value-2 are
+            ;; equal.
+            ~(if (> (count expression-values) 1)
+
+               `(if ~(cons '= expression-values) ~compiled-rest nil)
+               ;; No additional values to check, so move on to the rest of
+               ;; the expression
+               compiled-rest))
+
+         ;; A contraint that is empty doesn't need to be added as a check,
+         ;; simply move on to the rest
+         (empty? exp)
+         compiled-rest
+
+         ;; No variables to unify, so simply check the expression and
+         ;; move on to the rest.
+         :else
+         `(if ~exp ~compiled-rest nil))))))
+
+(defn flatten-expression*
+  "Flattens expression as clojure.core/flatten does, except will flatten
+   anything that is a collection rather than specifically sequential."
+  [expression]
+  (filter (complement coll?)
+          (tree-seq coll? seq expression)))
+
+(defn variables-as-keywords*
+  "Returns a set of the symbols in the given s-expression that start with '?' as keywords"
+  [expression]
+  (into #{} (for [item (flatten-expression* expression)
+                  :when (is-variable? item)]
+              (keyword  item))))
+
+(defn field-name->accessors-used*
+  "Returns a map of field name to accessors for any field names of type used
+   in the constraints."
+  [type constraints]
+  (let [field-name->accessor (get-fields* type)
+        all-fields (set (keys field-name->accessor))
+        fields-used (into #{}
+                          (filter all-fields)
+                          (flatten-expression* constraints))]
+    (into {}
+          (filter (comp fields-used key))
+          field-name->accessor)))
+
+(defn- add-meta
+  "Helper function to add metadata."
+  [fact-symbol fact-type]
+  (let [fact-type (if (symbol? fact-type)
+                    (try
+                      (resolve fact-type)
+                      (catch Exception _e
+                        ;; We shouldn't have to worry about exceptions being thrown here according
+                        ;; to `resolve`s docs.
+                        ;; However, due to http://dev.clojure.org/jira/browse/CLJ-1403 being open
+                        ;; still, it is safer to catch any exceptions thrown.
+                        fact-type))
+                    fact-type)]
+    (if (class? fact-type)
+      (vary-meta fact-symbol assoc :tag (symbol (.getName ^Class fact-type)))
+      fact-symbol)))
+
+(defn mk-node-fn-name*
+  "Returns the name of a generated node fn: the abbreviation of `node-type` and `fn-type`, e.g.
+   `AN-AE`. Throws for an unknown `node-type`."
+  [node-type node-id fn-type]
+  (if-let [abbreviated-node-type (get eng/node-type->abbreviated-type node-type)]
+    (symbol (str abbreviated-node-type "-" fn-type))
+    (throw (ex-info "Unrecognized node type"
+                    {:node-type node-type
+                     :node-id node-id
+                     :fn-type fn-type}))))
+
+(defn compile-condition*
+  "Returns the form of an alpha node's condition fn, of the fact and the env."
+  [type node-id destructured-fact constraints result-binding env]
+  (let [;; Get a map of fieldnames to access function symbols.
+        accessors (field-name->accessors-used* type constraints)
+        ;; The assignments should use the argument destructuring if provided, or default to accessors otherwise.
+        assignments (if destructured-fact
+                      ;; Simply destructure the fact if arguments are provided.
+                      [destructured-fact '?__fact__]
+                      ;; No argument provided, so use our default destructuring logic.
+                      (concat '(this ?__fact__)
+                              (mapcat (fn [[name accessor]]
+                                        [name (list accessor '?__fact__)])
+                                      accessors)))
+
+        ;; Initial bindings used in the return of the compiled condition expresion.
+        initial-bindings (if result-binding {result-binding '?__fact__}  {})
+
+        ;; Hardcoding the node-type and fn-type as we would only ever expect 'compile-condition*' to be used for this scenario
+        fn-name (mk-node-fn-name* "AlphaNode" node-id "AE")]
+    `(fn* ~fn-name [~(add-meta '?__fact__ type)
+                    ~'?__env__]
+          ~(->nested-let-forms (-> (->keyword-lookup-bindings '?__env__ (keys env))
+                                   (into assignments)
+                                   (conj '?__bindings__ initial-bindings))
+                               (compile-constraints constraints)))))
+
+(defn compile-test-handler*
+  "Returns the form of a test node's fn, of a token and the env."
+  [node-id constraints env]
+  (let [binding-keys (variables-as-keywords* constraints)
+
+        ;; Hardcoding the node-type and fn-type as we would only ever expect 'compile-test' to be used for this scenario
+        fn-name (mk-node-fn-name* "TestNode" node-id "TE")]
+    ;; exceedingly unlikely that we'd have a test node without bound variables to be tested,
+    ;; however since the contract is that of arbitrary clojure there is nothing preventing users
+    ;; from defining tests that look outside the Session here. In such event, those without bound variables,
+    ;; we can avoid the bindings entirely.
+    ;; The env is bound before the token's bindings, so a binding shadows an env key of its name.
+    `(fn* ~fn-name [~'?__token__ ~'?__env__]
+          ~(->nested-let-forms (into (->keyword-lookup-bindings '?__env__ (keys env))
+                                     (->token-binding-lookups binding-keys))
+                               `(and ~@constraints)))))
+
+(defn compile-action-handler*
+  "Returns the form of an RHS fn named `action-name`, of a token and the env."
+  [action-name binding-keys rhs env]
+  (let [;; Avoid creating let bindings in the compile code that aren't actually used in the body.
+        ;; The bindings only exist in the scope of the RHS body, not in any code called by it,
+        ;; so this scanning strategy will detect all possible uses of binding variables in the RHS.
+        ;; Note that some strategies with macros could introduce bindings, but these aren't something
+        ;; we're trying to support.  If necessary a user could macroexpand their RHS code manually before
+        ;; providing it to Clara.
+        rhs-bindings-used (variables-as-keywords* rhs)
+        token-binding-keys (sequence
+                            (filter rhs-bindings-used)
+                            binding-keys)]
+    ;; similar to test nodes, nothing in the contract of an RHS enforces that bound variables must be used.
+    ;; similarly we will not bind anything in this event, and thus the let block would be superfluous.
+    ;; The token's bindings are bound before the env, so an env key shadows a binding of its name, as
+    ;; when both were destructured in the fn's params in that order.
+    ;; `clara.rules/defrule` splices this fn's params and body into an arity of its own, so the shape
+    ;; `(fn* name [params] body)` is relied on.
+    `(fn* ~action-name [~'?__token__ ~'?__env__]
+          ~(->nested-let-forms (into (->token-binding-lookups token-binding-keys)
+                                     (->keyword-lookup-bindings '?__env__ (keys env)))
+                               rhs))))
+
+(defn compile-accum*
+  "Returns the form of an accumulator node's accumulator fn, of the env."
+  [node-id node-type accum env]
+  (let [;; AccE will stand for AccumExpr
+        fn-name (mk-node-fn-name* node-type node-id "AccE")]
+    `(fn* ~fn-name [~'?__env__]
+          ~(->nested-let-forms (->keyword-lookup-bindings '?__env__ (keys env))
+                               accum))))
+
+(defn compile-join-filter*
+  "Returns the form of a join filter fn, a predicate of a token, a fact, the fact's element bindings
+   and the env."
+  [node-id
+   node-type
+   {:keys [type constraints args] :as _unification-condition}
+   ancestor-bindings
+   element-bindings
+   env]
+  (let [accessors (field-name->accessors-used* type constraints)
+
+        destructured-fact (first args)
+
+        fact-assignments (if destructured-fact
+                           ;; Simply destructure the fact if arguments are provided.
+                           [destructured-fact '?__fact__]
+                           ;; No argument provided, so use our default destructuring logic.
+                           (concat '(this ?__fact__)
+                                   (mapcat (fn [[name accessor]]
+                                             [name (list accessor '?__fact__)])
+                                           accessors)))
+
+        ;; Get the bindings used in the join filter expression that are pulled from
+        ;; the token. This is simply the bindings in the constraints with the newly
+        ;; created element bindings for this condition removed.
+        token-binding-keys (remove element-bindings (variables-as-keywords* constraints))
+
+        equality-only-variables (into #{} (for [binding ancestor-bindings]
+                                            (symbol (name (keyword binding)))))
+
+        ;; JFE will stand for JoinFilterExpr
+        fn-name (mk-node-fn-name* node-type node-id "JFE")]
+    ;; We should always have some form of bound variables here, however in the event that we ever didn't
+    ;; there would be no need to generate non-existent bindings.
+    `(fn* ~fn-name
+          [~'?__token__
+           ~(add-meta '?__fact__ type)
+           ~'?__element-bindings__
+           ~'?__env__]
+          ~(->nested-let-forms (-> (->keyword-lookup-bindings '?__env__ (keys env))
+                                   (into fact-assignments)
+                                   (into (->keyword-lookup-bindings '?__element-bindings__ element-bindings))
+                                   (into (->token-binding-lookups token-binding-keys))
+                                   (conj '?__bindings__ {}))
+                               (compile-constraints constraints equality-only-variables)))))
