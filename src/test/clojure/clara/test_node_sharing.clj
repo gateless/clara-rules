@@ -22,7 +22,7 @@
 
 (use-fixtures :once st/validate-schemas tu/opts-fixture tu/side-effect-holder-fixture)
 
-;; See issue 433 for more information
+;; See https://github.com/oracle-samples/clara-rules/issues/433 for more information
 (def-rules-test test-or-sharing-same-condition
   {:rules [or-rule [[[:or
                       [::a]

@@ -1,5 +1,12 @@
 This is a history of changes to gateless/clara-rules.
 
+# 1.8.0
+* Add an `:expr-sharing-key-fn` option to `clara.rules/mk-session` and rulebase deserialization, a function that returns the key by which compiled expressions are shared, within one compile and through the expression cache (the `:compiler-cache` option).
+  * With `:expr-sharing-key-fn`, compilation contexts no longer hold a `:cache-key`. The key is computed again from the form on every compile, so a stored copy was never read, only serialized with each rulebase. A rulebase compiled without the option holds one, which is dropped when it is deserialized with the option.
+* Generated node fn names no longer carry `:node-id` metadata, so the forms generated for equal expressions on different nodes are `=`, metadata included.
+* Rule analysis and generated node expressions are cheaper to compile.
+* Every expression but an RHS is eval'd in a fixed namespace that refers only `clojure.core`, rather than in the compiling thread's `*ns*`.
+
 # 1.7.3
 * `clara.rules.compiler/to-dnf` and `clara.rules.accumulators/accum` validate their argument against its schema only when Schema's fn validation is on, e.g. within `schema.core/with-fn-validation`, as every other schema in Clara is checked. They validated on every call before, a cost every session compile paid for each condition and accumulator.
 * A session serialized while it held a pending activation, e.g. from a rule whose first condition is an accumulator before `fire-rules`, can now be deserialized, with or without its rulebase in the same stream. It failed with a `NullPointerException`. The activation refers to the rulebase's own node.

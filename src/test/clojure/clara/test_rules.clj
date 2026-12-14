@@ -993,6 +993,56 @@
     ;; only two distinct conditions in our network, plus the root node.
     (is (= 3 (count (:id-to-condition-node beta-graph))))))
 
+(deftest test-shared-condition-after-or
+  ;; A condition after an :or has a parent for each branch. Queries with the same :or and the same
+  ;; condition after it share that node, while the same condition after one branch alone has other
+  ;; parents and gets its own node, see https://github.com/oracle-samples/clara-rules/issues/433.
+  (let [windy-query-1 (dsl/parse-query [] [[:or
+                                            [Temperature (< temperature 20)]
+                                            [Temperature (> temperature 80)]]
+                                           [?w <- WindSpeed (> windspeed 25)]])
+        windy-query-2 (dsl/parse-query [] [[:or
+                                            [Temperature (< temperature 20)]
+                                            [Temperature (> temperature 80)]]
+                                           [?w <- WindSpeed (> windspeed 25)]])
+        cold-windy-query (dsl/parse-query [] [[Temperature (< temperature 20)]
+                                              [?w <- WindSpeed (> windspeed 25)]])
+        queries [windy-query-1 windy-query-2 cold-windy-query]
+        beta-graph (com/to-beta-graph (set queries) (let [x (atom 0)]
+                                                      (fn []
+                                                        (swap! x inc))))
+        windy-parents (->> (:id-to-condition-node beta-graph)
+                           (keep (fn [[id node]]
+                                   (when (= WindSpeed (-> node :condition :type))
+                                     (get (:backward-edges beta-graph) id))))
+                           (map count)
+                           sort)]
+    (testing "the two queries with the :or share one WindSpeed node with both branches as parents"
+      (is (= [1 2] windy-parents)))
+    (testing "the returned graph omits the sharing keys used while building it"
+      (is (not (contains? beta-graph :sharing-key-to-condition-id))))
+    (testing "every query still matches"
+      (let [session (-> (mk-session queries :cache false)
+                        (insert (->Temperature 10 "MCI") (->WindSpeed 30 "MCI"))
+                        (fire-rules))]
+        (doseq [q queries]
+          (is (= [{:?w (->WindSpeed 30 "MCI")}]
+                 (query session q))))))))
+
+(deftest test-beta-node-ids-must-increase
+  ;; Building the network's nodes relies on every child having a larger id than its parents, so an
+  ;; id fn that does not return larger ids is rejected while the beta graph is built.
+  (let [cold-windy-query (dsl/parse-query [] [[Temperature (< temperature 20)]
+                                              [?w <- WindSpeed (> windspeed 25)]])
+        increasing-id-fn (let [x (atom 0)] #(swap! x inc))
+        decreasing-id-fn (let [x (atom 100)] #(swap! x dec))]
+    (testing "increasing ids build the graph"
+      (is (some? (com/to-beta-graph #{cold-windy-query} increasing-id-fn))))
+    (testing "decreasing ids are rejected"
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                            #"is not larger than the ids of its parents"
+                            (com/to-beta-graph #{cold-windy-query} decreasing-id-fn))))))
+
 (def external-type :temperature)
 
 (def external-constant 20)

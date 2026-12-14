@@ -5,13 +5,13 @@
   (:require [clara.rules.engine :as eng]
             [clara.rules.schema :as schema]
             [clara.rules.platform :refer [jeq-wrap] :as platform]
+            [clara.rules.compiler.eval :as ceval]
+            [clara.rules.compiler.expr :as expr]
             [clojure.core.cache.wrapped :as cache]
             [ham-fisted.api :as hf]
             [ham-fisted.set :as hs]
             [ham-fisted.mut-map :as hm]
             [clojure.set :as set]
-            [clojure.string :as string]
-            [clojure.walk :as walk]
             [schema.core :as sc])
   (:import [clara.rules.platform
             JavaEqualityWrapper]
@@ -31,8 +31,6 @@
             Accumulator
             NegationResult
             ISystemFact]
-           [java.beans
-            PropertyDescriptor]
            [clojure.lang
             IFn]))
 
@@ -115,74 +113,6 @@
                         ;; A map of [node-id field-name] to function.
                         node-expr-fn-lookup :- schema/NodeFnLookup])
 
-(defn- is-variable?
-  "Returns true if the given expression is a variable (a symbol prefixed by ?)"
-  [expr]
-  (and (symbol? expr)
-       (.startsWith (name expr) "?")))
-
-(defn- get-field-accessors
-  "Given a clojure.lang.IRecord subclass, returns a map of field name to a
-   symbol representing the function used to access it."
-  [cls]
-  (into {}
-        (for [field-name (clojure.lang.Reflector/invokeStaticMethod ^Class cls
-                                                                    "getBasis"
-                                                                    ^"[Ljava.lang.Object;" (make-array Object 0))]
-          ;; Do not preserve the metadata on the field names returned from
-          ;; IRecord.getBasis() since it may not be safe to eval this metadata
-          ;; in other contexts.  This mostly applies to :tag metadata that may
-          ;; be unqualified class names symbols at this point.
-          [(with-meta field-name {}) (symbol (str ".-" field-name))])))
-
-(defn- get-bean-accessors
-  "Returns a map of bean property name to a symbol representing the function used to access it."
-  [cls]
-  (into {}
-        ;; Iterate through the bean properties, returning tuples and the corresponding methods.
-        (for [^PropertyDescriptor property (seq (.. java.beans.Introspector
-                                                    (getBeanInfo cls)
-                                                    (getPropertyDescriptors)))
-              :let [read-method (.getReadMethod property)]
-              ;; In the event that there the class has an indexed property without a basic accessor we will simply skip
-              ;; the accessor as we will not know how to retrieve the value. see https://github.com/cerner/clara-rules/issues/446
-              :when read-method]
-          [(symbol (string/replace (.getName property) #"_" "-")) ; Replace underscore with idiomatic dash.
-           (symbol (str "." (.getName read-method)))])))
-
-(defn- effective-type*
-  [type]
-  (if (symbol? type)
-    (clojure.lang.RT/classForName ^String (name type))
-    type))
-
-(def effective-type
-  (memoize effective-type*))
-
-(defn- get-fields*
-  "Returns a map of field name to a symbol representing the function used to access it."
-  [type]
-  (let [type (effective-type type)]
-    (cond
-      (isa? type clojure.lang.IRecord) (get-field-accessors type)
-      (class? type) (get-bean-accessors type) ; Treat unrecognized classes as beans.
-      :else [])))
-
-(def get-fields
-  (memoize get-fields*))
-
-(defn- equality-expression? [expression]
-  (let [qualify-when-sym #(when-let [resolved (and (symbol? %)
-                                                   (resolve %))]
-                            (and (var? resolved)
-                                 (symbol (-> resolved meta :ns ns-name name)
-                                         (-> resolved meta :name name))))
-        op (first expression)]
-    ;; Check for unqualified = or == to support original Clara unification
-    ;; syntax where clojure.core/== was supposed to be excluded explicitly.
-    (boolean (or (#{'= '== 'clojure.core/= 'clojure.core/==} op)
-                 (#{'clojure.core/= 'clojure.core/==} (qualify-when-sym op))))))
-
 (defn read-only-expr
   [& _]
   true)
@@ -208,293 +138,147 @@
                         edata
                         e))))))
 
-(defn- compile-constraints
-  "Compiles a sequence of constraints into a structure that can be evaluated.
+;; Public API implemented in `expr`, each by the function of the same name with a `*` suffix. Only
+;; the public var below calls its `*` function; every other caller, this namespace included, calls
+;; the public var. The node expression generators among these are extension points whose roots a
+;; caller may replace, so a direct call of a `*` function would bypass a replacement. The project's
+;; clj-kondo config makes any other call of a `*` function a lint error.
 
-   Callers may also pass a collection of equality-only-variables, which instructs
-   this function to only do an equality check on them rather than create a unification binding."
-  ([exp-seq]
-   (compile-constraints exp-seq #{}))
-  ([exp-seq equality-only-variables]
+(def effective-type
+  "Returns the class the fact type `type` names when it is a symbol, else `type` itself. Memoized."
+  #_{:clj-kondo/ignore [:discouraged-var]}
+  expr/effective-type*)
 
-   (if (empty? exp-seq)
-     '?__bindings__
-     (let [[exp & rest-exp] exp-seq
-           variables (into #{}
-                           (filter (fn [item]
-                                     (and (symbol? item)
-                                          (= \? (first (name item)))
-                                          (not (equality-only-variables item))))
-                                   exp))
-           expression-values (remove variables (rest exp))
-           binds-variables? (and (equality-expression? exp)
-                                 (seq variables))
-
-           ;; if we intend on binding any variables at this level of the
-           ;; expression then future layers should not be able to rebind them.
-           ;; see https://github.com/cerner/clara-rules/issues/417 for more info
-           equality-only-variables (if binds-variables?
-                                     (into equality-only-variables
-                                           variables)
-                                     equality-only-variables)
-
-           compiled-rest (compile-constraints rest-exp equality-only-variables)]
-
-       (when (and binds-variables?
-                  (empty? expression-values))
-         (throw (ex-info (str "Malformed variable binding for " variables ". No associated value.")
-                         {:variables (map keyword variables)})))
-
-       (cond
-         binds-variables?
-         ;; Bind each variable with the first value we encounter.
-         ;; The additional equality checks are handled below so which value
-         ;; we bind to is not important. So an expression like (= ?x value-1 value-2) will
-         ;; bind ?x to value-1, and then ensure value-1 and value-2 are equal below.
-
-         ;; First assign each value in a let, so it is visible to subsequent expressions.
-         `(let [~@(for [variable variables
-                        let-expression [variable (first expression-values)]]
-                    let-expression)
-                ;; Update the bindings produced by this expression.
-                ;; intentional shadowing here of the ?__bindings__ variable with each newly
-                ;; bound variables associated.
-                ~'?__bindings__ (assoc ~'?__bindings__ ~@(mapcat (juxt keyword identity) variables))]
-
-            ;; If there is more than one expression value, we need to ensure they are
-            ;; equal as well as doing the bind. This ensures that value-1 and value-2 are
-            ;; equal.
-            ~(if (> (count expression-values) 1)
-
-               `(if ~(cons '= expression-values) ~compiled-rest nil)
-               ;; No additional values to check, so move on to the rest of
-               ;; the expression
-               compiled-rest))
-
-;; A contraint that is empty doesn't need to be added as a check,
-         ;; simply move on to the rest
-         (empty? exp)
-         compiled-rest
-
-         ;; No variables to unify, so simply check the expression and
-         ;; move on to the rest.
-         :else
-         `(if ~exp ~compiled-rest nil))))))
+(def get-fields
+  "Returns a map of each field name of the fact type `type` to the symbol of its accessor: a record's
+   fields, by `.-field`, or a Java bean's properties, by their read method, with underscores in the
+   name replaced by dashes. Empty for any other type. Memoized."
+  #_{:clj-kondo/ignore [:discouraged-var]}
+  expr/get-fields*)
 
 (defn flatten-expression
-  "Flattens expression as clojure.core/flatten does, except will flatten
-   anything that is a collection rather than specifically sequential."
+  "Flattens `expression` as `clojure.core/flatten` does, except that it flattens any collection,
+   not only sequential ones."
   [expression]
-  (filter (complement coll?)
-          (tree-seq coll? seq expression)))
+  #_{:clj-kondo/ignore [:discouraged-var]}
+  (expr/flatten-expression* expression))
 
 (defn variables-as-keywords
-  "Returns a set of the symbols in the given s-expression that start with '?' as keywords"
+  "Returns the set of variables in the s-expression `expression`, the symbols that start with `?`,
+   as keywords."
   [expression]
-  (into #{} (for [item (flatten-expression expression)
-                  :when (is-variable? item)]
-              (keyword  item))))
+  #_{:clj-kondo/ignore [:discouraged-var]}
+  (expr/variables-as-keywords* expression))
 
 (defn field-name->accessors-used
-  "Returns a map of field name to accessors for any field names of type used
-   in the constraints."
+  "Returns a map of the field names of the fact type `type` that `constraints` use to the symbols
+   of their accessors, see `get-fields`."
   [type constraints]
-  (let [field-name->accessor (get-fields type)
-        all-fields (set (keys field-name->accessor))
-        fields-used (into #{}
-                          (filter all-fields)
-                          (flatten-expression constraints))]
-    (into {}
-          (filter (comp fields-used key))
-          field-name->accessor)))
-
-(defn- add-meta
-  "Helper function to add metadata."
-  [fact-symbol fact-type]
-  (let [fact-type (if (symbol? fact-type)
-                    (try
-                      (resolve fact-type)
-                      (catch Exception e
-                        ;; We shouldn't have to worry about exceptions being thrown here according
-                        ;; to `resolve`s docs.
-                        ;; However, due to http://dev.clojure.org/jira/browse/CLJ-1403 being open
-                        ;; still, it is safer to catch any exceptions thrown.
-                        fact-type))
-                    fact-type)]
-    (if (class? fact-type)
-      (vary-meta fact-symbol assoc :tag (symbol (.getName ^Class fact-type)))
-      fact-symbol)))
+  #_{:clj-kondo/ignore [:discouraged-var]}
+  (expr/field-name->accessors-used* type constraints))
 
 (defn mk-node-fn-name
-  "A simple helper function to maintain a consistent pattern for naming anonymous functions in the rulebase.
+  "Returns the name of a generated node fn, for a consistent naming pattern across the rulebase.
 
-   node-type - expected to align with one of the types of nodes defined in clara.rules.engine, and node-type->abbreviated-type.
-   node-id - expected to be an integer
-   fn-type - an identifier for what the function means to the node
-
-   fn-type is required as some nodes might have multiple functions associated to them, ex. Accumulator nodes containing
-   filter functions."
+   * `node-type` - one of the node types of `clara.rules.engine`, a key of
+     `eng/node-type->abbreviated-type`.
+   * `node-id` - the node's id, reported when `node-type` is unknown.
+   * `fn-type` - what the fn is for the node, since a node can have more than one fn, e.g. an
+     accumulate node with a join filter."
   [node-type node-id fn-type]
-  (if-let [abbreviated-node-type (get eng/node-type->abbreviated-type node-type)]
-    (with-meta (symbol (str abbreviated-node-type "-" fn-type)) {:node-id node-id})
-    (throw (ex-info "Unrecognized node type"
-                    {:node-type node-type
-                     :node-id node-id
-                     :fn-type fn-type}))))
+  #_{:clj-kondo/ignore [:discouraged-var]}
+  (expr/mk-node-fn-name* node-type node-id fn-type))
 
 (defn compile-condition
-  "Returns a function definition that can be used in alpha nodes to test the condition."
+  "Returns the form of the fn an alpha node tests a fact with, for a condition on the fact type
+   `type`. The fn takes the fact and the env, and returns the bindings that `constraints` make, with
+   the fact under `result-binding` when given, or nil when the fact fails a constraint.
+
+   `destructured-fact`, the condition's first `:args`, binds the fact for the constraints when given.
+   Else the constraints see the fact as `this`, and each field of `type` they use by its name. The
+   env's keys are bound by name.
+
+   An extension point: clara generates every alpha node's form by this var, so a caller may replace
+   its root, e.g. with `alter-var-root`, to transform the forms."
   [type node-id destructured-fact constraints result-binding env]
-  (let [;; Get a map of fieldnames to access function symbols.
-        accessors (field-name->accessors-used type constraints)
-        ;; The assignments should use the argument destructuring if provided, or default to accessors otherwise.
-        assignments (if destructured-fact
-                      ;; Simply destructure the fact if arguments are provided.
-                      [destructured-fact '?__fact__]
-                      ;; No argument provided, so use our default destructuring logic.
-                      (concat '(this ?__fact__)
-                              (mapcat (fn [[name accessor]]
-                                        [name (list accessor '?__fact__)])
-                                      accessors)))
+  #_{:clj-kondo/ignore [:discouraged-var]}
+  (expr/compile-condition* type node-id destructured-fact constraints result-binding env))
 
-        ;; The destructured environment, if any
-        destructured-env (if (> (count env) 0)
-                           {:keys (mapv #(symbol (name %)) (keys env))}
-                           '?__env__)
+(defn compile-test-handler
+  "Returns the form of a test node's fn. The fn takes a token and the env, and returns whether every
+   one of `constraints` holds, with the token's bindings that they use and the env's keys bound by
+   name. A binding shadows an env key of the same name.
 
-        ;; Initial bindings used in the return of the compiled condition expresion.
-        initial-bindings (if result-binding {result-binding '?__fact__}  {})
+   An extension point: clara generates every test node's form by this var, through `compile-test`,
+   so a caller may replace its root, e.g. with `alter-var-root`, to transform the forms."
+  [node-id constraints env]
+  #_{:clj-kondo/ignore [:discouraged-var]}
+  (expr/compile-test-handler* node-id constraints env))
 
-        ;; Hardcoding the node-type and fn-type as we would only ever expect 'compile-condition' to be used for this scenario
-        fn-name (mk-node-fn-name "AlphaNode" node-id "AE")]
-    `(fn ~fn-name [~(add-meta '?__fact__ type)
-                   ~destructured-env]
-       (let [~@assignments
-             ~'?__bindings__ ~initial-bindings]
-         ~(compile-constraints constraints)))))
+(defn compile-test
+  "Returns the form of a test node's fn, by calling the `compile-test-handler` var.
 
-(defn compile-test-handler [node-id constraints env]
-  (let [binding-keys (variables-as-keywords constraints)
-
-        ;; The destructured environment, if any
-        destructured-env (if (> (count env) 0)
-                           {:keys (mapv #(symbol (name %)) (keys env))}
-                           '?__env__)
-
-        ;; Hardcoding the node-type and fn-type as we would only ever expect 'compile-test' to be used for this scenario
-        fn-name (mk-node-fn-name "TestNode" node-id "TE")]
-    `(fn ~fn-name [~'?__token__ ~destructured-env]
-       ;; exceedingly unlikely that we'd have a test node without bound variables to be tested,
-       ;; however since the contract is that of arbitrary clojure there is nothing preventing users
-       ;; from defining tests that look outside the Session here. In such event, those without bound variables,
-       ;; we can avoid the bindings entirely.
-       ~(if (seq binding-keys)
-          `(let [{:keys [~@(map (comp symbol name) binding-keys)]} (:bindings ~'?__token__)]
-             (and ~@constraints))
-          `(and ~@constraints)))))
-
-(defn compile-test [node-id constraints env]
+   An extension point: clara generates every test node's form by this var, so a caller may replace
+   its root, or `compile-test-handler`'s, e.g. with `alter-var-root`, to transform the forms."
+  [node-id constraints env]
   (compile-test-handler node-id constraints env))
 
 (defn compile-action-handler
-  [action-name binding-keys rhs env]
-  (let [;; Avoid creating let bindings in the compile code that aren't actually used in the body.
-        ;; The bindings only exist in the scope of the RHS body, not in any code called by it,
-        ;; so this scanning strategy will detect all possible uses of binding variables in the RHS.
-        ;; Note that some strategies with macros could introduce bindings, but these aren't something
-        ;; we're trying to support.  If necessary a user could macroexpand their RHS code manually before
-        ;; providing it to Clara.
-        rhs-bindings-used (variables-as-keywords rhs)
-        token-binding-keys (sequence
-                            (filter rhs-bindings-used)
-                            binding-keys)
+  "Returns the form of an RHS fn, `(fn* action-name [?__token__ ?__env__] body)`. The body runs `rhs`
+   with the token's bindings in `binding-keys` that `rhs` uses, and the env's keys, bound by name. An
+   env key shadows a binding of the same name.
 
-        ;; The destructured environment, if any.
-        destructured-env (if (pos? (count env))
-                           {:keys (mapv (comp symbol name) (keys env)) :as '?__env__}
-                           '?__env__)
-        destructured-bindings (if (pos? (count token-binding-keys))
-                                {{:keys (mapv (comp symbol name) token-binding-keys)} :bindings
-                                 :as '?__token__}
-                                '?__token__)]
-    `(fn ~action-name [~destructured-bindings ~destructured-env]
-       ;; similar to test nodes, nothing in the contract of an RHS enforces that bound variables must be used.
-       ;; similarly we will not bind anything in this event, and thus the let block would be superfluous.
-       ~rhs)))
+   `clara.rules/defrule` splices the params and body into an arity of the rule's var, so that shape
+   is part of this fn's contract.
+
+   An extension point: clara generates every RHS form by this var, through `compile-action` and
+   `clara.rules/defrule`, so a caller may replace its root, e.g. with `alter-var-root`, to transform
+   the forms."
+  [action-name binding-keys rhs env]
+  #_{:clj-kondo/ignore [:discouraged-var]}
+  (expr/compile-action-handler* action-name binding-keys rhs env))
 
 (defn compile-action
-  "Compile the right-hand-side action of a rule, returning a function to execute it."
+  "Returns the form of production node `node-id`'s RHS fn, by calling the `compile-action-handler`
+   var.
+
+   An extension point: clara generates the RHS form of every production node by this var, so a
+   caller may replace its root, or `compile-action-handler`'s, e.g. with `alter-var-root`, to
+   transform the forms."
   [node-id binding-keys rhs env]
   (let [;; Hardcoding the node-type and fn-type as we would only ever expect 'compile-action' to be used for this scenario
-        fn-name (mk-node-fn-name "ProductionNode" node-id "AE")
-        handler (compile-action-handler fn-name binding-keys rhs env)]
-    `~handler))
+        fn-name (mk-node-fn-name "ProductionNode" node-id "AE")]
+    (compile-action-handler fn-name binding-keys rhs env)))
 
 (defn compile-accum
-  "Used to create accumulators that take the environment into account."
-  [node-id node-type accum env]
-  (let [destructured-env
-        (if (> (count env) 0)
-          {:keys (mapv #(symbol (name %)) (keys env))}
-          '?__env__)
+  "Returns the form of the fn that builds an accumulator node's accumulator. The fn takes the env
+   and returns the value of the `accum` expression, with the env's keys bound by name.
 
-        ;; AccE will stand for AccumExpr
-        fn-name (mk-node-fn-name node-type node-id "AccE")]
-    `(fn ~fn-name [~destructured-env]
-       ~accum)))
+   An extension point: clara generates every accumulator's form by this var, so a caller may replace
+   its root, e.g. with `alter-var-root`, to transform the forms."
+  [node-id node-type accum env]
+  #_{:clj-kondo/ignore [:discouraged-var]}
+  (expr/compile-accum* node-id node-type accum env))
 
 (defn compile-join-filter
-  "Compiles to a predicate function that ensures the given items can be unified. Returns a ready-to-eval
-  function that accepts the following:
+  "Returns the form of a join filter fn, a predicate that is truthy when a fact unifies with a token.
+   The fn takes:
 
-  * a token from the parent node
-  * the fact
-  * a map of bindings from the fact, which was typically computed on the alpha side
-  * an environment
+   * a token from the parent node
+   * the fact
+   * a map of bindings from the fact, typically computed on the alpha side
+   * the env
 
-  The function created here returns truthy if the given fact satisfies the criteria."
-  [node-id node-type {:keys [type constraints args] :as unification-condition} ancestor-bindings element-bindings env]
-  (let [accessors (field-name->accessors-used type constraints)
+   `unification-condition` is the condition whose `:constraints` unify, with its `:type` and
+   optional `:args`, which bind the fact as in `compile-condition`. `ancestor-bindings` are the
+   variables the token already binds, which the constraints only check for equality.
+   `element-bindings` are the variables the fact's bindings hold.
 
-        destructured-env (if (> (count env) 0)
-                           {:keys (mapv #(symbol (name %)) (keys env))}
-                           '?__env__)
-
-        destructured-fact (first args)
-
-        fact-assignments (if destructured-fact
-                           ;; Simply destructure the fact if arguments are provided.
-                           [destructured-fact '?__fact__]
-                           ;; No argument provided, so use our default destructuring logic.
-                           (concat '(this ?__fact__)
-                                   (mapcat (fn [[name accessor]]
-                                             [name (list accessor '?__fact__)])
-                                           accessors)))
-
-        ;; Get the bindings used in the join filter expression that are pulled from
-        ;; the token. This is simply the bindings in the constraints with the newly
-        ;; created element bindings for this condition removed.
-        token-binding-keys (remove element-bindings (variables-as-keywords constraints))
-
-        equality-only-variables (into #{} (for [binding ancestor-bindings]
-                                            (symbol (name (keyword binding)))))
-
-        ;; JFE will stand for JoinFilterExpr
-        fn-name (mk-node-fn-name node-type node-id "JFE")]
-    `(fn ~fn-name
-       [~'?__token__
-        ~(add-meta '?__fact__ type)
-        ~'?__element-bindings__
-        ~destructured-env]
-       (let [~@fact-assignments
-             ;; We should always have some form of bound variables here, however in the event that we ever didn't
-             ;; there would be no need to generate non-existent bindings.
-             ~@(when (seq element-bindings)
-                 [{:keys (mapv (comp symbol name) element-bindings)} '?__element-bindings__])
-             ~@(when (seq token-binding-keys)
-                 [{:keys (mapv (comp symbol name) token-binding-keys)} (list :bindings '?__token__)])
-             ~'?__bindings__ {}]
-         ~(compile-constraints constraints equality-only-variables)))))
+   An extension point: clara generates every join filter's form by this var, so a caller may replace
+   its root, e.g. with `alter-var-root`, to transform the forms."
+  [node-id node-type unification-condition ancestor-bindings element-bindings env]
+  #_{:clj-kondo/ignore [:discouraged-var]}
+  (expr/compile-join-filter* node-id node-type unification-condition ancestor-bindings element-bindings env))
 
 (defn- expr-type [expression]
   (if (map? expression)
@@ -597,26 +381,27 @@
           (let [disjunctions (mapcat rest (filter #(#{:or} (expr-type %)) children))]
             (cons :or (concat disjunctions conjunctions))))))))
 
-(defn- non-equality-unification? [expression previously-bound]
+(defn- non-equality-unification?
   "Returns true if the given expression does a non-equality unification against a variable that
    is not in the previously-bound set, indicating it can't be solved by simple unification."
-  (let [found-complex (atom false)
-        process-form (fn [form]
-                       (when (and (seq? form)
-                                  (not (equality-expression? form))
-                                  (some (fn [sym] (and (symbol? sym)
-                                                       (.startsWith (name sym) "?")
-                                                       (not (previously-bound sym))))
-                                        (flatten-expression form)))
-
-                         (reset! found-complex true))
-
-                       form)]
-
-    ;; Walk the expression to find use of a symbol that can't be solved by equality-based unificaiton.
-    (doall (walk/postwalk process-form expression))
-
-    @found-complex))
+  [expression previously-bound]
+  ;; True when some form within the expression, the expression included, is a seq that is not an
+  ;; equality expression and holds such a variable at any depth. So one walk down, noting whether a
+  ;; form on the way is such a seq, finds it, stopping at the first.
+  (letfn [(non-equality-form? [form]
+            (and (seq? form)
+                 (not (expr/equality-expression? form))))
+          (unbound-variable? [form]
+            (and (expr/is-variable? form)
+                 (not (previously-bound form))))
+          (find-unification [form within-non-equality?]
+            (if (coll? form)
+              (let [within-non-equality? (or within-non-equality?
+                                             (non-equality-form? form))]
+                (some #(find-unification % within-non-equality?) form))
+              (and within-non-equality?
+                   (unbound-variable? form))))]
+    (boolean (find-unification expression false))))
 
 (defn condition-type
   "Returns the type of a single condition that has been transformed
@@ -669,9 +454,9 @@
             ;; Only top-level constraint forms can introduce new variable bindings.
             ;; If the top-level constraint is an equality expression, add the
             ;; bound variables to the set of bound variables.
-            (if (and (seq? constraint) (equality-expression? constraint))
+            (if (and (seq? constraint) (expr/equality-expression? constraint))
               [(->> (rest constraint)
-                    (filterv is-variable?)
+                    (filterv expr/is-variable?)
                     ;; A variable that was marked unbound in a previous expression should
                     ;; not be considered bound.
                     (remove free-variables)
@@ -681,7 +466,7 @@
                     ;; We already have checked this level symbols for bound variables.
                     (remove symbol?)
                     flatten-expression
-                    (filter is-variable?)
+                    (filter expr/is-variable?)
                     ;; Variables previously bound in an expression are not free.
                     (remove bound-variables)
                     (into free-variables))]
@@ -690,7 +475,7 @@
               ;; any variables that occur now are considered "free" variables.
               [bound-variables
                (->> (flatten-expression constraint)
-                    (filterv is-variable?)
+                    (filterv expr/is-variable?)
                     ;; Variables previously bound in an expression are not free.
                     (remove bound-variables)
                     (into free-variables))]))
@@ -705,6 +490,9 @@
 
                                ;; The condition that was analyzed
                                :condition schema/Condition
+
+                               ;; The condition converted to disjunctive normal form.
+                               :dnf schema/Condition
 
                                ;; Flag indicating it is an accumulator.
                                :is-accumulator sc/Bool}
@@ -723,7 +511,7 @@
                                                  [nested-condition])]
                             leaf-condition)
 
-;; A top level and of nested conditions, so just use them
+                          ;; A top level and of nested conditions, so just use them
                           :and
                           (rest dnf-condition)
 
@@ -733,7 +521,7 @@
     (reduce
      (fn [{:keys [bound unbound condition is-accumulator]} leaf-condition]
 
-;; The effective leaf for variable purposes may be contained in a negation or
+       ;; The effective leaf for variable purposes may be contained in a negation or
        ;; an accumulator, so extract it.
        (let [effective-leaf (condp = (condition-type leaf-condition)
                               :accumulator (:from leaf-condition)
@@ -768,6 +556,7 @@
          {:bound all-bound
           :unbound all-unbound
           :condition condition
+          :dnf dnf-condition
           :is-accumulator (or is-accumulator
                               (= :accumulator
                                  (condition-type leaf-condition)))}))
@@ -775,13 +564,14 @@
      {:bound #{}
       :unbound #{}
       :condition condition
+      :dnf dnf-condition
       :is-accumulator false}
      leaf-conditions)))
 
-(sc/defn sort-conditions :- [schema/Condition]
-  "Performs a topologic sort of conditions to ensure variables needed by
-   child conditions are bound."
-  [conditions :- [schema/Condition]]
+(defn- analyze-and-sort-conditions
+  "Topologically sorts `conditions` so that variables needed by later conditions are bound by
+   earlier ones. Returns each condition paired with its `analyze-condition` result."
+  [conditions]
   ;; Get the bound and unbound variables for all conditions and sort them.
   (let [classified-conditions (map analyze-condition conditions)]
 
@@ -790,9 +580,9 @@
            remaining-conditions classified-conditions]
 
       (if (empty? remaining-conditions)
-        ;; No more conditions to sort, so return the raw conditions
+        ;; No more conditions to sort, so return the analyzed conditions
         ;; in sorted order.
-        (map :condition sorted-conditions)
+        sorted-conditions
 
         ;; Unsatisfied conditions remain, so find ones we can satisfy.
         (let [satisfied? (fn [classified-condition]
@@ -845,10 +635,16 @@
                  updated-bindings
                  still-unsatisfied))))))
 
+(sc/defn sort-conditions :- [schema/Condition]
+  "Performs a topologic sort of conditions to ensure variables needed by
+   child conditions are bound."
+  [conditions :- [schema/Condition]]
+  (map :condition (analyze-and-sort-conditions conditions)))
+
 (defn- non-equality-unifications
   "Returns a set of unifications that do not use equality-based checks."
   [constraints]
-  (let [[bound-variables unbound-variables] (classify-variables constraints)]
+  (let [[bound-variables _unbound-variables] (classify-variables constraints)]
     (into (hs/set)
           (for [constraint constraints
                 :when (non-equality-unification? constraint bound-variables)]
@@ -901,7 +697,7 @@
 
                     condition)
 
-        ;; Variables used in the constraints
+        ;; Variables used in the constraints this node keeps.
         constraint-bindings (variables-as-keywords (:constraints condition))
 
         ;; Variables used in the condition.
@@ -909,16 +705,14 @@
                         (conj constraint-bindings (:fact-binding condition))
                         constraint-bindings)
 
-        new-bindings (set/difference (variables-as-keywords (:constraints condition))
-                                     parent-bindings)
-
-        join-filter-bindings (if join-filter-expressions
-                               (variables-as-keywords join-filter-expressions)
-                               nil)]
+        ;; Variables used in the constraints moved to the join filter. Its :args are fact
+        ;; destructuring locals, not logic variables.
+        join-filter-bindings (when join-filter-expressions
+                               (variables-as-keywords (:constraints join-filter-expressions)))]
 
     (cond-> {:node-type node-type
              :condition condition
-             :new-bindings new-bindings
+             :new-bindings (set/difference constraint-bindings parent-bindings)
              :used-bindings (set/union cond-bindings join-filter-bindings)}
       (seq env) (assoc :env env)
 
@@ -933,14 +727,25 @@
 
       join-filter-bindings (assoc :join-filter-join-bindings (set/intersection join-filter-bindings parent-bindings)))))
 
-(sc/defn ^:private add-node :- schema/BetaGraph
-  "Adds a node to the beta graph."
+(sc/defn ^:private add-beta-node! :- schema/BetaGraph
+  "Adds `target-node` to `beta-graph` under `target-id`, with edges from each of `source-ids`, by
+   mutating the graph's maps. Returns `beta-graph`.
+
+   `target-id` must be larger than every id in `source-ids`, so that every child in the graph has a
+   larger id than its parents; `beta-graph->engine-nodes` relies on that order. Ids from a
+   `create-id-fn` as `to-beta-graph` describes it always are, since a node is only ever added under
+   parents that already exist."
   [beta-graph :- schema/BetaGraph
    source-ids :- [sc/Int]
    target-id :- sc/Int
    target-node :- (sc/conditional
                    (comp #{:production :query} :node-type) schema/ProductionNode
                    :else schema/ConditionNode)]
+  (when-not (every? #(< % target-id) source-ids)
+    (throw (ex-info (str "Beta node id " target-id " is not larger than the ids of its parents. "
+                         "The create-id-fn must return a larger id on each call.")
+                    {:target-id target-id
+                     :source-ids source-ids})))
   (hf/assoc! (:id-to-new-bindings beta-graph) target-id
              ;; A ProductionNode will not have the set of new bindings previously created,
              ;; so we assign them an empty set here.  A ConditionNode will always have a set of new bindings,
@@ -968,7 +773,7 @@
                      (sorted-set source-id)))))
   beta-graph)
 
-(declare add-production)
+(declare add-beta-production!)
 
 (sc/defn ^:private get-complex-negation :- (sc/maybe
                                             {:new-expression schema/Condition
@@ -1034,25 +839,6 @@
       {:new-expression modified-expression
        :generated-rule generated-rule})))
 
-(sc/defn ^:private add-complex-negation :- (sc/maybe
-                                            {:new-expression schema/Condition
-                                             :beta-with-negations schema/BetaGraph})
-
-  "Extracts complex, nested negations and adds a rule to the beta graph to trigger the returned
-  negation expression."
-  [previous-expressions :- [schema/Condition]
-   expression :- schema/Condition
-   ancestor-bindings :- #{sc/Keyword}
-   beta-graph :- schema/BetaGraph
-   production :- schema/Production
-   create-id-fn]
-  (when-let [{:keys [new-expression
-                     generated-rule]} (get-complex-negation previous-expressions expression
-                                                            ancestor-bindings production)]
-    ;; The expression was a negation, so add it to the Beta graph
-    {:new-expression new-expression
-     :beta-with-negations (add-production generated-rule beta-graph create-id-fn)}))
-
 ;; A beta graph with no nodes.
 (defn ^:private empty-beta-graph
   []
@@ -1060,304 +846,255 @@
    :backward-edges (hf/mut-long-map)
    :id-to-condition-node (hf/mut-long-map {0 ::root-condition})
    :id-to-production-node (hf/mut-long-map)
-   :id-to-new-bindings (hf/mut-long-map)})
+   :id-to-new-bindings (hf/mut-long-map)
+   :sharing-key-to-condition-id (hf/mut-map)})
 
-(sc/defn ^:private get-condition-bindings :- {:bindings #{sc/Keyword}}
-  "Get the bindings from a sequence of condition/conjunctions."
-  [conditions :- [schema/Condition]
-   env :- (sc/maybe {sc/Keyword sc/Any})
-   ancestor-bindings :- #{sc/Keyword}]
-  (loop [bindings ancestor-bindings
-         [expression & remaining-expressions] conditions]
-    (if expression
-      (let [node (condition-to-node expression env bindings)
+(defn- ->condition-sharing-key
+  "Returns the key that decides which condition node a conjunction shares: the set of `parent-ids`
+   and what `expr-strict-equiv-fn` returns for its `node` description.
 
-            {:keys [result-binding fact-binding]} expression
+   At most one condition node has each key. A node is created only when no node has its key, and is
+   reused only by a conjunction with exactly its parents, so its parents, and so its key, never
+   change. Equal descriptions under other parents are other nodes: a condition after an `:or` has a
+   parent for each branch, and the same condition after one branch alone has only that parent, so
+   the two cannot share. See https://github.com/oracle-samples/clara-rules/issues/433."
+  [parent-ids node expr-strict-equiv-fn]
+  [(set parent-ids) (expr-strict-equiv-fn node)])
 
-            all-bindings (cond-> (set/union bindings (:used-bindings node))
+(defn- get-or-add-beta-condition-id!
+  "Returns the id of the condition node in `beta-graph` that has `parent-ids` and `node` as its node
+   description, compared by `expr-strict-equiv-fn`; see `->condition-sharing-key`. When there is none,
+   adds `node` under `parent-ids` with an id from `create-id-fn` and returns that id.
+
+   A node that exists is left as it is, keeping the description of the first conjunct that added
+   it, as the alpha merge keeps the first condition. A later description it shares with can differ
+   only in what `expr-strict-equiv-fn` ignores, such as source position metadata. Nothing else needs
+   adding: its parents are part of the key, so its edges are already in the graph."
+  [{:keys [beta-graph parent-ids node expr-strict-equiv-fn create-id-fn]}]
+  (hm/compute-if-absent! (:sharing-key-to-condition-id beta-graph)
+                         (->condition-sharing-key parent-ids node expr-strict-equiv-fn)
+                         (fn add-condition-node [_]
+                           (let [node-id (create-id-fn)]
+                             (add-beta-node! beta-graph parent-ids node-id node)
+                             node-id))))
+
+(defn- conjunction->nodes
+  "Returns `:nodes`, the node description of each of `conjuncts` in order, and `:bindings`,
+   `ancestor-bindings` with the bindings the conjuncts add."
+  [conjuncts env ancestor-bindings]
+  (reduce (fn [{:keys [nodes bindings]} {:keys [result-binding fact-binding] :as conjunct}]
+            (let [node (condition-to-node conjunct env bindings)]
+              {:nodes (conj nodes node)
+               :bindings (cond-> (set/union bindings (:used-bindings node))
                            result-binding (conj result-binding)
-                           fact-binding (conj fact-binding))]
-        (recur all-bindings remaining-expressions))
-      ;; No expressions remaining, so return the structure.
-      {:bindings bindings})))
+                           fact-binding (conj fact-binding))}))
+          {:nodes []
+           :bindings ancestor-bindings}
+          conjuncts))
 
-(sc/defn ^:private add-conjunctions :- {:beta-graph schema/BetaGraph
-                                        :new-ids [sc/Int]
-                                        :bindings #{sc/Keyword}}
+(sc/defn ^:private add-beta-conjunction! :- {:new-ids [sc/Int]
+                                             :bindings #{sc/Keyword}}
+  "Adds one conjunction to `beta-graph` as a chain of condition nodes: the first of `conjuncts`
+   under `parent-ids`, and each later one under the node of the one before. The conjuncts are the
+   flat leaf conditions of one disjunct of a production's condition. Each conjunct reuses the one
+   node that has its parents and its node description, compared by `expr-strict-equiv-fn`, or else
+   adds it; see `->condition-sharing-key`.
 
-  "Adds a sequence of conjunctions to the graph in a parent-child relationship."
-
-  [conjunctions :- [schema/Condition]
+   Returns `:new-ids`, the id of the chain's last node, and `:bindings`, `ancestor-bindings` with the
+   bindings the conjuncts add."
+  [conjuncts :- [schema/Condition]
    parent-ids :- [sc/Int]
    env :- (sc/maybe {sc/Keyword sc/Any})
    ancestor-bindings :- #{sc/Keyword}
    beta-graph :- schema/BetaGraph
-   create-id-fn]
-  (loop [beta-graph beta-graph
-         parent-ids parent-ids
-         bindings ancestor-bindings
-         [expression & remaining-expressions] conjunctions]
+   create-id-fn
+   expr-strict-equiv-fn]
+  (let [{:keys [nodes bindings]} (conjunction->nodes conjuncts env ancestor-bindings)]
+    {:new-ids (reduce (fn [parent-ids node]
+                        [(get-or-add-beta-condition-id! {:beta-graph beta-graph
+                                                         :parent-ids parent-ids
+                                                         :node node
+                                                         :expr-strict-equiv-fn expr-strict-equiv-fn
+                                                         :create-id-fn create-id-fn})])
+                      parent-ids
+                      nodes)
+     :bindings bindings}))
 
-    (if expression
+(defn- dnf->conjunctions
+  "Returns the conjunctions of a DNF expression, each a sequence of leaf conditions."
+  [dnf-expression]
+  (for [expression (if (= :or (first dnf-expression)) ; Ignore top-level or in DNF.
+                     (rest dnf-expression)
+                     [dnf-expression])]
+    (if (= :and (first expression)) ; Ignore nested ands in DNF.
+      (rest expression)
+      [expression])))
 
-      (let [node (condition-to-node expression env bindings)
+(defn- condition->conjunctions
+  [condition]
+  (dnf->conjunctions (to-dnf condition)))
 
-            {:keys [result-binding fact-binding]} expression
+(defn- fold-production-conditions
+  "Folds `seed-build-state` over the conjunctions of `production`'s sorted conditions, with each
+   complex negation replaced by its NegationResult trigger.
 
-            all-bindings (cond-> (set/union bindings (:used-bindings node))
-                           result-binding (conj result-binding)
-                           fact-binding (conj fact-binding))
+   * `process-generated-rule-fn!` - optional; called with each complex negation's generated rule,
+     before that condition's conjunctions.
+   * `process-conjunctions-fn` - called as `(f build-state conjuncts ancestor-bindings parent-ids)`
+     for each conjunction of a condition; returns the next `build-state`. `ancestor-bindings` and
+     `parent-ids` are the `:bindings` and `:new-ids` from before the condition.
 
-            ;; Find children that all parent nodes have.
-            forward-edges (if (= 1 (count parent-ids))
-                            ;; If there is only one parent then there is no need to reconstruct
-                            ;; the set of forward edges. This is an intentional performance optimization for large
-                            ;; beta graphs that have many nodes branching from a common node, typically the root node.
-                            (-> (:forward-edges beta-graph)
-                                (get (first parent-ids)))
-                            (->> (select-keys parent-ids (:forward-edges beta-graph))
-                                 vals
-                                 ;; Order doesn't matter here as we will effectively sort it using update-node->id later,
-                                 ;; thus adding determinism.
-                                 (into (hs/set) cat)))
-
-            id-to-condition-nodes (:id-to-condition-node beta-graph)
-
-            ;; Since we require that id-to-condition-nodes have an equal value to "node" under the ID
-            ;; for this to be used. In any possible edge cases where there are equal nodes under different IDs,
-            ;; maintaining the lowest node id will add determinism.
-            ;; Having different nodes under the same ID would be a bug,
-            ;; but having an equivalent node under multiple IDs wouldn't necessarily be one.
-            ;;
-            ;; Using maps(nodes) as keys acts as a performance optimization here, we are relying on the fact that maps cache
-            ;; their hash codes. This saves us time in the worst case scenarios when there are large amounts of forward edges
-            ;; that will be compared repeatedly. For example, when adding new children to the root node we must first compare
-            ;; all of the old children for a prior match, for each additional child added we incur the assoc but the hash code
-            ;; has already been cached by prior iterations of add-conjunctions. In these cases we have seen that the hashing
-            ;; will out perform equivalence checks.
-            update-node->ids (fn update-node-ids [m id]
-                               (hm/compute! m (get id-to-condition-nodes id)
-                                            (fn do-update-node-ids
-                                              [_ node-ids]
-                                              (if node-ids
-                                                (conj node-ids id)
-                                                [id])))
-                               m)
-
-            node->ids (reduce update-node->ids
-                              (hf/mut-hashtable-map)
-                              forward-edges)
-
-            backward-edges (:backward-edges beta-graph)
-
-            parent-ids-set (set parent-ids)
-
-            ;; Use the existing id or create a new one.
-            node-id (or (when-let [common-nodes (get node->ids node)]
-                          ;; We need to validate that the node we intend on sharing shares the same parents as the
-                          ;; current node we are creating. See Issue 433 for more information
-                          (some #(when (= (get backward-edges %)
-                                          parent-ids-set)
-                                   %)
-                                common-nodes))
-                        (create-id-fn))
-
-            graph-with-node (add-node beta-graph parent-ids node-id node)]
-
-        (recur graph-with-node
-               [node-id]
-               all-bindings
-               remaining-expressions))
-
-      ;; No expressions remaining, so return the structure.
-      {:beta-graph beta-graph
-       :new-ids parent-ids
-       :bindings bindings})))
-
-(sc/defn build-rule-node :- schema/ProductionNode
-  [production :- schema/Production]
-  (when (:rhs production)
-    (let [flattened-conditions (for [condition (:lhs production)
-                                     child-condition (if (#{'and :and} (first condition))
-                                                       (rest condition)
-                                                       [condition])]
-
-                                 child-condition)
-
-          sorted-conditions (sort-conditions flattened-conditions)
-
-          {ancestor-bindings :bindings}
-          (loop [previous-conditions []
-                 [current-condition & remaining-conditions] sorted-conditions
-                 ancestor-bindings #{}]
-            (if-not current-condition
-              {:bindings ancestor-bindings}
-              (let [{:keys [new-expression]}
-                    (get-complex-negation previous-conditions
-                                          current-condition
-                                          ancestor-bindings
-                                          production)
-
-                    condition (or new-expression
-                                  current-condition)
-
-                    ;; Extract disjunctions from the condition.
-                    dnf-expression (to-dnf condition)
-
-                    ;; Get a sequence of disjunctions.
-                    disjunctions (for [expression
-                                       (if (= :or (first dnf-expression)) ; Ignore top-level or in DNF.
-                                         (rest dnf-expression)
-                                         [dnf-expression])]
-
-                                   (if (= :and (first expression)) ; Ignore nested ands in DNF.
-                                     (rest expression)
-                                     [expression]))
-
-                    {all-bindings :bindings}
-                    (reduce (fn [previous-result conjunctions]
-                              ;; Get the  complete bindings
-                              (let [;; Convert exists operations to accumulator and test nodes.
-                                    exists-extracted (extract-exists conjunctions)
-                                    ;; Compute the new bindings with the expressions.
-                                    new-result (get-condition-bindings exists-extracted
-                                                                       (:env production)
-                                                                       ancestor-bindings)]
-
-                                ;; Combine the  bindings
-                                ;; for use in descendent nodes.
-                                {:bindings (set/union (:bindings previous-result)
-                                                      (:bindings new-result))}))
-
-                            ;; Initial reduce value, combining previous graph, parent ids, and ancestor variable bindings.
-                            {:bindings ancestor-bindings}
-
-                            ;; Each disjunction contains a sequence of conjunctions.
-                            disjunctions)]
-                (recur (conj previous-conditions current-condition)
-                       remaining-conditions
-                       all-bindings))))]
-      {:node-type :production
-       :production production
-       :bindings ancestor-bindings})))
-
-(sc/defn ^:private add-production  :- schema/BetaGraph
-  "Adds a production to the graph of beta nodes."
-  [production :- schema/Production
-   beta-graph :- schema/BetaGraph
-   create-id-fn]
-
+   `:new-ids` is reset to `[]` before each condition's conjunctions."
+  [{:keys [production
+           seed-build-state
+           process-generated-rule-fn!
+           process-conjunctions-fn]}]
   ;; Flatten conditions, removing an extraneous ands so we can process them independently.
   (let [flattened-conditions (for [condition (:lhs production)
                                    child-condition (if (#{'and :and} (first condition))
                                                      (rest condition)
                                                      [condition])]
-
                                child-condition)
 
-        sorted-conditions (sort-conditions flattened-conditions)]
-
+        sorted-conditions (analyze-and-sort-conditions flattened-conditions)]
     (loop [previous-conditions []
-           [current-condition & remaining-conditions] sorted-conditions
-           parent-ids [0]
-           ancestor-bindings #{}
-           beta-graph beta-graph]
+           [{:keys [condition dnf]} & remaining-conditions] sorted-conditions
+           build-state seed-build-state]
+      (if condition
+        (let [ancestor-bindings (:bindings build-state)
+              parent-ids (:new-ids build-state)
 
-      (if current-condition
-
-        (let [{:keys [new-expression beta-with-negations]}
-              (add-complex-negation previous-conditions
-                                    current-condition
+              {:keys [new-expression generated-rule]}
+              (get-complex-negation previous-conditions
+                                    condition
                                     ancestor-bindings
-                                    beta-graph
-                                    production
-                                    create-id-fn)
+                                    production)
 
-              beta-graph (or beta-with-negations beta-graph)
+              ;; The analyzed :dnf is of the original condition, not a complex negation's replacement.
+              conjunctions (if new-expression
+                             (condition->conjunctions new-expression)
+                             (dnf->conjunctions dnf))]
 
-              condition (or new-expression current-condition)
+          (when (and generated-rule process-generated-rule-fn!)
+            (process-generated-rule-fn! generated-rule))
 
-              ;; Extract disjunctions from the condition.
-              dnf-expression (to-dnf condition)
-
-              ;; Get a sequence of disjunctions.
-              disjunctions (for [expression
-                                 (if (= :or (first dnf-expression)) ; Ignore top-level or in DNF.
-                                   (rest dnf-expression)
-                                   [dnf-expression])]
-
-                             (if (= :and (first expression)) ; Ignore nested ands in DNF.
-                               (rest expression)
-                               [expression]))
-
-              {beta-with-nodes :beta-graph new-ids :new-ids all-bindings :bindings}
-              (reduce (fn [previous-result conjunctions]
-
-                        ;; Get the beta graph, new identifiers, and complete bindings
-                        (let [;; Convert exists operations to accumulator and test nodes.
-                              exists-extracted (extract-exists conjunctions)
-
-                              ;; Compute the new beta graph, ids, and bindings with the expressions.
-                              new-result (add-conjunctions exists-extracted
-                                                           parent-ids
-                                                           (:env production)
-                                                           ancestor-bindings
-                                                           (:beta-graph previous-result)
-                                                           create-id-fn)]
-
-                          ;; Combine the newly created beta graph, node ids, and bindings
-                          ;; for use in descendent nodes.
-                          {:beta-graph (:beta-graph new-result)
-                           :new-ids (into (:new-ids previous-result) (:new-ids new-result))
-                           :bindings (set/union (:bindings previous-result)
-                                                (:bindings new-result))}))
-
-                      ;; Initial reduce value, combining previous graph, parent ids, and ancestor variable bindings.
-                      {:beta-graph beta-graph
-                       :new-ids []
-                       :bindings ancestor-bindings}
-
-                      ;; Each disjunction contains a sequence of conjunctions.
-                      disjunctions)]
-
-          (recur (conj previous-conditions current-condition)
+          (recur (conj previous-conditions condition)
                  remaining-conditions
-                 new-ids
-                 all-bindings
-                 beta-with-nodes))
+                 (reduce (fn [build-state conjuncts]
+                           (process-conjunctions-fn build-state
+                                                    (extract-exists conjuncts)
+                                                    ancestor-bindings
+                                                    parent-ids))
+                         (assoc build-state :new-ids [])
+                         conjunctions)))
 
-        ;; No more conditions to add, so connect the production.
-        (if (:rhs production)
-          ;; if its a production node simply add it
-          (add-node beta-graph
-                    parent-ids
-                    (create-id-fn)
-                    {:node-type :production
-                     :production production
-                     :bindings ancestor-bindings})
-          ;; else its a query node and we need to validate that the query has at least the bindings
-          ;; specified in the parameters
-          (if (every? ancestor-bindings (:params production))
-            (add-node beta-graph
-                      parent-ids
+        build-state))))
+
+(sc/defn build-rule-node :- schema/ProductionNode
+  [production :- schema/Production]
+  (when (:rhs production)
+    (let [env (:env production)
+          add-conjunction-bindings (fn add-conjunction-bindings
+                                     [build-state conjuncts ancestor-bindings _parent-ids]
+                                     (let [{:keys [bindings]} (conjunction->nodes conjuncts env ancestor-bindings)]
+                                       (update build-state :bindings set/union bindings)))
+          {:keys [bindings]}
+          (fold-production-conditions {:production production
+                                       :seed-build-state {:bindings #{}}
+                                       :process-conjunctions-fn add-conjunction-bindings})]
+      {:node-type :production
+       :production production
+       :bindings bindings})))
+
+(sc/defn ^:private add-beta-production! :- schema/BetaGraph
+  "Adds `production` to `beta-graph`: its conditions, sharing nodes as `add-beta-conjunction!`
+   does, a generated rule for each complex negation, and its production or query node. Returns
+   `beta-graph`."
+  [production :- schema/Production
+   beta-graph :- schema/BetaGraph
+   create-id-fn
+   expr-strict-equiv-fn]
+
+  (let [env (:env production)
+        add-generated-rule! (fn add-generated-rule!
+                              [generated-rule]
+                              (add-beta-production! generated-rule
+                                                    beta-graph
+                                                    create-id-fn
+                                                    expr-strict-equiv-fn))
+        add-conjunction-nodes! (fn add-conjunction-nodes!
+                                 [build-state conjuncts ancestor-bindings parent-ids]
+                                 (let [{:keys [new-ids bindings]}
+                                       (add-beta-conjunction! conjuncts
+                                                              parent-ids
+                                                              env
+                                                              ancestor-bindings
+                                                              beta-graph
+                                                              create-id-fn
+                                                              expr-strict-equiv-fn)]
+                                   (-> build-state
+                                       (update :new-ids into new-ids)
+                                       (update :bindings set/union bindings))))
+        {:keys [new-ids bindings]}
+        (fold-production-conditions {:production production
+                                     ;; 0 is the id of the root node.
+                                     :seed-build-state {:new-ids [0]
+                                                        :bindings #{}}
+                                     :process-generated-rule-fn! add-generated-rule!
+                                     :process-conjunctions-fn add-conjunction-nodes!})]
+
+    ;; No more conditions to add, so connect the production.
+    (if (:rhs production)
+      ;; if its a production node simply add it
+      (add-beta-node! beta-graph
+                      new-ids
                       (create-id-fn)
-                      {:node-type :query
-                       :query production})
-            (throw (ex-info "Query does not contain bindings specified in parameters."
-                            {:expected-bindings (:params production)
-                             :available-bindings ancestor-bindings
-                             :query (:name production)}))))))))
+                      {:node-type :production
+                       :production production
+                       :bindings bindings})
+      ;; else its a query node and we need to validate that the query has at least the bindings
+      ;; specified in the parameters
+      (if (every? bindings (:params production))
+        (add-beta-node! beta-graph
+                        new-ids
+                        (create-id-fn)
+                        {:node-type :query
+                         :query production})
+        (throw (ex-info "Query does not contain bindings specified in parameters."
+                        {:expected-bindings (:params production)
+                         :available-bindings bindings
+                         :query (:name production)}))))))
 
 (sc/defn to-beta-graph :- schema/BetaGraph
-  "Produces a description of the beta network."
-  [productions :- #{schema/Production}
-   create-id-fn :- IFn]
-  (reduce (fn add-to-beta-graph
-            [beta-graph production]
-            (binding [*compile-ctx* {:production production}]
-              (add-production production beta-graph create-id-fn)))
-          (empty-beta-graph)
-          productions))
+  "Produces a description of the beta network.
+
+   `create-id-fn` is a fn of no arguments that returns a new node id on each call, larger than every
+   id it returned before, such as an incrementing counter. A node is only ever added under parents
+   that already exist, so every child gets a larger id than its parents. Building the network's
+   nodes relies on that order, and adding a node whose id is not larger than its parents' throws.
+
+   Options:
+   * `:expr-strict-equiv-fn` - a fn of a node description that returns the value nodes are compared by:
+     a condition reuses an existing node of the same parents when the two values are equal by Java
+     `equals` and `hashCode`. Defaults to wrapping the description in an
+     `clara.rules.compiler.expr/ExprStrictEquiv` from `clara.rules.compiler.expr/->expr-strict-equiv-builder`
+     with its default options, so nodes share only when their whole descriptions are strictly
+     equivalent. That includes the values of `:env`, which the node's expressions see as locals. Pass
+     another builder's fn for other ignored metadata keys, or `identity` to compare descriptions by
+     `=` as earlier versions did."
+  ([productions :- #{schema/Production}
+    create-id-fn :- IFn]
+   (to-beta-graph productions create-id-fn {}))
+  ([productions :- #{schema/Production}
+    create-id-fn :- IFn
+    opts :- {sc/Keyword sc/Any}]
+   (let [expr-strict-equiv-fn (expr/get-expr-strict-equiv-fn opts)
+         beta-graph (empty-beta-graph)]
+     (doseq [production productions]
+       (binding [*compile-ctx* {:production production}]
+         (add-beta-production! production beta-graph create-id-fn expr-strict-equiv-fn)))
+     ;; The sharing keys only decide reuse while productions are added.
+     (dissoc beta-graph :sharing-key-to-condition-id))))
 
 (sc/defn ^:private root-node? :- sc/Bool
   "A helper function to determine if the node-id provided is a root node. A given node would be considered a root-node,
@@ -1366,164 +1103,163 @@
    node-id :- sc/Int]
   (= #{0} (get backward-edges node-id)))
 
+(defn- add-extracted-expr!
+  [{:keys [node-expr-lookup id expr-node-type s-expr compilation-ctx]}]
+  ;; clj-kondo 2026.08.04 infers a numeric key from ham-fisted's assoc!, so ignore it.
+  #_{:clj-kondo/ignore [:type-mismatch]}
+  (hf/assoc! node-expr-lookup
+             [id expr-node-type]
+             [s-expr (assoc compilation-ctx expr-node-type s-expr)])
+  node-expr-lookup)
+
+(defn- add-join-filter-expr!
+  [{{:keys [join-filter-expressions join-filter-join-bindings new-bindings env]} :beta-node
+    :keys [node-expr-lookup id condition node-type msg]}]
+  (add-extracted-expr! {:node-expr-lookup node-expr-lookup
+                        :id id
+                        :expr-node-type :join-filter-expr
+                        :s-expr (compile-join-filter id
+                                                     node-type
+                                                     join-filter-expressions
+                                                     join-filter-join-bindings
+                                                     new-bindings
+                                                     env)
+                        :compilation-ctx {:compile-ctx {:condition condition
+                                                        :join-filter-expressions join-filter-expressions
+                                                        :env env
+                                                        :msg msg}}}))
+
+(defn- extract-exprs-from-alpha-node!
+  [node-expr-lookup alpha-node]
+  (let [{:keys [id condition env]} alpha-node
+        {:keys [type constraints fact-binding args]} condition
+        cmeta (meta condition)]
+    (add-extracted-expr! {:node-expr-lookup node-expr-lookup
+                          :id id
+                          :expr-node-type :alpha-expr
+                          :s-expr (with-meta (compile-condition
+                                              type id (first args) constraints
+                                              fact-binding env)
+                                    ;; Remove all metadata but file and line number
+                                    ;; to protect from evaluating unsafe metadata
+                                    ;; See PR 243 for more detailed discussion
+                                    (select-keys cmeta [:line :file]))
+                          :compilation-ctx {:file (or (:file cmeta) *file*)
+                                            :compile-ctx {:condition condition
+                                                          :env env
+                                                          :msg "compiling alpha node"}}})))
+
+(defn- extract-exprs-from-production-node!
+  [node-expr-lookup id {:keys [production bindings] :as _production-node}]
+  (let [{:keys [rhs env] p-ns-name :ns-name} production]
+    (add-extracted-expr! {:node-expr-lookup node-expr-lookup
+                          :id id
+                          :expr-node-type :action-expr
+                          :s-expr (with-meta (compile-action id bindings rhs env)
+                                    (meta rhs))
+                          ;; ProductionNode expressions can be arbitrary code, therefore we need the
+                          ;; ns where the production was defined so that we can compile the expression
+                          ;; later.
+                          :compilation-ctx {:ns p-ns-name
+                                            :file (-> rhs meta :file)
+                                            :compile-ctx {:production production
+                                                          :msg "compiling production node"}}})))
+
+(defn- extract-exprs-from-beta-node!
+  [{:keys [node-expr-lookup id beta-node is-root]}]
+  (let [{:keys [condition node-type join-filter-expressions accumulator env]} beta-node
+        condition (if (symbol? condition)
+                    (clojure.lang.RT/classForName ^String (name condition))
+                    condition)]
+    (case (or node-type
+              ;; If there is no :node-type then the node is the ::root-condition
+              ;; however, creating a case for nil could potentially cause weird effects if something about the
+              ;; compilation of the beta graph changes. Therefore making an explicit case for ::root-condition
+              ;; and if there was anything that wasn't ::root-condition this case statement will fail rather than
+              ;; failing somewhere else.
+              beta-node)
+      ::root-condition node-expr-lookup
+
+      :join (if (or is-root
+                    (not join-filter-expressions))
+              ;; This is either a RootJoin or HashJoin node, in either case they do not have an expression
+              ;; to capture.
+              node-expr-lookup
+              (add-join-filter-expr! {:node-expr-lookup node-expr-lookup
+                                      :id id
+                                      :beta-node beta-node
+                                      :condition condition
+                                      :node-type "ExpressionJoinNode"
+                                      :msg "compiling expression join node"}))
+      :negation (if join-filter-expressions
+                  (add-join-filter-expr! {:node-expr-lookup node-expr-lookup
+                                          :id id
+                                          :beta-node beta-node
+                                          :condition condition
+                                          :node-type "NegationWithJoinFilterNode"
+                                          :msg "compiling negation with join filter node"})
+                  node-expr-lookup)
+      :test (add-extracted-expr! {:node-expr-lookup node-expr-lookup
+                                  :id id
+                                  :expr-node-type :test-expr
+                                  :s-expr (compile-test id (:constraints condition) env)
+                                  :compilation-ctx {:compile-ctx {:condition condition
+                                                                  :env env
+                                                                  :msg "compiling test node"}}})
+      :accumulator (let [join-filter? (some? join-filter-expressions)]
+                     (add-extracted-expr! {:node-expr-lookup node-expr-lookup
+                                           :id id
+                                           :expr-node-type :accum-expr
+                                           :s-expr (compile-accum id
+                                                                  (if join-filter?
+                                                                    "AccumulateWithJoinFilterNode"
+                                                                    "AccumulateNode")
+                                                                  accumulator
+                                                                  env)
+                                           :compilation-ctx {:compile-ctx {:condition condition
+                                                                           :accumulator accumulator
+                                                                           :env env
+                                                                           :msg "compiling accumulator"}}})
+                     (when join-filter?
+                       (add-join-filter-expr! {:node-expr-lookup node-expr-lookup
+                                               :id id
+                                               :beta-node beta-node
+                                               :condition condition
+                                               :node-type "AccumulateWithJoinFilterNode"
+                                               :msg "compiling accumulate with join filter node"}))
+                     node-expr-lookup)
+      :query node-expr-lookup
+
+      ;; This error should only be thrown if there are changes to the compilation of the beta-graph
+      ;; such as an addition of a node type.
+      (throw (ex-info "Invalid node type encountered while compiling rulebase."
+                      {:node beta-node})))))
+
 (sc/defn extract-exprs :- schema/NodeExprLookup
-  "Walks the Alpha and Beta graphs and extracts the expressions that will be used in the construction of the final network.
-   The extracted expressions are stored by their key, [<node-id> <field-key>], this allows for the function to be retrieved
-   after it has been compiled.
+  "Walks the alpha and beta graphs and extracts the expressions the final network is built from.
+   Returns a map of `[node-id expr-node-type]` to `[s-expr compilation-ctx]`, so each compiled fn can
+   be found by its key.
 
-   Note: The keys of the map returned carry the metadata that can be used during evaluation. This metadata will contain,
-   if available, the compile context, file and ns. This metadata is not stored on the expression itself because it will
-   contain forms that will fail to eval."
-  [beta-graph :- schema/BetaGraph
+   The compilation-ctx holds what evaluation may use: the compile context, and the file and ns when
+   known. It is kept beside the expression, not on it, because it holds forms that would fail to
+   eval."
+  [{:keys [backward-edges id-to-production-node id-to-condition-node]} :- schema/BetaGraph
    alpha-graph :- [schema/AlphaNode]]
-  (let [backward-edges (:backward-edges beta-graph)
-        handle-expr (fn [id->expr s-expr id expr-node-type compilation-ctx]
-                      ;; clj-kondo 2026.08.04 infers a numeric key from ham-fisted's assoc!, so ignore it.
-                      #_{:clj-kondo/ignore [:type-mismatch]}
-                      (hf/assoc! id->expr
-                                 [id expr-node-type]
-                                 [s-expr (assoc compilation-ctx expr-node-type s-expr)])
-                      id->expr)
+  (let [node-expr-lookup (hf/mut-map)]
 
-        id->expr (reduce (fn add-alpha-nodes
-                           [prev alpha-node]
-                           (let [{:keys [id condition env]} alpha-node
-                                 {:keys [type constraints fact-binding args]} condition
-                                 cmeta (meta condition)]
-                             (handle-expr prev
-                                          (with-meta (compile-condition
-                                                      type id (first args) constraints
-                                                      fact-binding env)
-                                                        ;; Remove all metadata but file and line number
-                                                        ;; to protect from evaluating unsafe metadata
-                                                        ;; See PR 243 for more detailed discussion
-                                            (select-keys cmeta [:line :file]))
-                                          id
-                                          :alpha-expr
-                                          {:file (or (:file cmeta) *file*)
-                                           :compile-ctx {:condition condition
-                                                         :env env
-                                                         :msg "compiling alpha node"}})))
-                         (hf/mut-map)
-                         alpha-graph)
-        id->expr (reduce-kv (fn add-action-nodes
-                              [prev id production-node]
-                              (let [production (-> production-node :production)]
-                                (handle-expr prev
-                                             (with-meta (compile-action id
-                                                                        (:bindings production-node)
-                                                                        (:rhs production)
-                                                                        (:env production))
-                                               (meta (:rhs production)))
-                                             id
-                                             :action-expr
-                                             ;; ProductionNode expressions can be arbitrary code, therefore we need the
-                                             ;; ns where the production was define so that we can compile the expression
-                                             ;; later.
-                                             {:ns (:ns-name production)
-                                              :file (-> production :rhs meta :file)
-                                              :compile-ctx {:production production
-                                                            :msg "compiling production node"}})))
-                            id->expr
-                            (:id-to-production-node beta-graph))
-        id->expr (reduce-kv
-                  (fn add-conditions [prev id beta-node]
-                    (let [condition (:condition beta-node)
-                          condition (if (symbol? condition)
-                                      (clojure.lang.RT/classForName ^String (name condition))
-                                      condition)]
-                      (case (or (:node-type beta-node)
-                                 ;; If there is no :node-type then the node is the ::root-condition
-                                 ;; however, creating a case for nil could potentially cause weird effects if something about the
-                                 ;; compilation of the beta graph changes. Therefore making an explicit case for ::root-condition
-                                 ;; and if there was anything that wasn't ::root-condition this case statement will fail rather than
-                                 ;; failing somewhere else.
-                                beta-node)
-                        ::root-condition prev
+    (doseq [alpha-node alpha-graph]
+      (extract-exprs-from-alpha-node! node-expr-lookup alpha-node))
 
-                        :join (if (or (root-node? backward-edges id)
-                                      (not (:join-filter-expressions beta-node)))
-                                 ;; This is either a RootJoin or HashJoin node, in either case they do not have an expression
-                                 ;; to capture.
-                                prev
-                                (handle-expr prev
-                                             (compile-join-filter id
-                                                                  "ExpressionJoinNode"
-                                                                  (:join-filter-expressions beta-node)
-                                                                  (:join-filter-join-bindings beta-node)
-                                                                  (:new-bindings beta-node)
-                                                                  (:env beta-node))
-                                             id
-                                             :join-filter-expr
-                                             {:compile-ctx {:condition condition
-                                                            :join-filter-expressions (:join-filter-expressions beta-node)
-                                                            :env (:env beta-node)
-                                                            :msg "compiling expression join node"}}))
-                        :negation (if (:join-filter-expressions beta-node)
-                                    (handle-expr prev
-                                                 (compile-join-filter id
-                                                                      "NegationWithJoinFilterNode"
-                                                                      (:join-filter-expressions beta-node)
-                                                                      (:join-filter-join-bindings beta-node)
-                                                                      (:new-bindings beta-node)
-                                                                      (:env beta-node))
-                                                 id
-                                                 :join-filter-expr
-                                                 {:compile-ctx {:condition condition
-                                                                :join-filter-expressions (:join-filter-expressions beta-node)
-                                                                :env (:env beta-node)
-                                                                :msg "compiling negation with join filter node"}})
-                                    prev)
-                        :test (handle-expr prev
-                                           (compile-test id (:constraints condition) (:env beta-node))
-                                           id
-                                           :test-expr
-                                           {:compile-ctx {:condition condition
-                                                          :env (:env beta-node)
-                                                          :msg "compiling test node"}})
-                        :accumulator (cond-> (let [node-type (if (:join-filter-expressions beta-node)
-                                                               "AccumulateWithJoinFilterNode"
-                                                               "AccumulateNode")]
-                                               (handle-expr prev
-                                                            (compile-accum id
-                                                                           node-type
-                                                                           (:accumulator beta-node)
-                                                                           (:env beta-node))
-                                                            id
-                                                            :accum-expr
-                                                            {:compile-ctx {:condition condition
-                                                                           :accumulator (:accumulator beta-node)
-                                                                           :env (:env beta-node)
-                                                                           :msg "compiling accumulator"}}))
+    (doseq [[id production-node] id-to-production-node]
+      (extract-exprs-from-production-node! node-expr-lookup id production-node))
 
-                                       (:join-filter-expressions beta-node)
-                                       (handle-expr (compile-join-filter id
-                                                                         "AccumulateWithJoinFilterNode"
-                                                                         (:join-filter-expressions beta-node)
-                                                                         (:join-filter-join-bindings beta-node)
-                                                                         (:new-bindings beta-node)
-                                                                         (:env beta-node))
-                                                    id
-                                                    :join-filter-expr
-                                                    {:compile-ctx {:condition condition
-                                                                   :join-filter-expressions (:join-filter-expressions beta-node)
-                                                                   :env (:env beta-node)
-                                                                   :msg "compiling accumulate with join filter node"}}))
-                        :query prev
+    (doseq [[id beta-node] id-to-condition-node]
+      (extract-exprs-from-beta-node! {:node-expr-lookup node-expr-lookup
+                                      :id id
+                                      :beta-node beta-node
+                                      :is-root (root-node? backward-edges id)}))
 
-                         ;; This error should only be thrown if there are changes to the compilation of the beta-graph
-                         ;; such as an addition of a node type.
-                        (throw (ex-info "Invalid node type encountered while compiling rulebase."
-                                        {:node beta-node})))))
-                  id->expr
-                  (:id-to-condition-node beta-graph))]
-    (persistent! id->expr)))
-
-(defn- resolve-precompiled
-  "Returns the rule var that holds the precompiled RHS fn, or nil when it is not available.
-   requiring-resolve loads its namespace from the classpath when needed."
-  [handler]
-  (try (requiring-resolve handler) (catch Exception _ nil)))
+    (persistent! node-expr-lookup)))
 
 (def forms-per-eval-default
   "The default max number of forms that will be evaluated together as a single batch.
@@ -1556,98 +1292,38 @@
    This sums to 65,527B just shy of the 65,536B method size limit."
   5000)
 
+(defn- try-eval-in-compilation-ctx
+  "Evals `expr` alone with `try-eval`, with `*compile-ctx*` and `*file*` bound from its
+   `compilation-ctx`, so a failure is reported with the context of its rule."
+  [expr compilation-ctx]
+  (with-bindings
+    {#'*compile-ctx* (:compile-ctx compilation-ctx)
+     #'*file* (:file compilation-ctx *file*)}
+    (try-eval expr)))
+
 (sc/defn compile-exprs :- schema/NodeFnLookup
   "Takes a map in the form produced by extract-exprs and evaluates the values(expressions) of the map in a batched manner.
    This allows the eval calls to be more effecient, rather than evaluating each expression on its own.
-   See #381 for more details."
+   See #381 for more details.
+
+   An expression found in the expression cache (the `:compiler-cache` option) under its key is not eval'd again.
+   The key comes from the `:expr-sharing-key-fn` option when it is given, else from the `:hash-expr-fn` option as in
+   earlier versions, see `ceval/compile-exprs`. Expressions with equal keys share one compiled fn, whichever batches
+   they are in. With `:expr-sharing-key-fn`, an expression whose key is nil is neither looked up nor cached, and is
+   eval'd on its own.
+
+   RHS expressions are eval'd in their production's namespace, every other expression in a namespace that refers
+   only `clojure.core`."
   [key->expr :- schema/NodeExprLookup
    options :- {sc/Keyword sc/Any}]
-  (let [read-only? (:read-only? options false)
-        expr-cache (resolve-cache (:compiler-cache options) default-compiler-cache)
-        forms-per-eval (or (:forms-per-eval options)
-                           forms-per-eval-default)
-        hash-expr-fn (or (:hash-expr-fn options)
-                         hash)
-        prepare-expr (fn do-prepare-expr
-                       [[expr-node-type [expr compilation-ctx]]]
-                       (if read-only? ;;; read-only expressions cannot be cached and are replaced by a read-only-expr
-                         [:compiled [expr-node-type [read-only-expr compilation-ctx]]]
-                         (let [;; A deserialized ctx holds :handler. In mk-session it comes from the production.
-                               handler (or (:handler compilation-ctx)
-                                           (some-> compilation-ctx :compile-ctx :production :handler))
-                               precompiled (when handler
-                                             (resolve-precompiled handler))]
-                           (cond
-                             ;; :handler stays in the ctx, so serialization keeps the pointer to the precompiled fn.
-                             precompiled
-                             [:compiled [expr-node-type [precompiled (assoc compilation-ctx :handler handler)]]]
-
-                             expr-cache
-                             (let [cache-key [(hash-expr-fn expr)
-                                              (hash-expr-fn compilation-ctx)]
-                                   compilation-ctx (assoc compilation-ctx :cache-key cache-key)
-                                   compiled-expr (cache/lookup expr-cache cache-key)]
-                               (if compiled-expr
-                                 [:compiled [expr-node-type [compiled-expr compilation-ctx]]]
-                                 [:prepared [expr-node-type [expr compilation-ctx]]]))
-
-                             :else
-                             [:prepared [expr-node-type [expr compilation-ctx]]]))))
-        batching-try-eval (fn do-compile-exprs
-                            [exprs compilation-ctxs]
-                            ;; Try to evaluate all of the expressions as a batch. If they fail the batch eval then we
-                            ;; try them one by one with their compilation context, this is slow but we were going to fail
-                            ;; anyway.
-                            (try
-                              (mapv
-                               (fn do-cache-expr
-                                 [compiled-expr compilation-ctx]
-                                 ;; A deserialized ctx can hold the :cache-key of the session that wrote it, even when caching is off now.
-                                 (when-let [cache-key (and expr-cache (:cache-key compilation-ctx))]
-                                   (cache/miss expr-cache cache-key compiled-expr))
-                                 [compiled-expr compilation-ctx])
-                               (eval exprs) compilation-ctxs)
-                              (catch Exception e
-                                ;; Using mapv here rather than map to avoid laziness, otherwise compilation failure might
-                                ;; fall into the throw below for the wrong reason.
-                                (mapv (fn [expr compilation-ctx]
-                                        (with-bindings
-                                          {#'*compile-ctx* (:compile-ctx compilation-ctx)
-                                           #'*file* (:file compilation-ctx *file*)}
-                                          (try-eval expr)))
-                                      exprs
-                                      compilation-ctxs)
-                                ;; If none of the rules are the issue, it is likely that the
-                                ;; size of the code trying to be evaluated has exceeded the limit
-                                ;; set by java.
-                                (throw (ex-info (str "There was a failure while batch evaling the node expressions, " \newline
-                                                     "but wasn't present when evaling them individually. This likely indicates " \newline
-                                                     "that the method size exceeded the maximum set by the jvm, see the cause for the actual error.")
-                                                {:compilation-ctxs compilation-ctxs}
-                                                e)))))]
-    (into (hf/hash-map)
-          cat
-          ;; Grouping by ns, most expressions will not have a defined ns, only expressions from production nodes.
-          ;; These expressions must be evaluated in the ns where they were defined, as they will likely contain code
-          ;; that is namespace dependent.
-          (for [[nspace ns-expr-group] (sort-by key (group-by (comp :ns second val) key->expr))
-                ;; Partitioning the number of forms to be evaluated, Java has a limit to the size of methods if we were
-                ;; evaluate all expressions at once it would likely exceed this limit and throw an exception.
-                expr-batch (partition-all forms-per-eval ns-expr-group) ;;;; [<expr-node-types> [<expr> <ctx>]]
-                :let [grouped-exprs (->> (mapv prepare-expr expr-batch)
-                                         (group-by first))
-                      prepared-exprs (map second (:prepared grouped-exprs))
-                      expr-node-types (mapv first prepared-exprs)
-                      exprs (mapv (comp first second) prepared-exprs)
-                      compilation-ctxs (mapv (comp second second) prepared-exprs)
-                      prev-compiled-exprs (map second (:compiled grouped-exprs))
-                      next-compiled-exprs (mapv vector expr-node-types
-                                                (with-bindings (if (and nspace
-                                                                        (not read-only?))
-                                                                 {#'*ns* (the-ns nspace)}
-                                                                 {})
-                                                  (batching-try-eval exprs compilation-ctxs)))]]
-            (concat prev-compiled-exprs next-compiled-exprs)))))
+  (ceval/compile-exprs key->expr
+                       (into (select-keys options [:expr-sharing-key-fn :hash-expr-fn])
+                             {:read-only? (:read-only? options false)
+                              :read-only-expr read-only-expr
+                              :try-eval-fn try-eval-in-compilation-ctx
+                              :expr-cache (resolve-cache (:compiler-cache options) default-compiler-cache)
+                              :forms-per-eval (or (:forms-per-eval options)
+                                                  forms-per-eval-default)})))
 
 (defn safe-get
   "A helper function for retrieving a given key from the provided map. If the key doesn't exist within the map this
@@ -1659,17 +1335,17 @@
       (throw (ex-info "Key not found with safe-get" {:map m :key k}))
       v)))
 
-(sc/defn ^:private compile-node
-  "Compiles a given node description into a node usable in the network with the
-  given children."
+(sc/defn ^:private beta-node->engine-node
+  "Returns the `clara.rules.engine` node for the `beta-node` description with `id`, its engine
+   `children`, and the compiled expressions it needs from `expr-fn-lookup`. `is-root` is true when
+   its only parent is the root, which selects a root join node."
   [beta-node :- (sc/conditional
                  (comp #{:production :query} :node-type) schema/ProductionNode
                  :else schema/ConditionNode)
    id :- sc/Int
    is-root :- sc/Bool
    children :- [sc/Any]
-   expr-fn-lookup :- schema/NodeFnLookup
-   new-bindings :- #{sc/Keyword}]
+   expr-fn-lookup :- schema/NodeFnLookup]
   (let [{:keys [condition production query join-bindings env]} beta-node
 
         condition (if (symbol? condition)
@@ -1784,105 +1460,101 @@
        query
        (:params query)))))
 
-(sc/defn ^:private compile-beta-graph :- schema/MutableLongHashMap
-  "Compile the beta description to the nodes used at runtime."
-  [{:keys [id-to-production-node id-to-condition-node id-to-new-bindings forward-edges backward-edges]} :- schema/BetaGraph
+(sc/defn ^:private beta-graph->engine-nodes :- schema/MutableLongHashMap
+  "Returns a map of id to the `clara.rules.engine` node for each node of the beta graph, built by
+   `beta-node->engine-node` with the compiled expressions of `expr-fn-lookup`."
+  [{:keys [id-to-production-node id-to-condition-node forward-edges backward-edges]} :- schema/BetaGraph
    expr-fn-lookup :- schema/NodeFnLookup]
-  (let [;; Sort the ids to compile based on dependencies.
-        ids-to-compile (loop [pending-ids (into #{} (concat (keys id-to-production-node) (keys id-to-condition-node)))
-                              node-deps forward-edges
-                              sorted-nodes []]
+  (let [;; A node is built with its built children, so each node must come after all of its children.
+        ;; Every child has a larger id than its parents, which `add-beta-node!` checks, so ids in
+        ;; descending order are in that order.
+        ids-to-compile (->> (keys id-to-condition-node)
+                            (concat (keys id-to-production-node))
+                            (sort >))
+        id-to-compiled-nodes (hf/mut-long-map)]
 
-                         (if (empty? pending-ids)
-                           sorted-nodes
-
-                           (let [newly-satisfied-ids (into #{}
-                                                           (for [pending-id pending-ids
-                                                                 :when (empty? (get node-deps pending-id))]
-                                                             pending-id))
-
-                                 updated-edges (into {} (for [[dependent-id dependencies]  node-deps]
-                                                          [dependent-id (set/difference dependencies newly-satisfied-ids)]))]
-
-                             (recur (set/difference pending-ids newly-satisfied-ids)
-                                    updated-edges
-                                    (concat sorted-nodes newly-satisfied-ids)))))
-        id-to-compiled-node
-        (reduce (fn [id-to-compiled-nodes id-to-compile]
-
-                  ;; Get the condition or production node to compile
-                  (let [node-to-compile (get id-to-condition-node
-                                             id-to-compile
-                                             (get id-to-production-node id-to-compile))
-
-                        ;; Get the children.  The children should be sorted because the
-                        ;; id-to-compiled-nodes map is sorted.
-                        children (->> (get forward-edges id-to-compile)
-                                      (select-keys id-to-compiled-nodes)
-                                      (vals))]
-
-                    ;; Sanity check for our logic...
-                    (assert (= (count children)
-                               (count (get forward-edges id-to-compile)))
-                            "Each child should be compiled.")
-
-                    (when (not= ::root-condition node-to-compile)
-                      (hf/assoc! id-to-compiled-nodes
+    (doseq [id-to-compile ids-to-compile]
+      ;; Get the condition or production node to compile
+      (let [node-to-compile (get id-to-condition-node
                                  id-to-compile
-                                 (compile-node node-to-compile
-                                               id-to-compile
-                                               (root-node? backward-edges id-to-compile)
-                                               children
-                                               expr-fn-lookup
-                                               (get id-to-new-bindings id-to-compile))))
-                    id-to-compiled-nodes))
-                ;; The node IDs have been determined before now, so we just need to sort the map returned.
-                ;; This matters because the engine will left-activate the beta roots with the empty token
-                ;; in the order that this map is seq'ed over.
-                (hf/mut-long-map)
-                ids-to-compile)]
-    id-to-compiled-node))
+                                 (get id-to-production-node id-to-compile))
+
+            ;; Get the compiled children. Their order is the order a node passes tokens to them, so it
+            ;; must stay the order the compiler has always used, for backwards compatibility. Each
+            ;; node's child ids are a sorted set, but `select-keys` returns a new Clojure map in place of
+            ;; that order: an array map, which keeps the ids in ascending order, for up to 8 children,
+            ;; and a hash map, ordered by the hashes of the ids, beyond that. Both orders are the same
+            ;; on every build of the same rules.
+            children (->> (get forward-edges id-to-compile)
+                          (select-keys id-to-compiled-nodes)
+                          (vals))]
+
+        ;; Sanity check for our logic...
+        (assert (= (count children)
+                   (count (get forward-edges id-to-compile)))
+                "Each child should be compiled.")
+
+        (when (not= ::root-condition node-to-compile)
+          (hf/assoc! id-to-compiled-nodes
+                     id-to-compile
+                     (beta-node->engine-node node-to-compile
+                                             id-to-compile
+                                             (root-node? backward-edges id-to-compile)
+                                             children
+                                             expr-fn-lookup)))))
+    id-to-compiled-nodes))
 
 (sc/defn to-alpha-graph :- [schema/AlphaNode]
-  "Returns a sequence of [condition-fn, [node-ids]] tuples to represent the alpha side of the network."
-  [beta-graph :- schema/BetaGraph
-   create-id-fn :- IFn]
-  ;; Create a sequence of tuples of conditions + env to beta node ids.
-  (let [condition-to-node-ids (for [[id node] (:id-to-condition-node beta-graph)
-                                    :when (:condition node)]
-                                [[(:condition node) (:env node)] id])
+  "Returns the alpha nodes for the condition nodes of `beta-graph`: one for each distinct fact
+   condition and env, with an id from `create-id-fn`, and the ids of the beta nodes it activates as
+   `:beta-children`. Test conditions get no alpha node. Beta nodes share one alpha node when the
+   `:expr-strict-equiv-fn` of `opts` returns equal values for their `[condition env]` pairs; see the
+   option of `to-beta-graph`.
 
-        ;; Merge common conditions together.
-        condition-to-node-map (reduce
-                               (fn [node-map [[condition env] node-id]]
+   `create-id-fn` is a fn of no arguments that returns a new node id on each call. Alpha and beta
+   nodes share one id space in the network, so its ids must differ from every id in `beta-graph`;
+   continuing the `create-id-fn` given to `to-beta-graph` does that."
+  ([beta-graph :- schema/BetaGraph
+    create-id-fn :- IFn]
+   (to-alpha-graph beta-graph create-id-fn {}))
+  ([beta-graph :- schema/BetaGraph
+    create-id-fn :- IFn
+    opts :- {sc/Keyword sc/Any}]
+   (let [expr-strict-equiv-fn (expr/get-expr-strict-equiv-fn opts)
+         condition-to-node-map (hf/mut-map)]
 
-                                 ;; Can't use simple update-in because we need to ensure
-                                 ;; the value is a vector, not a list.
-                                 (hm/compute! node-map [condition env]
-                                              (fn update-condition-to-node
-                                                [_ node-ids]
-                                                (if node-ids
-                                                  (conj node-ids node-id)
-                                                  [node-id])))
-                                 node-map)
-                               (hf/mut-map)
-                               condition-to-node-ids)
+     ;; Group the beta node ids by condition and env, keyed by what expr-strict-equiv-fn returns for
+     ;; them. Each entry keeps the first condition and env, since the key may be any value.
+     (doseq [[node-id {:keys [condition env]}] (:id-to-condition-node beta-graph)
+             :when condition]
+       (hm/compute! condition-to-node-map
+                    (expr-strict-equiv-fn [condition env])
+                    (fn add-beta-node-id
+                      [_ entry]
+                      (if entry
+                        (update entry :node-ids conj node-id)
+                        {:condition condition
+                         :env env
+                         :node-ids [node-id]}))))
 
-        ;; We sort the alpha nodes by the ordered sequence of the node ids they correspond to
-        ;; in order to make the order of alpha nodes for any given type consistent.  Note that we
-        ;; coerce to a vector because we need a type that is comparable.
-        condition-to-node-entries (sort-by (fn [[_k v]] (-> v sort vec))
-                                           condition-to-node-map)]
-
-    ;; Compile conditions into functions.
-    (vec
-     (for [[[condition env] node-ids] condition-to-node-entries
-           :when (:type condition)] ; Exclude test conditions.
-
-       (cond-> {:id (create-id-fn)
-                :condition condition
-                :beta-children (distinct node-ids)}
-         (seq env) (assoc :env env))))))
+     ;; Order the alpha nodes by the sorted ids of their beta nodes, so the order of the alpha nodes
+     ;; for any type is consistent. Each sort key is computed once, ahead of the sort, as a vector
+     ;; so that keys compare.
+     (->> (vals condition-to-node-map)
+          (map (fn ->sortable-entry
+                 [entry]
+                 [(-> entry :node-ids sort vec) entry]))
+          (sort-by first)
+          (into []
+                (comp (map second)
+                      ;; Test conditions have no fact type and no alpha node.
+                      (filter (comp :type :condition))
+                      (map (fn ->alpha-node
+                             [{:keys [condition env node-ids]}]
+                             (cond-> {:id (create-id-fn)
+                                      :condition condition
+                                      :beta-children (into [] (distinct) node-ids)}
+                               (seq env) (assoc :env env))))))))))
 
 (sc/defn compile-alpha-nodes :- [{:id sc/Int
                                   :type sc/Any
@@ -1892,7 +1564,7 @@
   [alpha-nodes :- [schema/AlphaNode]
    expr-fn-lookup :- schema/NodeFnLookup]
   (vec
-   (for [{:keys [id condition beta-children env] :as node} alpha-nodes]
+   (for [{:keys [id condition beta-children env] :as _node} alpha-nodes]
      (cond-> {:id id
               :type (effective-type (:type condition))
               :alpha-fn (first (safe-get expr-fn-lookup [id :alpha-expr]))
@@ -1903,13 +1575,13 @@
 ;; even though this is placed in a Java map.
 (deftype AlphaRootsWrapper [^JavaEqualityWrapper fact-type wrapped]
   Object
-  (equals [this other]
+  (equals [_this other]
     (let [other ^AlphaRootsWrapper other]
       (.equals fact-type (.fact_type other))))
 
   ;; Since know we will need to find the hashcode of this object in all cases just eagerly calculate it upfront
   ;; and avoid extra calls to hash later.
-  (hashCode [this] (.hash_code fact-type)))
+  (hashCode [_this] (.hash_code fact-type)))
 
 (defn alpha-roots-wrap
   [fact-type roots]
@@ -2031,9 +1703,12 @@
                              query-name (conj [query-name node])))
                          (into (hf/hash-map) cat))
         alpha-map (hf/mut-map)]
-    ;; Merge the alpha nodes into a multi-map
+    ;; Merge the alpha nodes into a multi-map of type to its alpha nodes. Each type's alpha nodes are
+    ;; a list, so each node is added to the front and the list ends up in the reverse order of
+    ;; `alpha-fns`. This is to preserve the order the compiler has used prior to refactors to the
+    ;; underlying implementation details of how this is built, i.e. backwards compatibility.
     (doseq [{:keys [id type alpha-fn children env]} alpha-fns
-            :let [beta-children (map id-to-node children)
+            :let [beta-children (mapv id-to-node children)
                   alpha-node (eng/->AlphaNode id env beta-children alpha-fn type)]]
       (hf/assoc! id-to-node (:id alpha-node) alpha-node)
       (hm/compute! alpha-map type
@@ -2041,10 +1716,8 @@
                      [_ alpha-nodes]
                      (if alpha-nodes
                        (conj alpha-nodes alpha-node)
-                       (list alpha-node))))
-      [type alpha-node])
+                       (list alpha-node)))))
     (let [get-alphas-fn (create-get-alphas-fn fact-type-fn ancestors-fn alpha-map)]
-      #_{:clj-kondo/ignore [:unresolved-symbol]}
       (strict-map->Rulebase
        {:alpha-roots (hf/persistent! alpha-map)
         :beta-roots beta-roots
@@ -2092,8 +1765,12 @@
         id-counter (atom 0)
         create-id-fn (fn [] (swap! id-counter inc))
 
-        beta-graph (to-beta-graph productions create-id-fn)
-        alpha-graph (to-alpha-graph beta-graph create-id-fn)
+        ;; Nodes share as the :expr-strict-equiv-fn option decides, by default when their descriptions are strictly
+        ;; equivalent, see to-beta-graph.
+        graph-opts (select-keys options [:expr-strict-equiv-fn])
+
+        beta-graph (to-beta-graph productions create-id-fn graph-opts)
+        alpha-graph (to-alpha-graph beta-graph create-id-fn graph-opts)
 
         ;; Extract the expressions from the graphs and evaluate them in a batch manner.
         ;; This is a performance optimization, see Issue 381 for more information.
@@ -2113,7 +1790,7 @@
                       exprs)
                 exprs)
 
-        beta-tree (compile-beta-graph beta-graph exprs)
+        beta-tree (beta-graph->engine-nodes beta-graph exprs)
         beta-root-ids (-> beta-graph :forward-edges (get 0)) ; 0 is the id of the virtual root node.
         beta-roots (vals (select-keys beta-tree beta-root-ids))
         alpha-nodes (compile-alpha-nodes alpha-graph exprs)
@@ -2236,13 +1913,14 @@
          options (cond-> options
                    (some? hierarchy)
                    (assoc :hierarchy hierarchy))
-         session-cache (resolve-cache (get options :cache) default-session-cache)
-         hash-expr-fn (or (:hash-expr-fn options) hash)
-         ;;; this is simpler than storing all the productions and options in the cache
-         session-key [(hash-expr-fn productions-sorted)
-                      (hash-expr-fn (dissoc options :cache :compiler-cache))]]
+         session-cache (resolve-cache (get options :cache) default-session-cache)]
      (if session-cache
-       (cache/lookup-or-miss session-cache session-key
-                             (fn do-mk-session [_]
-                               (mk-session* productions-sorted options)))
+       (let [hash-expr-fn (or (:hash-expr-fn options) hash)
+             ;; this is simpler than storing all the productions and options in the cache. Hashing
+             ;; every production is not free, so only done when there is a cache to key.
+             session-key [(hash-expr-fn productions-sorted)
+                          (hash-expr-fn (dissoc options :cache :compiler-cache))]]
+         (cache/lookup-or-miss session-cache session-key
+                               (fn do-mk-session [_]
+                                 (mk-session* productions-sorted options))))
        (mk-session* productions-sorted options)))))
