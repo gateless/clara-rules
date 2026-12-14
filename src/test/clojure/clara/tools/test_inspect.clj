@@ -16,7 +16,7 @@
             [clara.rules.testfacts :refer [->Temperature ->TemperatureHistory
                                            ->Cold map->Cold
                                            ->Hot map->Hot
-                                           ->WindSpeed ->ColdAndWindy]])
+                                           ->LousyWeather ->WindSpeed ->ColdAndWindy]])
 
   (:import
    #_{:clj-kondo/ignore [:unused-import]}
