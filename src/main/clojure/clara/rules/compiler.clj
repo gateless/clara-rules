@@ -5,7 +5,7 @@
   (:require [clara.rules.engine :as eng]
             [clara.rules.schema :as schema]
             [clara.rules.platform :refer [jeq-wrap] :as platform]
-            [clara.rules.compiler.eval :as ceval]
+            [clara.rules.compiler.eval :as eva]
             [clara.rules.compiler.expr :as expr]
             [clojure.core.cache.wrapped :as cache]
             [ham-fisted.api :as hf]
@@ -1302,7 +1302,7 @@
 
    An expression found in the expression cache (the `:compiler-cache` option) under its key is not eval'd again.
    The key comes from the `:expr-sharing-key-fn` option when it is given, else from the `:hash-expr-fn` option as in
-   earlier versions, see `ceval/compile-exprs`. Expressions with equal keys share one compiled fn, whichever batches
+   earlier versions, see `eva/compile-exprs`. Expressions with equal keys share one compiled fn, whichever batches
    they are in. With `:expr-sharing-key-fn`, an expression whose key is nil is neither looked up nor cached, and is
    eval'd on its own.
 
@@ -1310,14 +1310,14 @@
    only `clojure.core`."
   [key->expr :- schema/NodeExprLookup
    options :- {sc/Keyword sc/Any}]
-  (ceval/compile-exprs key->expr
-                       (into (select-keys options [:expr-sharing-key-fn :hash-expr-fn])
-                             {:read-only? (:read-only? options false)
-                              :read-only-expr read-only-expr
-                              :try-eval-fn try-eval-in-compilation-ctx
-                              :expr-cache (resolve-cache (:compiler-cache options) default-compiler-cache)
-                              :forms-per-eval (or (:forms-per-eval options)
-                                                  forms-per-eval-default)})))
+  (eva/compile-exprs key->expr
+                     (into (select-keys options [:expr-sharing-key-fn :hash-expr-fn])
+                           {:read-only? (:read-only? options false)
+                            :read-only-expr read-only-expr
+                            :try-eval-fn try-eval-in-compilation-ctx
+                            :expr-cache (resolve-cache (:compiler-cache options) default-compiler-cache)
+                            :forms-per-eval (or (:forms-per-eval options)
+                                                forms-per-eval-default)})))
 
 (defn safe-get
   "A helper function for retrieving a given key from the provided map. If the key doesn't exist within the map this

@@ -44,15 +44,15 @@
 
   (testing "Metadata counts at every nested level"
     (is (not (strict-equiv? (list '.length (with-meta 's {:tag 'String}))
-                         (list '.length 's))))
+                            (list '.length 's))))
     (is (not (strict-equiv? (list 'f (list 'g (with-meta 'x {:tag 'long})))
-                         (list 'f (list 'g 'x)))))
+                            (list 'f (list 'g 'x)))))
     (is (not (strict-equiv? (list 'f (with-meta ['x] {:custom true}))
-                         (list 'f ['x])))))
+                            (list 'f ['x])))))
 
   (testing "Ignored metadata keys do not count, at any level"
     (is (strict-equiv? (list 'f (with-meta (list 'g 'x) {:line 1 :column 2 :file "a.clj"}))
-                    (list 'f (with-meta (list 'g 'x) {:line 9 :column 8 :file "b.clj"})))))
+                       (list 'f (with-meta (list 'g 'x) {:line 9 :column 8 :file "b.clj"})))))
 
   (testing "A regex is equal only to itself"
     (let [pattern #"a+"]
@@ -167,7 +167,7 @@
              (count-nodes [(->order-rule "a" constraint)
                            (->order-rule "b" hinted)]
                           :expr-strict-equiv-fn (expr/->expr-strict-equiv-builder
-                                               {:ignored-meta-keys #{:line :column :file :tag}})))))))
+                                                 {:ignored-meta-keys #{:line :column :file :tag}})))))))
 
 (deftest test-identity-expr-strict-equiv-fn
   (let [productions [(->order-rule "long" '(= "2" (pr-str (+ amount 1))))
