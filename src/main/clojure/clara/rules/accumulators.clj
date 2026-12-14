@@ -4,7 +4,15 @@
             [schema.core :as s])
   (:refer-clojure :exclude [min max distinct count]))
 
-(defn accum
+(def ^:private AccumProperties
+  "The properties `accum` accepts."
+  {(s/optional-key :initial-value) s/Any
+   (s/optional-key :combine-fn) s/Any
+   (s/optional-key :convert-return-fn) s/Any
+   :reduce-fn s/Any
+   (s/optional-key :retract-fn) s/Any})
+
+(s/defn accum
   "Creates a new accumulator. Users are encouraged to use a pre-defined
    accumulator in this namespace if one fits their needs. (See min, max, all,
    distinct, and others in this namespace.) This function
@@ -19,16 +27,7 @@
    * An optional convert-return-fn that converts the reduced data into something useful to the caller.
      Simply uses identity by default.
     "
-  [{:keys [initial-value reduce-fn combine-fn retract-fn convert-return-fn] :as accum-map}]
-
-  ;; Validate expected arguments are present.
-  (s/validate {(s/optional-key :initial-value) s/Any
-               (s/optional-key :combine-fn) s/Any
-               (s/optional-key :convert-return-fn) s/Any
-               :reduce-fn s/Any
-               (s/optional-key :retract-fn) s/Any}
-              accum-map)
-
+  [{:keys [initial-value reduce-fn combine-fn retract-fn convert-return-fn] :as accum-map} :- AccumProperties]
   (eng/map->Accumulator
    (merge {;; Default conversion does nothing, so use identity.
            :convert-return-fn identity}
