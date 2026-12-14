@@ -644,9 +644,8 @@
                                  ;; resolve to the rulebase's own node.
                                  d/*node-id->node-cache* (atom (:id-to-node rulebase))
                                  d/*node-fn-cache* (:node-expr-fn-lookup rulebase)]
-                         ;; internal memory contains facts provided by mem-facts
-                         ;; thus mem-facts must be bound before the call to read
-                         ;; the internal memory
+                         ;; internal memory contains facts provided by mem-facts thus mem-facts must
+                         ;; be bound before the call to read the internal memory
                          (binding [d/*mem-internal* (fres/read-object rdr)]
                            (fres/read-object rdr)))]
             (d/assemble-restored-session rulebase memory opts)))))))
