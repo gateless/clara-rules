@@ -1,5 +1,6 @@
 (ns clara.test-durability
-  (:require [clara.rules :refer :all]
+  (:require [clara.rules :refer [mk-session insert insert! retract
+                                 fire-rules fire-rules-async query]]
             [clara.rules.dsl :as dsl]
             [clara.rules.engine :as eng]
             [clara.rules.memory :as mem]
@@ -7,7 +8,7 @@
             [clara.rules.durability.fressian :as df]
             [clara.durability-rules :as dr]
             [clara.rules.accumulators :as acc]
-            [clara.rules.testfacts :refer :all]
+            [clara.rules.testfacts :refer [->Cold ->Hot ->Temperature ->TemperatureHistory ->WindSpeed]]
             [schema.test :as st]
             [clojure.test :refer [use-fixtures deftest testing is]]
             [clara.rules.compiler :as com]
@@ -155,7 +156,7 @@
          san
          chi
          irk
-         ten
+         _ten
          twenty
          fifty
          forty
@@ -271,8 +272,6 @@
         (is (thrown? UnsupportedOperationException
                      (retract qo-restored))))
 
-      ;; clj-kondo 2026.08.04 infers wrong type, so ignore it.
-      #_{:clj-kondo/ignore [:type-mismatch]}
       (testing "Ensure the queries return same before and after serialization"
         (is (= (frequencies [{:?ws (dr/->UnpairedWindSpeed ws10)}])
                (frequencies unpaired-res)
@@ -319,7 +318,6 @@
                                           (get (:id node-with-meta)))]
           (is (= (meta node-with-meta) (meta restored-node-with-meta)))))
 
-      #_{:clj-kondo/ignore [:type-mismatch]}
       (testing (str "facts given to serialize-facts of IWorkingMemorySerializer"
                     " from ISessionSerializer have identity relationships"
                     " retained and accumulated values present.")
@@ -389,7 +387,6 @@
 
   (testing "Repeated SerDe of rulebase"
     (let [s (mk-session 'clara.durability-rules)
-          rb (-> s eng/components :rulebase)
           deserialized1 (rb-serde s nil)
           ;; Need a session to do the 2nd round of SerDe.
           restored1 (d/assemble-restored-session deserialized1 {})
@@ -415,7 +412,6 @@
 
 (deftest test-durability-testnode-serde
   (let [s (mk-session 'clara.durability-rules)
-        rb (-> s eng/components :rulebase)
         deserialized1 (rb-serde s nil)
         ;; Need a session to do the 2nd round of SerDe.
         restored1 (d/assemble-restored-session deserialized1 {})
@@ -478,10 +474,11 @@
     (testing "restoring with memory"
       (test-assemble orig true))))
 
+(def test-compilation-ctx-var 123)
+
 ;; Issue 422 (https://github.com/cerner/clara-rules/issues/422)
 ;; A test to demonstrate the difference in error messages provided when compilation context is omitted
 (deftest test-compilation-ctx
-  (def test-compilation-ctx-var 123)
   (let [rule (dsl/parse-rule [[Long (== this test-compilation-ctx-var)]]
                              (println "here"))
         without-compile-ctx (com/mk-session [[rule]])

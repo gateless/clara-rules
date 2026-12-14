@@ -13,6 +13,7 @@
             [clojure.walk :as w]
             #_{:clj-kondo/ignore [:unused-referred-var]}
             [clojure.test :refer [is deftest run-tests testing use-fixtures]]
+            #_{:clj-kondo/ignore [:unused-referred-var]}
             [clara.rules.testfacts :refer [->Temperature ->TemperatureHistory
                                            ->Cold map->Cold
                                            ->Hot map->Hot
@@ -195,18 +196,17 @@
                     (insert (->Temperature 15 "MCI"))
                     (insert (->Temperature 10 "MCI"))
                     (insert (->Temperature 80 "MCI"))
-                    fire-rules)]
+                    fire-rules)
+        accum-condition (-> coldest-query :lhs first (select-keys [:accumulator :from]))
+        query-explanations (-> (inspect session) (:query-matches) (get coldest-query))]
 
-    (let [accum-condition (-> coldest-query :lhs first (select-keys [:accumulator :from]))
-          query-explanations (-> (inspect session) (:query-matches) (get coldest-query))]
-
-      (is (= [(map->Explanation {:matches  [{:fact              (->Temperature 10 "MCI")
-                                             :facts-accumulated [(->Temperature 15 "MCI")
-                                                                 (->Temperature 10 "MCI")
-                                                                 (->Temperature 80 "MCI")]
-                                             :condition         accum-condition}]
-                                 :bindings {:?t (->Temperature 10 "MCI")}})]
-             query-explanations)))))
+    (is (= [(map->Explanation {:matches  [{:fact              (->Temperature 10 "MCI")
+                                           :facts-accumulated [(->Temperature 15 "MCI")
+                                                               (->Temperature 10 "MCI")
+                                                               (->Temperature 80 "MCI")]
+                                           :condition         accum-condition}]
+                               :bindings {:?t (->Temperature 10 "MCI")}})]
+           query-explanations))))
 
 (tu/def-rules-test test-accum-join-inspect
   ;; Get the coldest temperature at MCI that is warmer than the temperature in STL.
@@ -220,20 +220,20 @@
                     (insert (->Temperature 20 "STL"))
                     (insert (->Temperature 80 "MCI"))
                     (insert (->Temperature 25 "MCI"))
-                    fire-rules)]
+                    fire-rules)
+        matches (-> (inspect session)
+                    :query-matches
+                    (get colder-query)
+                    first
+                    :matches)
 
-    (let [matches (-> (inspect session)
-                      :query-matches
-                      (get colder-query)
-                      first
-                      :matches)
+        conditions-matched (map :condition matches)]
 
-          conditions-matched (map :condition matches)]
-      (doseq [condition conditions-matched]
+    (doseq [condition conditions-matched]
 
-        ;; The accumulator condition should have two constraints.
-        (when (:accumulator condition)
-          (is (= 2 (-> condition :from :constraints (count)))))))))
+      ;; The accumulator condition should have two constraints.
+      (when (:accumulator condition)
+        (is (= 2 (-> condition :from :constraints (count))))))))
 
 (tu/def-rules-test test-extract-test-inspect
   {:queries  [distinct-temps-query [[] [[Temperature (< temperature 20)
@@ -250,7 +250,7 @@
                     fire-rules)]
 
     ;; Ensure that no returned contraint includes a generated variable name.
-    (doseq [{:keys [matches bindings]} (-> (inspect session) :query-matches (get distinct-temps-query))
+    (doseq [{:keys [matches]} (-> (inspect session) :query-matches (get distinct-temps-query))
             constraints (map (comp :constraints :condition) matches)
             term (flatten constraints)]
       (is (not (and (symbol? term)
@@ -579,8 +579,7 @@
                               (let [matching-entries (->> session
                                                           inspect
                                                           :condition-matches
-                                                          (filter (fn [[k v]] (= (:type k)
-                                                                                 fact-type))))]
+                                                          (filter (fn [[k]] (= (:type k) fact-type))))]
                                 (if (> (count matching-entries) 1)
                                   (throw (ex-info "Found multiple matches of type"
                                                   {:session   session
