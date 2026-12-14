@@ -1074,14 +1074,8 @@
    nodes relies on that order, and adding a node whose id is not larger than its parents' throws.
 
    Options:
-   * `:expr-strict-equiv-fn` - a fn of a node description that returns the value nodes are compared by:
-     a condition reuses an existing node of the same parents when the two values are equal by Java
-     `equals` and `hashCode`. Defaults to wrapping the description in an
-     `clara.rules.compiler.expr/ExprStrictEquiv` from `clara.rules.compiler.expr/->expr-strict-equiv-builder`
-     with its default options, so nodes share only when their whole descriptions are strictly
-     equivalent. That includes the values of `:env`, which the node's expressions see as locals. Pass
-     another builder's fn for other ignored metadata keys, or `identity` to compare descriptions by
-     `=` as earlier versions did."
+   * `:expr-strict-equiv-fn` - as documented at `clara.rules/mk-session`. A condition reuses an
+     existing node of the same parents when the values it returns for their descriptions are equal."
   ([productions :- #{schema/Production}
     create-id-fn :- IFn]
    (to-beta-graph productions create-id-fn {}))
@@ -1509,7 +1503,7 @@
    condition and env, with an id from `create-id-fn`, and the ids of the beta nodes it activates as
    `:beta-children`. Test conditions get no alpha node. Beta nodes share one alpha node when the
    `:expr-strict-equiv-fn` of `opts` returns equal values for their `[condition env]` pairs; see the
-   option of `to-beta-graph`.
+   option of `clara.rules/mk-session`.
 
    `create-id-fn` is a fn of no arguments that returns a new node id on each call. Alpha and beta
    nodes share one id space in the network, so its ids must differ from every id in `beta-graph`;

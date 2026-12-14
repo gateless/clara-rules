@@ -163,7 +163,7 @@
             [node-expr-key [(dedupe-key->fn dedupe-key) compilation-ctx]])
           prepared)))
 
-(defn compile-exprs
+(defn ^:internal compile-exprs
   "Evals the expressions of `key->expr`, a map of node expression key to `[expr compilation-ctx]`,
    in batches, and returns a map of each key to `[fn compilation-ctx]`.
 

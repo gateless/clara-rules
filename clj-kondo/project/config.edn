@@ -17,6 +17,4 @@
             clara.rules.compiler.expr/compile-test-handler* {:message "Use clara.rules.compiler/compile-test-handler, an extension point."}
             clara.rules.compiler.expr/compile-action-handler* {:message "Use clara.rules.compiler/compile-action-handler, an extension point."}
             clara.rules.compiler.expr/compile-accum* {:message "Use clara.rules.compiler/compile-accum, an extension point."}
-            clara.rules.compiler.expr/compile-join-filter* {:message "Use clara.rules.compiler/compile-join-filter, an extension point."}}}
- ;; The implementations call one another.
- :config-in-ns {clara.rules.compiler.expr {:linters {:discouraged-var {:level :off}}}}}
+            clara.rules.compiler.expr/compile-join-filter* {:message "Use clara.rules.compiler/compile-join-filter, an extension point."}}}}

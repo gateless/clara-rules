@@ -1,24 +1,19 @@
-(ns clara.rules.compiler.expr
+(ns ^{:clj-kondo/config '{:linters {:discouraged-var
+                                    ;; The generators use these implementations. Calls of the
+                                    ;; generator implementations stay errors here too.
+                                    {clara.rules.compiler.expr/effective-type* {:level :off}
+                                     clara.rules.compiler.expr/get-fields* {:level :off}
+                                     clara.rules.compiler.expr/variables-as-keywords* {:level :off}
+                                     clara.rules.compiler.expr/field-name->accessors-used* {:level :off}
+                                     clara.rules.compiler.expr/mk-node-fn-name* {:level :off}}}}}
+ clara.rules.compiler.expr
   "Rule expressions as data: the ?variables they bind and use, strict equivalence for node sharing,
    and the node expression forms the compiler generates from them.
 
-   Clojure's `=` equates expressions that compile differently: `1` and `1N`, `[a b]` and `(a b)`,
-   `0.0` and `-0.0`, or a symbol with a type hint and one without. An
-   `ExprStrictEquiv` wraps an expression, or data holding expressions such as a network node
-   description, so that Java `equals` and Clojure `=` compare it by `strict-equiv?`, and maps and sets
-   keyed by it keep such expressions apart.
-
-   Two values are strictly equivalent when, at every nested level, they are the same kind of value
-   with the same metadata, apart from ignored keys, and equal contents; see `strict-equiv?`. That is
-   stricter than `=`, whose `clojure.lang.Util/equiv` equates numbers of different types and
-   collections of different kinds with equal contents. An `ExprStrictEquiv` hashes by `hash` of what
-   it wraps, which `strict-equiv?` never contradicts: strictly equivalent values always hash alike,
-   while values that only `=` equates may share a hash and are told apart on comparison.
-
-   The compiler shares network nodes by these comparisons; see the `:expr-strict-equiv-fn` option of
-   `clara.rules.compiler/to-beta-graph`.
-
-   This namespace is for internal use and may change without notice."
+   `->expr-strict-equiv-builder`, the `ExprStrictEquiv` it wraps values in, and
+   `default-ignored-meta-keys` are public: they make the values the `:expr-strict-equiv-fn` option
+   of `clara.rules/mk-session` takes. Every other var is marked `^:internal`: it is for internal use
+   and may change without notice."
   (:require [clara.rules.engine :as eng]
             [clojure.string :as string])
   (:import [clojure.lang IHashEq IRecord]
@@ -85,11 +80,8 @@
     (not (instance? IRecord b))))
 
 (defn- strict-equiv?
-  "Returns true when `a` and `b` are strictly equivalent: at every nested level of both, the same
-   kind of value (any seq, a vector, a plain map or a record of one class, a set, else one class),
-   the same metadata apart from the keys in `ignored-meta-keys`, and equal contents. Other values
-   compare by their own `equals`, so a number compares with its class, `-0.0` is not `0.0`, and a
-   regex `Pattern` is strictly equivalent only to itself."
+  "Returns true when `a` and `b` are strictly equivalent, as `->expr-strict-equiv-builder` describes,
+   with the metadata keys in `ignored-meta-keys` skipped."
   [ignored-meta-keys a b]
   (or (identical? a b)
       (and (same-meta? ignored-meta-keys a b)
@@ -122,10 +114,22 @@
   (hasheq [_] hash-code))
 
 (defn ->expr-strict-equiv-builder
-  "Returns a fn of one expression, or data holding expressions, that wraps it in an
-   `ExprStrictEquiv`, equal to another when `strict-equiv?` and hashed by `hash`. Wrapping computes the hash once;
-   Clojure collections cache theirs, so wrapping a value again costs little. Wrappers from builders
-   with other ignored keys are never equal.
+  "Returns a fn that wraps a value, an expression or data holding expressions such as a network node
+   description, in an `ExprStrictEquiv`. Java `equals` and Clojure `=` compare such wrappers by
+   strict equivalence of what they wrap, and they hash by its `hash`. The fn is a value for the
+   `:expr-strict-equiv-fn` option of `clara.rules/mk-session`.
+
+   Clojure's `=` equates expressions that compile differently: `1` and `1N`, `[a b]` and `(a b)`,
+   `0.0` and `-0.0`, or a symbol with a type hint and one without. Two values are strictly
+   equivalent when, at every nested level, they are the same kind of value (any seq, a vector, a
+   plain map or a record of one class, a set, else one class), with the same metadata apart from the
+   ignored keys, and equal contents. Any other value compares by its own `equals`, so a number
+   compares with its class and a regex `Pattern` is strictly equivalent only to itself. Strictly
+   equivalent values always hash alike; values that only `=` equates may share a hash, and are told
+   apart when compared.
+
+   Wrapping computes the hash once, and Clojure collections cache theirs, so wrapping a value again
+   costs little. Wrappers from builders with different ignored keys are never equal.
 
    Options:
    * `:ignored-meta-keys` - the metadata keys a comparison skips, `default-ignored-meta-keys` when
@@ -138,7 +142,7 @@
      (fn ->expr-strict-equiv [expr]
        (ExprStrictEquiv. expr ignored-meta-keys (hash expr))))))
 
-(defn unwrap-expr-strict-equiv
+(defn ^:internal unwrap-expr-strict-equiv
   "Returns the expression, or data holding expressions, that `expr-strict-equiv` wraps."
   [^ExprStrictEquiv expr-strict-equiv]
   (.-expr expr-strict-equiv))
@@ -148,12 +152,12 @@
    default ignored metadata keys."
   (->expr-strict-equiv-builder))
 
-(defn get-expr-strict-equiv-fn
+(defn ^:internal get-expr-strict-equiv-fn
   "Returns the `:expr-strict-equiv-fn` of `opts`, or `default-expr-strict-equiv-fn`."
   [opts]
   (:expr-strict-equiv-fn opts default-expr-strict-equiv-fn))
 
-(defn ->keyword-lookup-bindings
+(defn ^:internal ->keyword-lookup-bindings
   "Returns `let*` bindings, a flat vector, that bind a local for each key of `ks` to its value in
    the map named by the symbol `map-sym`, looked up by keyword invocation, `(:k map-sym)`. The
    local and the lookup take the key's name alone, as `{:keys [...]}` destructuring of
@@ -170,7 +174,7 @@
                       [(symbol key-name) (list (keyword key-name) map-sym)]))))
         ks))
 
-(defn ->token-binding-lookups
+(defn ^:internal ->token-binding-lookups
   "Returns `let*` bindings, a flat vector, that bind a local for each of `binding-keys` to its value
    in the `:bindings` of `?__token__`, or an empty vector when there are none."
   [binding-keys]
@@ -181,7 +185,7 @@
           (->keyword-lookup-bindings '?__token-bindings__ binding-keys))
     []))
 
-(defn ->nested-let-forms
+(defn ^:internal ->nested-let-forms
   "Returns `body` inside nested lets that bind `bindings`, a flat vector of targets and inits, in
    order. Each run of pairs whose targets are simple symbols becomes one `let*`. Any other target,
    such as a condition's `:args` destructuring, keeps a `clojure.core/let` of its own. Returns `body`
@@ -198,7 +202,7 @@
                          inner))
                  body))))
 
-(defn is-variable?
+(defn ^:internal is-variable?
   "Returns true if the given expression is a variable (a symbol prefixed by ?)"
   [expr]
   (and (symbol? expr)
@@ -239,7 +243,7 @@
     (clojure.lang.RT/classForName ^String (name type))
     type))
 
-(def effective-type*
+(def ^:internal effective-type*
   "Returns the class a fact type symbol names, else the type. Memoized."
   (memoize resolve-effective-type))
 
@@ -252,11 +256,11 @@
       (class? type) (get-bean-accessors type) ; Treat unrecognized classes as beans.
       :else [])))
 
-(def get-fields*
+(def ^:internal get-fields*
   "Returns a map of a fact type's field names to their accessor symbols. Memoized."
   (memoize resolve-fields))
 
-(defn equality-expression? [expression]
+(defn ^:internal equality-expression? [expression]
   (let [qualify-when-sym #(when-let [resolved (and (symbol? %)
                                                    (resolve %))]
                             (and (var? resolved)
@@ -358,12 +362,12 @@
             (seq form))
     (f init form)))
 
-(defn flatten-expression*
+(defn ^:internal flatten-expression*
   "Returns the leaves of `expression` as a seq, see `reduce-leaves`. Realized."
   [expression]
   (sequence (persistent! (reduce-leaves conj! (transient []) expression))))
 
-(defn variables-as-keywords*
+(defn ^:internal variables-as-keywords*
   "Returns the set of the ?variables in `expression`, as keywords."
   [expression]
   (persistent!
@@ -374,7 +378,7 @@
                   (transient #{})
                   expression)))
 
-(defn field-name->accessors-used*
+(defn ^:internal field-name->accessors-used*
   "Returns the entries of `get-fields*` for `type` whose field names `constraints` use."
   [type constraints]
   (let [field-name->accessor (get-fields* type)]
@@ -411,7 +415,7 @@
       (vary-meta fact-symbol assoc :tag (symbol (.getName ^Class fact-type)))
       fact-symbol)))
 
-(defn mk-node-fn-name*
+(defn ^:internal mk-node-fn-name*
   "Returns the name of a generated node fn: the abbreviation of `node-type` and `fn-type`, e.g.
    `AN-AE`. Throws for an unknown `node-type`."
   [node-type node-id fn-type]
@@ -422,7 +426,7 @@
                      :node-id node-id
                      :fn-type fn-type}))))
 
-(defn compile-condition*
+(defn ^:internal compile-condition*
   "Returns the form of an alpha node's condition fn, of the fact and the env."
   [type node-id destructured-fact constraints result-binding env]
   (let [;; Get a map of fieldnames to access function symbols.
@@ -449,7 +453,7 @@
                                    (conj '?__bindings__ initial-bindings))
                                (compile-constraints constraints)))))
 
-(defn compile-test-handler*
+(defn ^:internal compile-test-handler*
   "Returns the form of a test node's fn, of a token and the env."
   [node-id constraints env]
   (let [binding-keys (variables-as-keywords* constraints)
@@ -466,7 +470,7 @@
                                      (->token-binding-lookups binding-keys))
                                `(and ~@constraints)))))
 
-(defn compile-action-handler*
+(defn ^:internal compile-action-handler*
   "Returns the form of an RHS fn named `action-name`, of a token and the env."
   [action-name binding-keys rhs env]
   (let [;; Avoid creating let bindings in the compile code that aren't actually used in the body.
@@ -490,7 +494,7 @@
                                      (->keyword-lookup-bindings '?__env__ (keys env)))
                                rhs))))
 
-(defn compile-accum*
+(defn ^:internal compile-accum*
   "Returns the form of an accumulator node's accumulator fn, of the env."
   [node-id node-type accum env]
   (let [;; AccE will stand for AccumExpr
@@ -499,7 +503,7 @@
           ~(->nested-let-forms (->keyword-lookup-bindings '?__env__ (keys env))
                                accum))))
 
-(defn compile-join-filter*
+(defn ^:internal compile-join-filter*
   "Returns the form of a join filter fn, a predicate of a token, a fact, the fact's element bindings
    and the env."
   [node-id

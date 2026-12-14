@@ -3,6 +3,7 @@ This is a history of changes to gateless/clara-rules.
 # 1.8.0
 * Add an `:expr-sharing-key-fn` option to `clara.rules/mk-session` and rulebase deserialization, a function that returns the key by which compiled expressions are shared, within one compile and through the expression cache (the `:compiler-cache` option).
   * With `:expr-sharing-key-fn`, compilation contexts no longer hold a `:cache-key`. The key is computed again from the form on every compile, so a stored copy was never read, only serialized with each rulebase. A rulebase compiled without the option holds one, which is dropped when it is deserialized with the option.
+* Add an `:expr-strict-equiv-fn` option to `clara.rules/mk-session`, which decides which network nodes share. By default, nodes now share only when their descriptions are strictly equivalent rather than `=`; pass `identity` for the earlier behavior. See the `mk-session` docs.
 * Generated node fn names no longer carry `:node-id` metadata, so the forms generated for equal expressions on different nodes are `=`, metadata included.
 * Rule analysis and generated node expressions are cheaper to compile.
 * Every expression but an RHS is eval'd in a fixed namespace that refers only `clojure.core`, rather than in the compiling thread's `*ns*`.
