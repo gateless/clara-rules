@@ -214,15 +214,15 @@
   This will use rules defined with defrule, queries defined with defquery, and sequences of rule
   and/or query structures in vars that are annotated with the metadata ^:production-seq.
 
-  The caller may also specify keyword-style options at the end of the parameters. Currently five
-  options are supported, although most users will either not need these or just the first two:
+  The caller may also specify keyword-style options at the end of the parameters:
 
-  * :fact-type-fn - which must have a value of a function used to determine the logical type of a
-  given fact. Defaults to Clojure's type function. * :cache, indicating whether the session creation
-  can be cached, effectively memoizing mk-session, valid values are true, false, or a wrapped
-  CacheProtocol.
+  * :fact-type-fn - a function used to determine the logical type of a given fact. Defaults to
+  Clojure's type function.
 
-  * :compiler-cache - indicating wether the expression compilation can be cached, effectively
+  * :cache - indicating whether the session creation can be cached, effectively memoizing
+  mk-session, valid values are true, false, or a wrapped CacheProtocol. Defaults to true.
+
+  * :compiler-cache - indicating whether the expression compilation can be cached, effectively
   memoizing eval expr, valid values are true, false, or a wrapped CacheProtocol. Defaults to true.
   Callers may wish to set this to false when needing to dynamically reload rules.
 
@@ -246,17 +246,18 @@
   another function from it to skip different metadata keys, or identity to compare descriptions by
   = as earlier versions did.
 
-  * :ancestors-fn - which returns a collection of ancestors for a given type. Defaults to Clojure's
-  ancestors function. A fact of a given type will match any rule that uses one of that type's
+  * :ancestors-fn - a function that returns a collection of ancestors for a given type. Defaults to
+  Clojure's ancestors function. A fact of a given type will match any rule that uses one of that type's
   ancestors. Note that if the collection is ordered this ordering will be maintained by Clara;
   ordering the ancestors consistently will increase the consistency of overall performance.
 
-  * :hierarchy - can be used to get ancestors using Clojure's ancestors function. This an
-  alternative or compliment to providing a custom :ancestors-fn function.
+  * :hierarchy - a hierarchy to get ancestors from with Clojure's ancestors function. This is an
+  alternative or complement to providing a custom :ancestors-fn function.
 
-  * :activation-group-fn - a function applied to production structures and returns the group they
-  should be activated with. It defaults to checking the :salience property, or 0 if none exists. *
-  :activation-group-sort-fn, a comparator function used to sort the values returned by the above
+  * :activation-group-fn - a function applied to production structures that returns the group they
+  should be activated with. It defaults to checking the :salience property, or 0 if none exists.
+
+  * :activation-group-sort-fn - a comparator function used to sort the values returned by the above
   :activation-group-fn. Defaults to >, so rules with a higher salience are executed first.
 
   * :forms-per-eval - The maximum number of expressions that will be evaluated per call to eval.
