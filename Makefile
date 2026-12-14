@@ -66,7 +66,13 @@ build-native: build
 		"-H:ConfigurationFileDirectories=build/graalvm-config" \
 		"build/clara-test-app"
 
+override RELEASE_VERSION = $(shell sed -n 's:.*<version>\(.*\)</version>.*:\1:p' pom.xml | head -1)
+
 deploy: clean build
+	@[ -n "$$CLOJARS_USERNAME" ] || { echo "ERROR: CLOJARS_USERNAME is not set. Export your Clojars user name."; exit 1; }
+	@[ -n "$$CLOJARS_PASSWORD" ] || { echo "ERROR: CLOJARS_PASSWORD is not set. Export a Clojars deploy token, not the account password."; exit 1; }
+	@[ -z "$$(git status --porcelain)" ] || { echo "ERROR: The git working tree is not clean. make build can update pom.xml. Commit the changes and move the release tag to the new commit."; exit 1; }
+	@git tag --points-at HEAD | grep -qx "$(RELEASE_VERSION)" || { echo "ERROR: HEAD has no tag $(RELEASE_VERSION), the version in pom.xml. Tag the release commit or check out the tag."; exit 1; }
 	clojure -X:deploy-maven
 
 install:
