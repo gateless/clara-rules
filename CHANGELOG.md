@@ -1,5 +1,10 @@
 This is a history of changes to gateless/clara-rules.
 
+# 1.7.3
+* `clara.rules.compiler/to-dnf` and `clara.rules.accumulators/accum` validate their argument against its schema only when Schema's fn validation is on, e.g. within `schema.core/with-fn-validation`, as every other schema in Clara is checked. They validated on every call before, a cost every session compile paid for each condition and accumulator.
+* A session serialized while it held a pending activation, e.g. from a rule whose first condition is an accumulator before `fire-rules`, can now be deserialized, with or without its rulebase in the same stream. It failed with a `NullPointerException`. The activation refers to the rulebase's own node.
+* Remove `clara.tools.inspect/node-fn-name->production-name`. It parsed a node id out of a compiled fn's name, and has thrown for every fn compiled since 1.2.0, when generated fn names stopped carrying the node id.
+
 # 1.7.2
 * Deserialization of a rulebase uses the precompiled RHS fns when the rule namespaces are on the classpath. It loads those namespaces when needed. Otherwise it uses `eval`, as before.
 * The serialized expression data now holds the `:handler` var symbol of each precompiled RHS. A rulebase serialized by an earlier version still deserializes with `eval`.

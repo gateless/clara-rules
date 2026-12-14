@@ -6,7 +6,7 @@
   (:require [clara.rules.durability :as d]
             [clara.rules.memory :as mem]
             [clara.rules.engine :as eng]
-            [clara.rules.compiler :as com]
+            [clara.rules.compiler]
             [schema.core :as s]
             [clojure.data.fressian :as fres]
             [clojure.main :as cm]
@@ -18,8 +18,6 @@
            [clara.rules.memory
             RuleOrderedActivation]
            [clara.rules.engine
-            Token
-            Element
             ProductionNode
             QueryNode
             AlphaNode
@@ -96,12 +94,11 @@
    (write-with-meta w tag o (fn [^Writer w o] (.writeList w o))))
   ([^Writer w tag o write-fn]
    (let [m (meta o)]
-     (do
-       (.writeTag w tag 2)
-       (write-fn w o)
-       (if m
-         (.writeObject w m)
-         (.writeNull w))))))
+     (.writeTag w tag 2)
+     (write-fn w o)
+     (if m
+       (.writeObject w m)
+       (.writeNull w)))))
 
 (defn- read-meta [^Reader rdr]
   (some->> rdr
@@ -142,6 +139,20 @@
        m (with-meta m)
        add-fn (add-fn)))))
 
+(defn- resolve-read-node
+  "Returns the node cached under the id of `node`, a node just read in full, or caches `node` and
+   returns it when none is.
+
+   A node is written in full the first time a stream references it, and by its id after that. A
+   rulebase stream writes each of its nodes in full. Working memory references nodes too, e.g. the
+   `ProductionNode` of a pending activation; when it is written in a stream of its own, without its
+   rulebase before it, the first reference to each node writes that node in full. Reading such
+   memory seeds the cache with its rulebase's nodes, so a node read in full there resolves to the
+   rulebase's own instance rather than a copy."
+  [node]
+  (or (d/node-id->node (:id node))
+      (d/cache-node node)))
+
 (defn- create-cached-node-handler
   ([clazz
     tag
@@ -159,14 +170,14 @@
                       (write-record w tag o))))))
     :readers {tag-for-cached
               (reify ReadHandler
-                (read [_ rdr tag component-count]
+                (read [_ rdr _tag _component-count]
                   (d/node-id->node (.readObject rdr))))
               tag
               (reify ReadHandler
-                (read [_ rdr tag component-count]
+                (read [_ rdr _tag _component-count]
                   (-> rdr
                       read-record
-                      d/cache-node)))}})
+                      resolve-read-node)))}})
   ([clazz
     tag
     tag-for-cached
@@ -185,14 +196,14 @@
                       (write-record w tag (remove-node-expr-fn o)))))))
     :readers {tag-for-cached
               (reify ReadHandler
-                (read [_ rdr tag component-count]
+                (read [_ rdr _tag _component-count]
                   (d/node-id->node (.readObject rdr))))
               tag
               (reify ReadHandler
-                (read [_ rdr tag component-count]
+                (read [_ rdr _tag _component-count]
                   (-> rdr
                       (read-record add-node-expr-fn)
-                      d/cache-node)))}}))
+                      resolve-read-node)))}}))
 
 (defn- create-identity-based-handler
   [clazz
@@ -242,7 +253,7 @@
                 (.writeObject w (symbol (.getName ^Class c)) true)))
     :readers {"java/class"
               (reify ReadHandler
-                (read [_ rdr tag component-count]
+                (read [_ rdr _tag _component-count]
                   (resolve (.readObject rdr))))}}
 
    "clojure.lang/var"
@@ -253,7 +264,7 @@
                 (.writeObject w (.toSymbol ^clojure.lang.Var c))))
     :readers {"clojure.lang/var"
               (reify ReadHandler
-                (read [_ rdr tag component-count]
+                (read [_ rdr _tag _component-count]
                   (resolve (.readObject rdr))))}}
 
    "hamf/set"
@@ -298,14 +309,13 @@
     :writer (reify WriteHandler
               (write [_ w o]
                 (let [m (meta o)]
-                  (do
-                    (.writeTag w "clj/emptylist" 1)
-                    (if m
-                      (.writeObject w m)
-                      (.writeNull w))))))
+                  (.writeTag w "clj/emptylist" 1)
+                  (if m
+                    (.writeObject w m)
+                    (.writeNull w)))))
     :readers {"clj/emptylist"
               (reify ReadHandler
-                (read [_ rdr tag component-count]
+                (read [_ rdr _tag _component-count]
                   (let [m (read-meta rdr)]
                     (cond-> '()
                       m (with-meta m)))))}}
@@ -498,7 +508,7 @@
                 (.writeInt w (.-rule-load-order ^RuleOrderedActivation c))))
     :readers {"clara/ruleorderactivation"
               (reify ReadHandler
-                (read [_ rdr tag component-count]
+                (read [_ rdr _tag _component-count]
                   (mem/->RuleOrderedActivation (.readObject rdr)
                                                (.readObject rdr)
                                                (.readObject rdr)
@@ -513,7 +523,7 @@
                 (.writeInt w (:idx c))))
     :readers {"clara/memidx"
               (reify ReadHandler
-                (read [_ rdr tag component-count]
+                (read [_ rdr _tag _component-count]
                   (d/find-mem-idx (.readObject rdr))))}}
 
    "clara/internalmemidx"
@@ -524,7 +534,7 @@
                 (.writeInt w (:idx c))))
     :readers {"clara/internalmemidx"
               (reify ReadHandler
-                (read [_ rdr tag component-count]
+                (read [_ rdr _tag _component-count]
                   (d/find-internal-idx (.readObject rdr))))}}})
 
 (def write-handlers
@@ -627,10 +637,15 @@
         (if rulebase-only?
           rulebase
           (let [memory (binding [d/*clj-struct-holder* record-holder
-                                 d/*mem-facts* mem-facts]
-                         ;; internal memory contains facts provided by mem-facts
-                         ;; thus mem-facts must be bound before the call to read
-                         ;; the internal memory
+                                 d/*mem-facts* mem-facts
+                                 ;; Memory references nodes, e.g. the ProductionNode of a pending
+                                 ;; activation: by id when the rulebase was written earlier in this
+                                 ;; stream, in full when it was not (see `resolve-read-node`). Both
+                                 ;; resolve to the rulebase's own node.
+                                 d/*node-id->node-cache* (atom (:id-to-node rulebase))
+                                 d/*node-fn-cache* (:node-expr-fn-lookup rulebase)]
+                         ;; internal memory contains facts provided by mem-facts thus mem-facts must
+                         ;; be bound before the call to read the internal memory
                          (binding [d/*mem-internal* (fres/read-object rdr)]
                            (fres/read-object rdr)))]
             (d/assemble-restored-session rulebase memory opts)))))))
@@ -638,7 +653,7 @@
 (s/defn create-session-serializer
   "Creates an instance of FressianSessionSerializer which implements d/ISessionSerializer by using
    Fressian serialization for the session structures.
-   
+
    In the one arity case, takes either an input stream or an output stream.  This arity is intended for
    creating a Fressian serializer instance that will only be used for serialization or deserialization,
    but not both.  e.g. This is often convenient if serialization and deserialization are not done from

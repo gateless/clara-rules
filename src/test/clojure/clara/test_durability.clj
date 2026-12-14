@@ -1,15 +1,16 @@
 (ns clara.test-durability
-  (:require [clara.rules :refer :all]
+  (:require [clara.rules :refer [mk-session insert insert! retract
+                                 fire-rules fire-rules-async query]]
             [clara.rules.dsl :as dsl]
             [clara.rules.engine :as eng]
+            [clara.rules.memory :as mem]
             [clara.rules.durability :as d]
             [clara.rules.durability.fressian :as df]
             [clara.durability-rules :as dr]
             [clara.rules.accumulators :as acc]
-            [clara.rules.testfacts :refer :all]
+            [clara.rules.testfacts :refer [->Cold ->Hot ->Temperature ->TemperatureHistory ->WindSpeed]]
             [schema.test :as st]
-            [clojure.java.io :as jio]
-            [clojure.test :refer :all]
+            [clojure.test :refer [use-fixtures deftest testing is]]
             [clara.rules.compiler :as com]
             [clara.tools.testing-utils :as tu])
   (:import [clara.rules.testfacts Temperature Cold]
@@ -155,7 +156,7 @@
          san
          chi
          irk
-         ten
+         _ten
          twenty
          fifty
          forty
@@ -271,8 +272,6 @@
         (is (thrown? UnsupportedOperationException
                      (retract qo-restored))))
 
-      ;; clj-kondo 2026.08.04 infers wrong type, so ignore it.
-      #_{:clj-kondo/ignore [:type-mismatch]}
       (testing "Ensure the queries return same before and after serialization"
         (is (= (frequencies [{:?ws (dr/->UnpairedWindSpeed ws10)}])
                (frequencies unpaired-res)
@@ -319,7 +318,6 @@
                                           (get (:id node-with-meta)))]
           (is (= (meta node-with-meta) (meta restored-node-with-meta)))))
 
-      #_{:clj-kondo/ignore [:type-mismatch]}
       (testing (str "facts given to serialize-facts of IWorkingMemorySerializer"
                     " from ISessionSerializer have identity relationships"
                     " retained and accumulated values present.")
@@ -389,7 +387,6 @@
 
   (testing "Repeated SerDe of rulebase"
     (let [s (mk-session 'clara.durability-rules)
-          rb (-> s eng/components :rulebase)
           deserialized1 (rb-serde s nil)
           ;; Need a session to do the 2nd round of SerDe.
           restored1 (d/assemble-restored-session deserialized1 {})
@@ -415,7 +412,6 @@
 
 (deftest test-durability-testnode-serde
   (let [s (mk-session 'clara.durability-rules)
-        rb (-> s eng/components :rulebase)
         deserialized1 (rb-serde s nil)
         ;; Need a session to do the 2nd round of SerDe.
         restored1 (d/assemble-restored-session deserialized1 {})
@@ -478,10 +474,11 @@
     (testing "restoring with memory"
       (test-assemble orig true))))
 
+(def test-compilation-ctx-var 123)
+
 ;; Issue 422 (https://github.com/cerner/clara-rules/issues/422)
 ;; A test to demonstrate the difference in error messages provided when compilation context is omitted
 (deftest test-compilation-ctx
-  (def test-compilation-ctx-var 123)
   (let [rule (dsl/parse-rule [[Long (== this test-compilation-ctx-var)]]
                              (println "here"))
         without-compile-ctx (com/mk-session [[rule]])
@@ -506,6 +503,59 @@
                       {:type  Long
                        :constraints ['(== this clara.test-durability/test-compilation-ctx-var)]})
                   (tu/get-all-ex-data e)))))))
+
+(defn- split-serde
+  "Serializes the rulebase and the working memory of `s` separately, then restores the session
+   from the two, as a caller that stores one rulebase for many sessions does."
+  [s opts]
+  (let [holder (atom nil)
+        mem-serializer (->LocalMemorySerializer holder)]
+    (with-open [rb-out (ByteArrayOutputStream.)
+                mem-out (ByteArrayOutputStream.)]
+      (d/serialize-rulebase s (df/create-session-serializer rb-out))
+      (d/serialize-session-state s (df/create-session-serializer mem-out) mem-serializer)
+      (with-open [rb-in (ByteArrayInputStream. (.toByteArray rb-out))
+                  mem-in (ByteArrayInputStream. (.toByteArray mem-out))]
+        (let [rulebase (d/deserialize-rulebase (df/create-session-serializer rb-in) opts)]
+          (d/deserialize-session-state (df/create-session-serializer mem-in)
+                                       mem-serializer
+                                       (assoc opts :base-rulebase rulebase)))))))
+
+(defn- with-rulebase-serde
+  "Serializes `s` with its rulebase in one stream, then restores the session from it."
+  [s opts]
+  (let [holder (atom nil)
+        mem-serializer (->LocalMemorySerializer holder)]
+    (with-open [out (ByteArrayOutputStream.)]
+      (d/serialize-session-state s (df/create-session-serializer out) mem-serializer {:with-rulebase? true})
+      (with-open [in (ByteArrayInputStream. (.toByteArray out))]
+        (d/deserialize-session-state (df/create-session-serializer in) mem-serializer opts)))))
+
+(deftest test-restore-unfired-pending-activation
+  ;; A rule whose first condition is an accumulator activates when the session is created, so
+  ;; working memory holds that activation, and its ProductionNode, before anything is fired.
+  (let [opts {:fact-type-fn :type}
+        root-accum {:name "root-accum"
+                    :ns-name (ns-name *ns*)
+                    :lhs [{:accumulator `(acc/sum :v)
+                           :from {:type :in/x :constraints []}
+                           :result-binding :?t}]
+                    :rhs `(insert! {:type :out :v ~'?t})}
+        out-query {:name "out-query"
+                   :lhs [{:type :out :constraints [] :fact-binding :?out}]
+                   :params #{}}
+        session (com/mk-session [[root-accum out-query] :fact-type-fn :type :cache false])]
+    (doseq [[layout serde] [["memory and rulebase in separate streams" split-serde]
+                            ["memory and rulebase in one stream" with-rulebase-serde]]
+            :let [restored (serde session opts)
+                  activation-node (-> restored eng/components :memory mem/get-activations first :node)]]
+      (testing layout
+        (testing "the activation's node is the restored rulebase's own node"
+          (is (identical? activation-node
+                          (-> restored eng/components :rulebase :id-to-node (get (:id activation-node))))))
+        (testing "the restored activation fires"
+          (is (= [{:?out {:type :out :v 0}}]
+                 (-> restored fire-rules (query "out-query")))))))))
 
 (deftest test-deserialize-uses-precompiled-fns
   (let [s (mk-session 'clara.durability-rules :cache false :compiler-cache false)

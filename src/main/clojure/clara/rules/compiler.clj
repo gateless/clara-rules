@@ -523,12 +523,9 @@
    [conjunctions]
    disjunctions-to-distribute))
 
-(defn to-dnf
+(sc/defn to-dnf
   "Convert a lhs expression to disjunctive normal form."
-  [expression]
-
-  ;; Always validate the expression schema, as this is only done at compile time.
-  (sc/validate schema/Condition expression)
+  [expression :- schema/Condition]
   (condp = (expr-type expression)
     ;; Individual conditions can return unchanged.
     :condition

@@ -4,20 +4,26 @@
                                          map->Explanation
                                          explain-activations
                                          with-full-logging
-                                         without-full-logging
-                                         node-fn-name->production-name]]
+                                         without-full-logging]]
+            #_{:clj-kondo/ignore [:unused-referred-var]}
             [clara.rules :refer [insert fire-rules insert! insert-unconditional! retract query]]
             [clara.rules.engine :as eng]
             [clara.rules.accumulators :as acc]
             [schema.test :as st]
             [clojure.walk :as w]
+            #_{:clj-kondo/ignore [:unused-referred-var]}
             [clojure.test :refer [is deftest run-tests testing use-fixtures]]
-            [clara.rules.testfacts :refer :all])
-  (:import [clara.rules.testfacts Temperature TemperatureHistory
-            WindSpeed Cold Hot ColdAndWindy LousyWeather
-            First Second Third Fourth]
-           [clojure.lang
-            ExceptionInfo]))
+            #_{:clj-kondo/ignore [:unused-referred-var]}
+            [clara.rules.testfacts :refer [->Temperature ->TemperatureHistory
+                                           ->Cold map->Cold
+                                           ->Hot map->Hot
+                                           ->LousyWeather ->WindSpeed ->ColdAndWindy]])
+
+  (:import
+   #_{:clj-kondo/ignore [:unused-import]}
+   [clara.rules.testfacts Temperature TemperatureHistory
+    WindSpeed Cold Hot ColdAndWindy LousyWeather
+    First Second Third Fourth]))
 
 (use-fixtures :once schema.test/validate-schemas)
 
@@ -190,18 +196,17 @@
                     (insert (->Temperature 15 "MCI"))
                     (insert (->Temperature 10 "MCI"))
                     (insert (->Temperature 80 "MCI"))
-                    fire-rules)]
+                    fire-rules)
+        accum-condition (-> coldest-query :lhs first (select-keys [:accumulator :from]))
+        query-explanations (-> (inspect session) (:query-matches) (get coldest-query))]
 
-    (let [accum-condition (-> coldest-query :lhs first (select-keys [:accumulator :from]))
-          query-explanations (-> (inspect session) (:query-matches) (get coldest-query))]
-
-      (is (= [(map->Explanation {:matches  [{:fact              (->Temperature 10 "MCI")
-                                             :facts-accumulated [(->Temperature 15 "MCI")
-                                                                 (->Temperature 10 "MCI")
-                                                                 (->Temperature 80 "MCI")]
-                                             :condition         accum-condition}]
-                                 :bindings {:?t (->Temperature 10 "MCI")}})]
-             query-explanations)))))
+    (is (= [(map->Explanation {:matches  [{:fact              (->Temperature 10 "MCI")
+                                           :facts-accumulated [(->Temperature 15 "MCI")
+                                                               (->Temperature 10 "MCI")
+                                                               (->Temperature 80 "MCI")]
+                                           :condition         accum-condition}]
+                               :bindings {:?t (->Temperature 10 "MCI")}})]
+           query-explanations))))
 
 (tu/def-rules-test test-accum-join-inspect
   ;; Get the coldest temperature at MCI that is warmer than the temperature in STL.
@@ -215,20 +220,20 @@
                     (insert (->Temperature 20 "STL"))
                     (insert (->Temperature 80 "MCI"))
                     (insert (->Temperature 25 "MCI"))
-                    fire-rules)]
+                    fire-rules)
+        matches (-> (inspect session)
+                    :query-matches
+                    (get colder-query)
+                    first
+                    :matches)
 
-    (let [matches (-> (inspect session)
-                      :query-matches
-                      (get colder-query)
-                      first
-                      :matches)
+        conditions-matched (map :condition matches)]
 
-          conditions-matched (map :condition matches)]
-      (doseq [condition conditions-matched]
+    (doseq [condition conditions-matched]
 
-        ;; The accumulator condition should have two constraints.
-        (when (:accumulator condition)
-          (is (= 2 (-> condition :from :constraints (count)))))))))
+      ;; The accumulator condition should have two constraints.
+      (when (:accumulator condition)
+        (is (= 2 (-> condition :from :constraints (count))))))))
 
 (tu/def-rules-test test-extract-test-inspect
   {:queries  [distinct-temps-query [[] [[Temperature (< temperature 20)
@@ -245,7 +250,7 @@
                     fire-rules)]
 
     ;; Ensure that no returned contraint includes a generated variable name.
-    (doseq [{:keys [matches bindings]} (-> (inspect session) :query-matches (get distinct-temps-query))
+    (doseq [{:keys [matches]} (-> (inspect session) :query-matches (get distinct-temps-query))
             constraints (map (comp :constraints :condition) matches)
             term (flatten constraints)]
       (is (not (and (symbol? term)
@@ -574,8 +579,7 @@
                               (let [matching-entries (->> session
                                                           inspect
                                                           :condition-matches
-                                                          (filter (fn [[k v]] (= (:type k)
-                                                                                 fact-type))))]
+                                                          (filter (fn [[k]] (= (:type k) fact-type))))]
                                 (if (> (count matching-entries) 1)
                                   (throw (ex-info "Found multiple matches of type"
                                                   {:session   session
@@ -638,57 +642,3 @@
     (is (empty?  (-> fired-no-listening inspect :rule-matches (get cold-rule))))
     (is (empty?  (-> fired-with-listening inspect :rule-matches (get cold-rule))))
     (is (empty?  (-> fired-disabled-listening inspect :rule-matches (get cold-rule))))))
-
-(tu/def-rules-test test-node-fn-name->production-name
-  {:rules [cold-rule [[[Cold]]
-                      (insert-unconditional! (->LousyWeather))]]
-   :sessions [base-session [cold-rule] {}]}
-  (testing "Happy Path"
-    (let [prod-name-using-str (first (node-fn-name->production-name base-session
-                                                                    ;; This is an arbitrary name, we are taking advantage of
-                                                                    ;; the fact that there is only one rule in the session and
-                                                                    ;; there would likely be a node with an id of 1. It is not
-                                                                    ;; likely to be an alpha node, but the function only validates
-                                                                    ;; that it follows the pattern.
-                                                                    "clara.tools.test-inspect/AN_1_AE"))
-          prod-name-using-sym (first (node-fn-name->production-name base-session
-                                                                    'clara.tools.test-inspect/AN_1_AE))
-
-          prod-name-using-fn (first (node-fn-name->production-name base-session
-                                                                   ;; it doesn't really matter what the fn does, just that it is named
-                                                                   ;; correctly
-                                                                   (fn AN-1-AE [] 42)))]
-      (is (= prod-name-using-str "cold-rule"))
-      (is (= prod-name-using-sym "cold-rule"))
-      (is (= prod-name-using-fn "cold-rule"))))
-
-  (testing "unrecognized input"
-    (try
-      (node-fn-name->production-name base-session
-                                     ;; maps aren't supported
-                                     {:name "clara.tools.test-inspect/AN_1_AE"})
-      (is false "Exception should be thrown")
-      (catch ExceptionInfo exc
-        (is (= (ex-data exc)
-               {:type (type {})
-                :supported-types ["string" "symbol" "fn"]})))))
-
-  (testing "Invalid function name format"
-    (try
-      (node-fn-name->production-name base-session
-                                     "clara.tools.test-inspect/NOTAREALNODE_1_AE")
-      (is false "Exception should be thrown")
-      (catch ExceptionInfo exc
-        (is (= (ex-data exc)
-               {:name "clara.tools.test-inspect/NOTAREALNODE_1_AE"
-                :simple-name "NOTAREALNODE-1-AE"})))))
-
-  (testing "unable to find node in rulebase"
-    (try
-      (node-fn-name->production-name base-session
-                                     "clara.tools.test-inspect/AN_9001_AE")
-      (is false "Exception should be thrown")
-      (catch ExceptionInfo exc
-        (is (= (ex-data exc)
-               {:node-id "9001"
-                :simple-name "AN-9001-AE"}))))))

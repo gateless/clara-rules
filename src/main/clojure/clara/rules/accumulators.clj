@@ -4,7 +4,15 @@
             [schema.core :as s])
   (:refer-clojure :exclude [min max distinct count]))
 
-(defn accum
+(def ^:private AccumProperties
+  "The properties `accum` accepts."
+  {(s/optional-key :initial-value) s/Any
+   (s/optional-key :combine-fn) s/Any
+   (s/optional-key :convert-return-fn) s/Any
+   :reduce-fn s/Any
+   (s/optional-key :retract-fn) s/Any})
+
+(s/defn accum
   "Creates a new accumulator. Users are encouraged to use a pre-defined
    accumulator in this namespace if one fits their needs. (See min, max, all,
    distinct, and others in this namespace.) This function
@@ -19,16 +27,9 @@
    * An optional convert-return-fn that converts the reduced data into something useful to the caller.
      Simply uses identity by default.
     "
-  [{:keys [initial-value reduce-fn combine-fn retract-fn convert-return-fn] :as accum-map}]
-
-  ;; Validate expected arguments are present.
-  (s/validate {(s/optional-key :initial-value) s/Any
-               (s/optional-key :combine-fn) s/Any
-               (s/optional-key :convert-return-fn) s/Any
-               :reduce-fn s/Any
-               (s/optional-key :retract-fn) s/Any}
-              accum-map)
-
+  #_{:clj-kondo/ignore [:unused-binding]}
+  [{:keys [initial-value reduce-fn combine-fn retract-fn convert-return-fn]
+    :as accum-map} :- AccumProperties]
   (eng/map->Accumulator
    (merge {;; Default conversion does nothing, so use identity.
            :convert-return-fn identity}
@@ -64,7 +65,7 @@
 
    Callers may optionally pass in an initial value (which defaults to nil),
    a function to transform the value returned by the reduce (which defaults to identity),
-   and a function to combine two reduced results (which uses the reduce-fn to add new 
+   and a function to combine two reduced results (which uses the reduce-fn to add new
    items to the same reduced value by default)."
 
   ([reduce-fn]
@@ -165,8 +166,8 @@
   []
   (accum
    {:initial-value 0
-    :reduce-fn (fn [count value] (inc count))
-    :retract-fn (fn [count retracted] (dec count))
+    :reduce-fn (fn [count _value] (inc count))
+    :retract-fn (fn [count _retracted] (dec count))
     :combine-fn +}))
 
 (defn exists
