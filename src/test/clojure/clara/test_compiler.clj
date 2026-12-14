@@ -4,6 +4,7 @@
             [clara.rules :as r]
             [clara.rules.engine :as eng]
             [clara.rules.compiler :as com]
+            [clara.rules.dsl :as dsl]
             [clojure.core.cache.wrapped :as cache]
             [clojure.string :as str]
             [clara.rules.accumulators :as acc]
@@ -34,6 +35,73 @@
         "a caller-supplied cache is used as-is")
     (is (false? (#'com/resolve-cache false default))
         "false disables caching rather than falling through to the default")))
+
+(deftest test-mk-session-hashes-for-the-session-cache-only
+  (let [hashed (atom 0)
+        counting-hash (fn counting-hash [x]
+                        (swap! hashed inc)
+                        (hash x))
+        query (dsl/parse-query [] [[?a <- ::a]])]
+    (com/mk-session [[query] :cache false :compiler-cache false :hash-expr-fn counting-hash])
+    (is (zero? @hashed)
+        "no session cache and no expression cache, nothing to key")
+    (com/mk-session [[query]
+                     :cache (cache/basic-cache-factory {})
+                     :compiler-cache false
+                     :hash-expr-fn counting-hash])
+    (is (= 2 @hashed)
+        "a session cache keys the session by a hash of the productions and one of the options")))
+
+(defrecord WalkedFact [a b c])
+
+(defn- flatten-by-tree-seq
+  "The leaves of `form` as `com/flatten-expression` returned them before it walked eagerly."
+  [form]
+  (filter (complement coll?) (tree-seq coll? seq form)))
+
+(deftest test-expression-walks
+  (let [forms ['(and (or (< ?a 1) (> ?b ?c)) {:k ?d ?e [?f #{?g}]} [1 2 (3 ?h)] (quote ?i))
+               '{:a {:b [?x (quote (?y))]} ?z 3}
+               (zipmap (range 20) (map #(symbol (str "?v" %)) (range 20)))
+               (sorted-map 'c 1 'a '?q)
+               (clojure.lang.MapEntry. '?k '?v)
+               '?x
+               nil
+               []
+               ()
+               {}]]
+    (doseq [form forms]
+      (testing (pr-str form)
+        (let [leaves (com/flatten-expression form)]
+          (is (seq? leaves))
+          (is (= (flatten-by-tree-seq form) leaves)
+              "the leaves of a form, in the order `tree-seq` visits them")
+          (is (= (into #{} (comp (filter #(and (symbol? %) (= \? (first (name %)))))
+                                 (map keyword))
+                       leaves)
+                 (com/variables-as-keywords form)))))))
+  (testing "the fields a condition uses, in the order of the type's fields"
+    (is (= '[a c]
+           (keys (com/field-name->accessors-used WalkedFact '[(= ?x c) (< a (count [?y b-not-a-field]))]))))
+    (is (= '{a .-a c .-c}
+           (com/field-name->accessors-used WalkedFact '[(= ?x c) (< a 1)])))
+    (is (= {} (com/field-name->accessors-used ::keyword-type '[(= ?x a)]))
+        "a type with no fields uses none")))
+
+(deftest test-non-equality-unifications
+  (let [constraints '[(= ?x (:x this))
+                      (> (:y this) ?x)
+                      (> (:y this) ?z)
+                      (= ?w (inc ?z))
+                      (not (= ?q (:q this)))
+                      (contains? #{[?m]} (:m this))
+                      (= ?v 1)]]
+    (is (= '#{(> (:y this) ?z)
+              (= ?w (inc ?z))
+              (not (= ?q (:q this)))
+              (contains? #{[?m]} (:m this))}
+           (#'com/non-equality-unifications constraints))
+        "each constraint that uses a variable no equality binds, within a form that is not an equality")))
 
 ;; See https://github.com/cerner/clara-rules/pull/451 for more info
 (tu/def-rules-test test-nodes-have-named-fns
