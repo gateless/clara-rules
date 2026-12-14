@@ -6,7 +6,7 @@
   (:require [clara.rules.durability :as d]
             [clara.rules.memory :as mem]
             [clara.rules.engine :as eng]
-            [clara.rules.compiler :as com]
+            [clara.rules.compiler]
             [schema.core :as s]
             [clojure.data.fressian :as fres]
             [clojure.main :as cm]
@@ -18,8 +18,6 @@
            [clara.rules.memory
             RuleOrderedActivation]
            [clara.rules.engine
-            Token
-            Element
             ProductionNode
             QueryNode
             AlphaNode
@@ -96,12 +94,11 @@
    (write-with-meta w tag o (fn [^Writer w o] (.writeList w o))))
   ([^Writer w tag o write-fn]
    (let [m (meta o)]
-     (do
-       (.writeTag w tag 2)
-       (write-fn w o)
-       (if m
-         (.writeObject w m)
-         (.writeNull w))))))
+     (.writeTag w tag 2)
+     (write-fn w o)
+     (if m
+       (.writeObject w m)
+       (.writeNull w)))))
 
 (defn- read-meta [^Reader rdr]
   (some->> rdr
@@ -173,11 +170,11 @@
                       (write-record w tag o))))))
     :readers {tag-for-cached
               (reify ReadHandler
-                (read [_ rdr tag component-count]
+                (read [_ rdr _tag _component-count]
                   (d/node-id->node (.readObject rdr))))
               tag
               (reify ReadHandler
-                (read [_ rdr tag component-count]
+                (read [_ rdr _tag _component-count]
                   (-> rdr
                       read-record
                       resolve-read-node)))}})
@@ -199,11 +196,11 @@
                       (write-record w tag (remove-node-expr-fn o)))))))
     :readers {tag-for-cached
               (reify ReadHandler
-                (read [_ rdr tag component-count]
+                (read [_ rdr _tag _component-count]
                   (d/node-id->node (.readObject rdr))))
               tag
               (reify ReadHandler
-                (read [_ rdr tag component-count]
+                (read [_ rdr _tag _component-count]
                   (-> rdr
                       (read-record add-node-expr-fn)
                       resolve-read-node)))}}))
@@ -256,7 +253,7 @@
                 (.writeObject w (symbol (.getName ^Class c)) true)))
     :readers {"java/class"
               (reify ReadHandler
-                (read [_ rdr tag component-count]
+                (read [_ rdr _tag _component-count]
                   (resolve (.readObject rdr))))}}
 
    "clojure.lang/var"
@@ -267,7 +264,7 @@
                 (.writeObject w (.toSymbol ^clojure.lang.Var c))))
     :readers {"clojure.lang/var"
               (reify ReadHandler
-                (read [_ rdr tag component-count]
+                (read [_ rdr _tag _component-count]
                   (resolve (.readObject rdr))))}}
 
    "hamf/set"
@@ -312,14 +309,13 @@
     :writer (reify WriteHandler
               (write [_ w o]
                 (let [m (meta o)]
-                  (do
-                    (.writeTag w "clj/emptylist" 1)
-                    (if m
-                      (.writeObject w m)
-                      (.writeNull w))))))
+                  (.writeTag w "clj/emptylist" 1)
+                  (if m
+                    (.writeObject w m)
+                    (.writeNull w)))))
     :readers {"clj/emptylist"
               (reify ReadHandler
-                (read [_ rdr tag component-count]
+                (read [_ rdr _tag _component-count]
                   (let [m (read-meta rdr)]
                     (cond-> '()
                       m (with-meta m)))))}}
@@ -512,7 +508,7 @@
                 (.writeInt w (.-rule-load-order ^RuleOrderedActivation c))))
     :readers {"clara/ruleorderactivation"
               (reify ReadHandler
-                (read [_ rdr tag component-count]
+                (read [_ rdr _tag _component-count]
                   (mem/->RuleOrderedActivation (.readObject rdr)
                                                (.readObject rdr)
                                                (.readObject rdr)
@@ -527,7 +523,7 @@
                 (.writeInt w (:idx c))))
     :readers {"clara/memidx"
               (reify ReadHandler
-                (read [_ rdr tag component-count]
+                (read [_ rdr _tag _component-count]
                   (d/find-mem-idx (.readObject rdr))))}}
 
    "clara/internalmemidx"
@@ -538,7 +534,7 @@
                 (.writeInt w (:idx c))))
     :readers {"clara/internalmemidx"
               (reify ReadHandler
-                (read [_ rdr tag component-count]
+                (read [_ rdr _tag _component-count]
                   (d/find-internal-idx (.readObject rdr))))}}})
 
 (def write-handlers
@@ -658,7 +654,7 @@
 (s/defn create-session-serializer
   "Creates an instance of FressianSessionSerializer which implements d/ISessionSerializer by using
    Fressian serialization for the session structures.
-   
+
    In the one arity case, takes either an input stream or an output stream.  This arity is intended for
    creating a Fressian serializer instance that will only be used for serialization or deserialization,
    but not both.  e.g. This is often convenient if serialization and deserialization are not done from
