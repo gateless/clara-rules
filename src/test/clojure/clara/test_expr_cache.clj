@@ -1,6 +1,7 @@
 (ns clara.test-expr-cache
   (:require [clara.rules :as r]
             [clara.rules.compiler :as com]
+            [clara.rules.compiler.expr :as expr]
             [clara.rules.durability :as d]
             [clara.rules.durability.fressian :as df]
             [clara.rules.engine :as eng]
@@ -86,28 +87,74 @@
     (is (= #{{:?out {:type :out :v 2}}}
            (fire-out-query session {:type :in/a :v 1})))))
 
+(defn- ->rule-with-test-condition
+  "Returns a rule on `fact-type` with a `(pos? ?v)` test condition. The same test condition after
+   different first conditions makes two test nodes, whose expressions and compilation-ctxs are
+   equal, so their keys are too."
+  [rule-name fact-type]
+  {:name rule-name
+   :ns-name (ns-name *ns*)
+   :lhs [{:type fact-type
+          :constraints '[(= ?v v)]
+          :args '[{:keys [v]}]}
+         {:constraints '[(pos? ?v)]}]
+   :rhs '(clara.rules/insert! {:type :out :v ?v})})
+
+(defn- get-test-node-fns
+  [session]
+  (keep (fn [[[_ expr-kind] [compiled-fn]]]
+          (when (= :test-expr expr-kind) compiled-fn))
+        (get-node-expr-fn-lookup session)))
+
+(defn- build-test-condition-session
+  "Builds a session of two rules that share a test condition, with `opts` added to the options of
+   `clara.rules.compiler/mk-session`."
+  [opts]
+  (com/mk-session (into [[(->rule-with-test-condition "rule-x" :in/x)
+                          (->rule-with-test-condition "rule-y" :in/y)
+                          out-query]
+                         :fact-type-fn :type
+                         :cache false]
+                        cat
+                        opts)))
+
 (deftest test-equal-hash-keys-in-one-batch-share-a-fn
-  ;; The same test condition after different first conditions makes two test nodes, whose
-  ;; expressions and compilation-ctxs are equal, so their hash keys are too.
-  (let [->rule (fn [rule-name fact-type]
-                 {:name rule-name
-                  :ns-name (ns-name *ns*)
-                  :lhs [{:type fact-type
-                         :constraints '[(= ?v v)]
-                         :args '[{:keys [v]}]}
-                        {:constraints '[(pos? ?v)]}]
-                  :rhs '(clara.rules/insert! {:type :out :v ?v})})
-        session (com/mk-session [[(->rule "rule-x" :in/x) (->rule "rule-y" :in/y) out-query]
-                                 :fact-type-fn :type
-                                 :cache false
-                                 :compiler-cache (cache/basic-cache-factory {})])
-        test-fns (keep (fn [[[_ expr-kind] [compiled-fn]]]
-                         (when (= :test-expr expr-kind) compiled-fn))
-                       (get-node-expr-fn-lookup session))]
+  (let [session (build-test-condition-session {:compiler-cache (cache/basic-cache-factory {})})
+        test-fns (get-test-node-fns session)]
     (is (= 2 (count test-fns)))
     (is (apply identical? test-fns))
     (is (= #{{:?out {:type :out :v 1}} {:?out {:type :out :v 2}}}
            (fire-out-query session {:type :in/x :v 1} {:type :in/y :v 2} {:type :in/x :v -1})))))
+
+(deftest test-sharing-does-not-depend-on-batches
+  ;; With one expression per batch, the two equal test expressions are eval'd in different batches.
+  (doseq [[key-desc key-opts] [["hash keys" {}]
+                               ["`:expr-sharing-key-fn` keys" {:expr-sharing-key-fn ->form-key}]]
+          forms-per-eval [1 5000]]
+    (testing (format "%s, %d forms per eval" key-desc forms-per-eval)
+      (let [test-fns (-> key-opts
+                         (assoc :compiler-cache (cache/basic-cache-factory {})
+                                :forms-per-eval forms-per-eval)
+                         build-test-condition-session
+                         get-test-node-fns)]
+        (is (= 2 (count test-fns)))
+        (is (apply identical? test-fns))))))
+
+(deftest test-expr-sharing-key-fn-without-a-compiler-cache
+  (testing "equal keys share one fn within a compile, across batches"
+    (doseq [forms-per-eval [1 5000]]
+      (let [session (build-test-condition-session {:compiler-cache false
+                                                   :expr-sharing-key-fn ->form-key
+                                                   :forms-per-eval forms-per-eval})]
+        (is (apply identical? (get-test-node-fns session))))))
+  (testing "no fn is kept between compiles"
+    (let [build-session #(build-test-condition-session {:compiler-cache false
+                                                        :expr-sharing-key-fn ->form-key})]
+      (is (not (identical? (first (get-test-node-fns (build-session)))
+                           (first (get-test-node-fns (build-session))))))))
+  (testing "without a key fn, nothing is shared, as before"
+    (let [test-fns (get-test-node-fns (build-test-condition-session {:compiler-cache false}))]
+      (is (not (apply identical? test-fns))))))
 
 (deftest test-restore-hits-the-built-expressions
   (let [expr-cache (cache/basic-cache-factory {})
@@ -127,6 +174,52 @@
              (->> restored :node-expr-fn-lookup (into {} (map (fn [[k [f]]] [k f])))))))
     (testing "no compilation-ctx stores a cache key"
       (is (every? nil? (get-stored-cache-keys (get-node-expr-fn-lookup session)))))))
+
+(deftest test-restore-hits-with-strict-equiv-keys
+  ;; Keys that count metadata, here on forms read with type hints and source positions, are equal
+  ;; again for the forms that a serialized rulebase restores.
+  (let [->expr-strict-equiv (expr/->expr-strict-equiv-builder)
+        ->strict-key (fn [{:keys [expr-kind expr ns-name]}]
+                       [expr-kind (->expr-strict-equiv expr) ns-name])
+        hinted-rule (assoc rule-a
+                           :name "hinted-rule"
+                           :lhs [{:type :in/c
+                                  :constraints (read-string "[(= ?v ^long v) (pos? v)]")
+                                  :args '[{:keys [v]}]}]
+                           :rhs (read-string "(clara.rules/insert! {:type :out :v (inc ^long ?v)})"))
+        expr-cache (cache/basic-cache-factory {})
+        session (com/mk-session [[rule-a hinted-rule out-query]
+                                 :fact-type-fn :type
+                                 :cache false
+                                 :compiler-cache expr-cache
+                                 :expr-sharing-key-fn ->strict-key])
+        cached-before-restore (count @expr-cache)
+        restored (rulebase-serde session {:fact-type-fn :type
+                                          :compiler-cache expr-cache
+                                          :expr-sharing-key-fn ->strict-key})]
+    (testing "a restore evals nothing the build evaled"
+      (is (= cached-before-restore (count @expr-cache))))
+    (testing "the restored rulebase holds the built fns"
+      (is (= (->> session get-node-expr-fn-lookup (into {} (map (fn [[k [f]]] [k f]))))
+             (->> restored :node-expr-fn-lookup (into {} (map (fn [[k [f]]] [k f])))))))))
+
+(deftest test-warm-restore-without-the-rule-namespace
+  ;; Every expression is in the cache, so the restore evals nothing, and needs no namespace to eval
+  ;; in.
+  (let [rule-ns-name 'clara.test-expr-cache.removed
+        _ (binding [*ns* (create-ns rule-ns-name)] (refer 'clojure.core))
+        expr-cache (cache/basic-cache-factory {})
+        session (com/mk-session [[(assoc rule-a :ns-name rule-ns-name) out-query]
+                                 :fact-type-fn :type
+                                 :cache false
+                                 :compiler-cache expr-cache
+                                 :expr-sharing-key-fn ->form-key])
+        _ (remove-ns rule-ns-name)
+        restored (rulebase-serde session {:fact-type-fn :type
+                                          :compiler-cache expr-cache
+                                          :expr-sharing-key-fn ->form-key})]
+    (is (= (->> session get-node-expr-fn-lookup (into {} (map (fn [[k [f]]] [k f]))))
+           (->> restored :node-expr-fn-lookup (into {} (map (fn [[k [f]]] [k f]))))))))
 
 (deftest test-key-fn-drops-a-stored-cache-key
   (let [hash-keyed (com/mk-session [[rule-a out-query]

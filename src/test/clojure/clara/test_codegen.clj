@@ -80,11 +80,12 @@
 
 (defn- fire-out-query
   [session & facts]
-  (-> session
-      (r/insert-all facts)
-      r/fire-rules
-      (r/query out-query)
-      (->> (into #{} (map :?out)))))
+  (into #{}
+        (map :?out)
+        (-> session
+            (r/insert-all facts)
+            r/fire-rules
+            (r/query out-query))))
 
 (deftest test-generated-forms-run-the-rules
   (let [{:keys [session]} (build-session-recording-exprs (->env-productions 10 1))]

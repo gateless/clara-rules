@@ -68,7 +68,8 @@
 (def Rule
   {;; :ns-name is currently used to eval the :rhs form of a rule in the same
    ;; context that it was originally defined in.  It is optional and only used
-   ;; when given.  It may be used for other purposes in the future.
+   ;; when given.  Without it, the :rhs is eval'd in a namespace that refers only
+   ;; clojure.core, as every :lhs expression is.  It may be used for other purposes in the future.
    (s/optional-key :ns-name) s/Symbol
    (s/optional-key :name) (s/cond-pre s/Str s/Keyword)
    (s/optional-key :doc) s/Str

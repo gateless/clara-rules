@@ -52,7 +52,27 @@
 
   (testing "Ignored metadata keys do not count, at any level"
     (is (strict-equiv? (list 'f (with-meta (list 'g 'x) {:line 1 :column 2 :file "a.clj"}))
-                       (list 'f (with-meta (list 'g 'x) {:line 9 :column 8 :file "b.clj"})))))
+                       (list 'f (with-meta (list 'g 'x) {:line 9 :column 8 :file "b.clj"}))))
+    (is (strict-equiv? (with-meta (list 'g 'x) {:line 1 :column 2 :end-line 1 :end-column 9})
+                       (with-meta (list 'g 'x) {:line 5 :column 4 :end-line 6 :end-column 1}))))
+
+  (testing "Map keys and set members compare strictly, metadata included"
+    (is (not (strict-equiv? {1 :a} {1N :a})))
+    (is (not (strict-equiv? {(with-meta 'k {:tag 'long}) 1} {'k 1})))
+    (is (not (strict-equiv? #{(with-meta 'k {:tag 'long})} #{'k}))))
+
+  (testing "Sets may hold nil and false"
+    (is (strict-equiv? #{nil false 1} #{1 false nil}))
+    (is (not (strict-equiv? #{nil 1} #{false 1}))))
+
+  (testing "A sorted map or set compares with a plain one by its contents"
+    (is (strict-equiv? {:a 1 :b 2} (sorted-map :b 2 :a 1)))
+    (is (strict-equiv? #{:a :b} (sorted-set :b :a)))
+    (testing "and is not equal, without throwing, when its comparator cannot compare the other's keys"
+      (is (not (strict-equiv? {:x 1} (sorted-map 1 :a))))
+      (is (not (strict-equiv? (sorted-map 1 :a) {:x 1})))
+      (is (not (strict-equiv? #{:x} (sorted-set 1))))
+      (is (not (strict-equiv? (sorted-set 1) #{:x})))))
 
   (testing "A regex is equal only to itself"
     (let [pattern #"a+"]

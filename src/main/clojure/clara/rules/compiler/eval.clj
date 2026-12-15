@@ -8,21 +8,23 @@
 (defn- resolve-precompiled
   "Returns the rule var that holds the precompiled RHS fn, or nil when it is not available.
 
-   A handler whose namespace exists resolves by `resolve` alone, so a missing var costs a map
-   lookup. Only a namespace that does not exist yet is loaded from the classpath, by
-   `requiring-resolve`, as when a rulebase is restored before its rule namespaces are loaded. A
-   namespace that exists without having been loaded by `require`, such as one built from data or
-   from class bytes, is not on the classpath: requiring it would search the classpath and throw,
-   once for every RHS of every compile."
+   A handler whose namespace exists resolves by `find-var` alone, so a missing var costs a map
+   lookup, and an alias in the compiling thread's `*ns*` cannot shadow the namespace. Only a
+   namespace that does not exist yet is loaded from the classpath, by `requiring-resolve`, as when
+   a rulebase is restored before its rule namespaces are loaded. A namespace that exists without
+   having been loaded by `require`, such as one built from data or from class bytes, is not on the
+   classpath: requiring it would search the classpath and throw, once for every RHS of every
+   compile."
   [handler]
   (if (some-> handler namespace symbol find-ns)
-    (resolve handler)
+    (find-var handler)
     (try (requiring-resolve handler) (catch Exception _ nil))))
 
 (def ^:private lhs-eval-ns
-  "The namespace each expression without an `:ns`, i.e. every one but an RHS, is eval'd in. It
-   refers `clojure.core` and nothing else: an LHS form qualifies every other var it references,
-   so it compiles to the same code whatever namespace the compiling thread is in."
+  "The namespace each expression without an `:ns` is eval'd in: every LHS expression, and the RHS
+   of a production without an `:ns-name`. It refers `clojure.core` and nothing else, so such a form
+   compiles to the same code whatever namespace the compiling thread is in. A form must qualify
+   every other var it references, as `clara.rules/defrule` does for an LHS."
   (let [lhs-ns (create-ns 'clara.rules.compiler.gen.lhs-eval)]
     (binding [*ns* lhs-ns]
       (refer 'clojure.core))
@@ -76,7 +78,7 @@
 (defn- get-handler
   "Returns the symbol naming the var that holds an RHS precompiled, or nil. A deserialized
    `compilation-ctx` holds it as `:handler`; in `clara.rules.compiler/mk-session` it comes from the
-   production, e.g. from `defrule`."
+   production, e.g. from `clara.rules/defrule`."
   [compilation-ctx]
   (or (:handler compilation-ctx)
       (some-> compilation-ctx :compile-ctx :production :handler)))
@@ -167,14 +169,15 @@
   "Evals the expressions of `key->expr`, a map of node expression key to `[expr compilation-ctx]`,
    in batches, and returns a map of each key to `[fn compilation-ctx]`.
 
-   An expression found in `expr-cache` under its key is not eval'd again. The key comes from
-   `expr-sharing-key-fn` when it is given, else from `hash-expr-fn` as in earlier versions, see
-   `->expr-cache-fns`. Expressions with equal keys share one compiled fn, whichever batches they are
-   in. With `expr-sharing-key-fn`, an expression whose key is nil is neither looked up nor cached,
-   and is eval'd on its own.
+   An expression found in `expr-cache` under its key is not eval'd again. The key comes from the
+   `:expr-sharing-key-fn` option when it is given, else from the `:hash-expr-fn` option as in
+   earlier versions, see `->expr-cache-fns`. Expressions with equal keys share one compiled fn,
+   whichever batches they are in. With `:expr-sharing-key-fn`, an expression whose key is nil or
+   false is neither looked up nor cached, and is eval'd on its own. Given `:expr-sharing-key-fn`
+   without an `expr-cache`, expressions share through a cache that lives for this call only.
 
-   RHS expressions are eval'd in their production's namespace, every other expression in a
-   namespace that refers only `clojure.core`.
+   The RHS expression of a production with an `:ns-name` is eval'd in that namespace, every other
+   expression in a namespace that refers only `clojure.core`, see `lhs-eval-ns`.
 
    Options:
    * `:read-only?` - when true, nothing is eval'd and every expression is replaced by
@@ -186,9 +189,15 @@
    * `:forms-per-eval` - the max number of expressions eval'd together as one batch.
    * `:expr-sharing-key-fn` - optional, see `->expr-cache-fns`.
    * `:hash-expr-fn` - optional, see `->expr-cache-fns`."
-  [key->expr {:keys [read-only? read-only-expr try-eval-fn expr-cache forms-per-eval]
+  [key->expr {:keys [read-only? read-only-expr try-eval-fn expr-cache forms-per-eval expr-sharing-key-fn]
               :as options}]
-  (let [prepare-opts {:read-only? read-only?
+  (let [expr-cache (or expr-cache
+                       ;; Equal keys share within this compile, across its batches, and no fn is kept
+                       ;; after it.
+                       (when (and expr-sharing-key-fn
+                                  (not read-only?))
+                         (cache/basic-cache-factory {})))
+        prepare-opts {:read-only? read-only?
                       :read-only-expr read-only-expr
                       :expr-cache expr-cache
                       :expr-cache-fns (->expr-cache-fns options)}]
@@ -202,12 +211,14 @@
                 ;; evaluate all expressions at once it would likely exceed this limit and throw an exception.
                 expr-batch (partition-all forms-per-eval ns-expr-group) ;;;; [<node-expr-keys> [<expr> <ctx>]]
                 :let [{:keys [compiled prepared]} (group-by first (mapv (partial prepare-expr prepare-opts) expr-batch))
-                      next-compiled-exprs (with-bindings (if read-only?
-                                                           {}
-                                                           {#'*ns* (if nspace
+                      ;; Nothing is prepared when every expression is precompiled, cached or
+                      ;; read-only. The namespace is then not needed, and need not exist, as when a
+                      ;; rulebase is restored from a warm cache before its rule namespaces load.
+                      next-compiled-exprs (when (seq prepared)
+                                            (with-bindings {#'*ns* (if nspace
                                                                      (the-ns nspace)
-                                                                     lhs-eval-ns)})
-                                            (->> prepared
-                                                 (mapv second)
-                                                 (eval-prepared-exprs expr-cache try-eval-fn)))]]
+                                                                     lhs-eval-ns)}
+                                              (->> prepared
+                                                   (mapv second)
+                                                   (eval-prepared-exprs expr-cache try-eval-fn))))]]
             (into (mapv second compiled) next-compiled-exprs)))))

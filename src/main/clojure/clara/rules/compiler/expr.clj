@@ -21,8 +21,9 @@
 
 (def default-ignored-meta-keys
   "The metadata keys a comparison skips by default: the source position that the reader and
-   `defrule` put on forms and conditions, which differs between otherwise identical expressions."
-  #{:line :column :file})
+   `clara.rules/defrule` put on forms and conditions, which differs between otherwise identical
+   expressions. `:end-line` and `:end-column` are from readers such as `clojure.tools.reader`."
+  #{:line :column :end-line :end-column :file})
 
 (declare strict-equiv?)
 
@@ -30,14 +31,18 @@
   "Returns the metadata of `x` that a comparison counts, or nil when there is none."
   [ignored-meta-keys x]
   (when-some [m (meta x)]
-    (-> (apply dissoc m ignored-meta-keys)
+    (-> (reduce dissoc m ignored-meta-keys)
         not-empty)))
 
 (defn- same-meta?
   [ignored-meta-keys a b]
-  (strict-equiv? ignored-meta-keys
-                 (get-compared-meta ignored-meta-keys a)
-                 (get-compared-meta ignored-meta-keys b)))
+  (let [ma (meta a)
+        mb (meta b)]
+    ;; Most often both are nil.
+    (or (identical? ma mb)
+        (strict-equiv? ignored-meta-keys
+                       (get-compared-meta ignored-meta-keys a)
+                       (get-compared-meta ignored-meta-keys b)))))
 
 (defn- same-items?
   "Returns true when the seqables `a` and `b` are equal in number and strictly equivalent pairwise."
@@ -53,24 +58,31 @@
 (defn- same-entries?
   "Returns true when the maps `a` and `b` have strictly equivalent keys and values. A key of `a` can
    only be strictly equivalent to the one key of `b` that is `=` to it, so `find` locates the
-   candidate."
+   candidate. A sorted `b` whose comparator cannot compare a key of `a` holds no such key."
   [ignored-meta-keys a b]
   (and (= (count a) (count b))
-       (every? (fn same-entry? [[k v]]
-                 (when-let [b-entry (find b k)]
-                   (and (strict-equiv? ignored-meta-keys k (key b-entry))
-                        (strict-equiv? ignored-meta-keys v (val b-entry)))))
-               a)))
+       (try
+         (every? (fn same-entry? [[k v]]
+                   (when-let [b-entry (find b k)]
+                     (and (strict-equiv? ignored-meta-keys k (key b-entry))
+                          (strict-equiv? ignored-meta-keys v (val b-entry)))))
+                 a)
+         (catch ClassCastException _
+           false))))
 
 (defn- same-members?
   "Returns true when every member of the set `a` is strictly equivalent to the member of the set `b`
-   that is `=` to it."
+   that is `=` to it. A sorted `b` whose comparator cannot compare a member of `a` holds no such
+   member."
   [ignored-meta-keys a b]
   (and (= (count a) (count b))
-       (every? (fn same-member? [x]
-                 (and (contains? b x)
-                      (strict-equiv? ignored-meta-keys x (get b x))))
-               a)))
+       (try
+         (every? (fn same-member? [x]
+                   (and (contains? b x)
+                        (strict-equiv? ignored-meta-keys x (get b x))))
+                 a)
+         (catch ClassCastException _
+           false))))
 
 (defn- same-map-kind?
   "Returns true when the maps `a` and `b` are both plain maps, or records of one class."
@@ -103,10 +115,14 @@
 
 (deftype ExprStrictEquiv [expr ignored-meta-keys ^int hash-code]
   Object
-  (equals [_ other]
-    (and (instance? ExprStrictEquiv other)
-         (= ignored-meta-keys (.-ignored-meta-keys ^ExprStrictEquiv other))
-         (strict-equiv? ignored-meta-keys expr (.-expr ^ExprStrictEquiv other))))
+  (equals [this other]
+    (or (identical? this other)
+        (and (instance? ExprStrictEquiv other)
+             ;; Strictly equivalent values hash alike, so a hash mismatch, as for most values in
+             ;; one hash bucket, settles it before a walk.
+             (== hash-code (.-hash-code ^ExprStrictEquiv other))
+             (= ignored-meta-keys (.-ignored-meta-keys ^ExprStrictEquiv other))
+             (strict-equiv? ignored-meta-keys expr (.-expr ^ExprStrictEquiv other)))))
   (hashCode [_] hash-code)
   (toString [_] (pr-str expr))
 
@@ -215,7 +231,7 @@
   (into {}
         (for [field-name (clojure.lang.Reflector/invokeStaticMethod ^Class cls
                                                                     "getBasis"
-                                                                    ^"[Ljava.lang.Object;" (make-array Object 0))]
+                                                                    ^Object/1 (make-array Object 0))]
           ;; Do not preserve the metadata on the field names returned from
           ;; IRecord.getBasis() since it may not be safe to eval this metadata
           ;; in other contexts.  This mostly applies to :tag metadata that may

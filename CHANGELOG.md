@@ -1,12 +1,14 @@
 This is a history of changes to gateless/clara-rules.
 
 # 1.8.0
-* Add an `:expr-sharing-key-fn` option to `clara.rules/mk-session` and rulebase deserialization, a function that returns the key by which compiled expressions are shared, within one compile and through the expression cache (the `:compiler-cache` option).
+* Add an `:expr-sharing-key-fn` option to `clara.rules/mk-session` and rulebase deserialization, a function that returns the key by which compiled expressions are shared, within one compile and through the expression cache (the `:compiler-cache` option). Expressions share within a compile also when `:compiler-cache` is `false`.
   * With `:expr-sharing-key-fn`, compilation contexts no longer hold a `:cache-key`. The key is computed again from the form on every compile, so a stored copy was never read, only serialized with each rulebase. A rulebase compiled without the option holds one, which is dropped when it is deserialized with the option.
 * Add an `:expr-strict-equiv-fn` option to `clara.rules/mk-session`, which decides which network nodes share. By default, nodes now share only when their descriptions are strictly equivalent rather than `=`; pass `identity` for the earlier behavior. See the `mk-session` docs.
+* A condition node is shared only by conjunctions with exactly its parents. A condition after an `:or` no longer shares a node with the same condition after one branch of it alone, see https://github.com/oracle-samples/clara-rules/issues/433. Node ids can differ from those of 1.7.x for the same productions.
+* The `create-id-fn` of `clara.rules.compiler/to-beta-graph` must return positive ids, each larger than the one before, as an incrementing counter does. Adding a node whose id is not larger than its parents' ids throws.
 * Generated node fn names no longer carry `:node-id` metadata, so the forms generated for equal expressions on different nodes are `=`, metadata included.
-* Rule analysis and generated node expressions are cheaper to compile.
-* Every expression but an RHS is eval'd in a fixed namespace that refers only `clojure.core`, rather than in the compiling thread's `*ns*`.
+* Rule analysis and generated node expressions are cheaper to compile. Generated expressions bind locals by `let*` and keyword lookups rather than map destructuring, so their forms differ from those of 1.7.x, and an expression cache shared with 1.7.x compiles does not hit for them.
+* Every expression without a namespace is eval'd in a fixed namespace that refers only `clojure.core`, rather than in the compiling thread's `*ns*`: every LHS expression, and the RHS of a production without an `:ns-name`. A production defined as data must qualify every other var its conditions reference, as `clara.rules/defrule` does, and in its RHS too unless it has an `:ns-name`. Before, these resolved in whatever namespace the compiling thread was in.
 
 # 1.7.3
 * `clara.rules.compiler/to-dnf` and `clara.rules.accumulators/accum` validate their argument against its schema only when Schema's fn validation is on, e.g. within `schema.core/with-fn-validation`, as every other schema in Clara is checked. They validated on every call before, a cost every session compile paid for each condition and accumulator.

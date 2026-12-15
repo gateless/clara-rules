@@ -1068,10 +1068,11 @@
 (sc/defn to-beta-graph :- schema/BetaGraph
   "Produces a description of the beta network.
 
-   `create-id-fn` is a fn of no arguments that returns a new node id on each call, larger than every
-   id it returned before, such as an incrementing counter. A node is only ever added under parents
-   that already exist, so every child gets a larger id than its parents. Building the network's
-   nodes relies on that order, and adding a node whose id is not larger than its parents' throws.
+   `create-id-fn` is a fn of no arguments that returns a new node id on each call, positive and
+   larger than every id it returned before, such as an incrementing counter from 0. A node is only
+   ever added under parents that already exist, so every child gets a larger id than its parents.
+   Building the network's nodes relies on that order, and adding a node whose id is not larger than
+   its parents' throws. The root that the first condition of each production hangs from has id 0.
 
    Options:
    * `:expr-strict-equiv-fn` - as documented at `clara.rules/mk-session`. A condition reuses an
@@ -1303,11 +1304,11 @@
    An expression found in the expression cache (the `:compiler-cache` option) under its key is not eval'd again.
    The key comes from the `:expr-sharing-key-fn` option when it is given, else from the `:hash-expr-fn` option as in
    earlier versions, see `eva/compile-exprs`. Expressions with equal keys share one compiled fn, whichever batches
-   they are in. With `:expr-sharing-key-fn`, an expression whose key is nil is neither looked up nor cached, and is
-   eval'd on its own.
+   they are in, also when `:compiler-cache` is false. With `:expr-sharing-key-fn`, an expression whose key is nil or
+   false is neither looked up nor cached, and is eval'd on its own.
 
-   RHS expressions are eval'd in their production's namespace, every other expression in a namespace that refers
-   only `clojure.core`."
+   The RHS expression of a production with an `:ns-name` is eval'd in that namespace, every other expression in a
+   namespace that refers only `clojure.core`."
   [key->expr :- schema/NodeExprLookup
    options :- {sc/Keyword sc/Any}]
   (eva/compile-exprs key->expr
@@ -1518,9 +1519,10 @@
          condition-to-node-map (hf/mut-map)]
 
      ;; Group the beta node ids by condition and env, keyed by what expr-strict-equiv-fn returns for
-     ;; them. Each entry keeps the first condition and env, since the key may be any value.
+     ;; them. Each entry keeps the first condition and env, since the key may be any value. Test
+     ;; conditions have no fact type and no alpha node.
      (doseq [[node-id {:keys [condition env]}] (:id-to-condition-node beta-graph)
-             :when condition]
+             :when (:type condition)]
        (hm/compute! condition-to-node-map
                     (expr-strict-equiv-fn [condition env])
                     (fn add-beta-node-id
@@ -1541,13 +1543,13 @@
           (sort-by first)
           (into []
                 (comp (map second)
-                      ;; Test conditions have no fact type and no alpha node.
-                      (filter (comp :type :condition))
                       (map (fn ->alpha-node
                              [{:keys [condition env node-ids]}]
+                             ;; The node ids are distinct already, each from one key of
+                             ;; `:id-to-condition-node`.
                              (cond-> {:id (create-id-fn)
                                       :condition condition
-                                      :beta-children (into [] (distinct) node-ids)}
+                                      :beta-children node-ids}
                                (seq env) (assoc :env env))))))))))
 
 (sc/defn compile-alpha-nodes :- [{:id sc/Int

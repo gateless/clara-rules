@@ -227,10 +227,11 @@
   Callers may wish to set this to false when needing to dynamically reload rules.
 
   * :expr-sharing-key-fn - optional, a function that returns the key a compiled expression is shared
-  by. Expressions with equal keys share one compiled fn, within a compile and, through
-  :compiler-cache, across compiles. It receives a map of :expr-kind (eg. :alpha-expr or
-  :action-expr), :expr (the form), and, for an RHS, :ns-name (the symbol naming the namespace it is
-  eval'd in). A nil key compiles the expression on its own, uncached. Keys are compared by =, and by
+  by. Expressions with equal keys share one compiled fn, within a compile, also when :compiler-cache
+  is false, and, through :compiler-cache, across compiles. It receives a map of :expr-kind (eg.
+  :alpha-expr or :action-expr), :expr (the form), and, for an RHS of a production with an
+  :ns-name, :ns-name (the symbol naming the namespace it is eval'd in). A nil or false key compiles
+  the expression on its own, uncached. Keys are compared by =, and by
   the default :compiler-cache with Java equals and hashCode, so use values that compare the same
   under both, such as maps of keywords, symbols and strings. When not given, :hash-expr-fn keys
   expressions instead.
@@ -241,10 +242,11 @@
 
   * :expr-strict-equiv-fn - a function of a node description returning the value compared to decide
   which network nodes share: nodes share when these values are equal by Java equals and hashCode.
-  Defaults to a function from clara.rules.compiler.expr/->expr-strict-equiv-builder, so nodes share
-  only when their descriptions, :env included, are strictly equivalent as it describes. Pass
-  another function from it to skip different metadata keys, or identity to compare descriptions by
-  = as earlier versions did.
+  A description is arbitrary Clojure data: a beta condition node map, or a [condition env] vector
+  for an alpha node. Defaults to a function from clara.rules.compiler.expr/->expr-strict-equiv-builder,
+  so nodes share only when their descriptions, :env included, are strictly equivalent as it
+  describes. Pass another function from it to skip different metadata keys, or identity to compare
+  the descriptions themselves as earlier versions did.
 
   * :ancestors-fn - a function that returns a collection of ancestors for a given type. Defaults to
   Clojure's ancestors function. A fact of a given type will match any rule that uses one of that type's
