@@ -1,5 +1,5 @@
 (ns clara.test-compiler
-  (:require [clojure.test :refer :all]
+  (:require [clojure.test :refer [deftest testing is]]
             [clara.tools.testing-utils :as tu]
             [clara.rules :as r]
             [clara.rules.engine :as eng]
@@ -7,6 +7,7 @@
             [clara.rules.dsl :as dsl]
             [clojure.core.cache.wrapped :as cache]
             [clojure.string :as str]
+            #_{:clj-kondo/ignore [:unused-namespace]}
             [clara.rules.accumulators :as acc]
             [clojure.main :as m])
   (:import [clara.rules.engine
@@ -17,8 +18,7 @@
             ProductionNode
             NegationWithJoinFilterNode
             ExpressionJoinNode
-            RootJoinNode]
-           [clojure.lang ExceptionInfo]))
+            RootJoinNode]))
 
 (deftest test-resolve-cache-opt-out-semantics
   ;; The :cache (session) and :compiler-cache options share these semantics via

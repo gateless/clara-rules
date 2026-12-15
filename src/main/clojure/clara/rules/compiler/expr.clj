@@ -16,7 +16,7 @@
    and may change without notice."
   (:require [clara.rules.engine :as eng]
             [clojure.string :as string])
-  (:import [clojure.lang IHashEq IRecord]
+  (:import [clojure.lang IHashEq Sorted]
            [java.beans PropertyDescriptor]))
 
 (def default-ignored-meta-keys
@@ -28,9 +28,9 @@
 (declare strict-equiv?)
 
 (defn- get-compared-meta
-  "Returns the metadata of `x` that a comparison counts, or nil when there is none."
-  [ignored-meta-keys x]
-  (when-some [m (meta x)]
+  "Returns the entries of the metadata map `m` that a comparison counts, or nil when there are none."
+  [ignored-meta-keys m]
+  (when (some? m)
     (-> (reduce dissoc m ignored-meta-keys)
         not-empty)))
 
@@ -41,8 +41,8 @@
     ;; Most often both are nil.
     (or (identical? ma mb)
         (strict-equiv? ignored-meta-keys
-                       (get-compared-meta ignored-meta-keys a)
-                       (get-compared-meta ignored-meta-keys b)))))
+                       (get-compared-meta ignored-meta-keys ma)
+                       (get-compared-meta ignored-meta-keys mb)))))
 
 (defn- same-items?
   "Returns true when the seqables `a` and `b` are equal in number and strictly equivalent pairwise."
@@ -55,41 +55,75 @@
       (strict-equiv? ignored-meta-keys (first a) (first b)) (recur (next a) (next b))
       :else false)))
 
+(defn- find-map-candidate-entry
+  "Returns the entry of the map `m` whose key is `=` to `k`, or nil. A sorted `m` holds no key that
+   its comparator cannot compare with `k`: the comparator throws for one, as `=` does, e.g. for `k`
+   of another type than its keys, or nil."
+  [m k]
+  (try
+    (find m k)
+    (catch ClassCastException _
+      nil)
+    (catch NullPointerException _
+      nil)))
+
+(def ^:private absent-set-member
+  "What `get-set-candidate-member` returns for a member that a set does not hold, since nil can be
+   one."
+  (Object.))
+
+(defn- get-set-candidate-member
+  "Returns the member of the set `s` that is `=` to `x`, or `absent-set-member`. A sorted `s` holds
+   no member that its comparator cannot compare with `x`, see `find-map-candidate-entry`."
+  [s x]
+  (try
+    (get s x absent-set-member)
+    (catch ClassCastException _
+      absent-set-member)
+    (catch NullPointerException _
+      absent-set-member)))
+
 (defn- same-entries?
   "Returns true when the maps `a` and `b` have strictly equivalent keys and values. A key of `a` can
-   only be strictly equivalent to the one key of `b` that is `=` to it, so `find` locates the
-   candidate. A sorted `b` whose comparator cannot compare a key of `a` holds no such key."
+   only be strictly equivalent to the one key of `b` that is `=` to it, so a lookup finds the
+   candidate."
   [ignored-meta-keys a b]
   (and (= (count a) (count b))
-       (try
-         (every? (fn same-entry? [[k v]]
-                   (when-let [b-entry (find b k)]
-                     (and (strict-equiv? ignored-meta-keys k (key b-entry))
-                          (strict-equiv? ignored-meta-keys v (val b-entry)))))
-                 a)
-         (catch ClassCastException _
-           false))))
+       (every? (fn same-entry? [[k v]]
+                 (when-let [b-entry (find-map-candidate-entry b k)]
+                   (and (strict-equiv? ignored-meta-keys k (key b-entry))
+                        (strict-equiv? ignored-meta-keys v (val b-entry)))))
+               a)))
 
 (defn- same-members?
   "Returns true when every member of the set `a` is strictly equivalent to the member of the set `b`
-   that is `=` to it. A sorted `b` whose comparator cannot compare a member of `a` holds no such
-   member."
+   that is `=` to it."
   [ignored-meta-keys a b]
   (and (= (count a) (count b))
-       (try
-         (every? (fn same-member? [x]
-                   (and (contains? b x)
-                        (strict-equiv? ignored-meta-keys x (get b x))))
-                 a)
-         (catch ClassCastException _
-           false))))
+       (every? (fn same-member? [x]
+                 (let [b-member (get-set-candidate-member b x)]
+                   (and (not (identical? absent-set-member b-member))
+                        (strict-equiv? ignored-meta-keys x b-member))))
+               a)))
 
 (defn- same-map-kind?
   "Returns true when the maps `a` and `b` are both plain maps, or records of one class."
   [a b]
-  (if (instance? IRecord a)
+  (if (record? a)
     (identical? (class a) (class b))
-    (not (instance? IRecord b))))
+    (not (record? b))))
+
+(defn- same-sort?
+  "Returns true when the maps or sets `a` and `b` are both unsorted, or both sorted by `=`
+   comparators. A sorted collection orders its contents by its comparator, so it behaves unlike one
+   with the same contents sorted otherwise, or unsorted, e.g. as an `:env` value that a condition
+   takes the `first` of."
+  [a b]
+  (if (sorted? a)
+    (and (sorted? b)
+         ;; clojure.core has no accessor for a sorted collection's comparator.
+         (= (Sorted/.comparator a) (Sorted/.comparator b)))
+    (not (sorted? b))))
 
 (defn- strict-equiv?
   "Returns true when `a` and `b` are strictly equivalent, as `->expr-strict-equiv-builder` describes,
@@ -105,8 +139,10 @@
                               (same-items? ignored-meta-keys a b))
              (map? a) (and (map? b)
                            (same-map-kind? a b)
+                           (same-sort? a b)
                            (same-entries? ignored-meta-keys a b))
              (set? a) (and (set? b)
+                           (same-sort? a b)
                            (same-members? ignored-meta-keys a b))
              :else (and (some? a)
                         (some? b)
@@ -139,7 +175,10 @@
    `0.0` and `-0.0`, or a symbol with a type hint and one without. Two values are strictly
    equivalent when, at every nested level, they are the same kind of value (any seq, a vector, a
    plain map or a record of one class, a set, else one class), with the same metadata apart from the
-   ignored keys, and equal contents. Any other value compares by its own `equals`, so a number
+   ignored keys, and equal contents. A sorted map or set is strictly equivalent only to one sorted by
+   an `=` comparator: unlike the other rules, this is for how a value behaves rather than how it
+   compiles, as a node description's `:env` values are passed to its fns as they are. Any other
+   value compares by its own `equals`, so a number
    compares with its class and a regex `Pattern` is strictly equivalent only to itself. Strictly
    equivalent values always hash alike; values that only `=` equates may share a hash, and are told
    apart when compared.

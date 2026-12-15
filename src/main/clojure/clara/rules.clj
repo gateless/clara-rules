@@ -241,12 +241,12 @@
   its expression cache key. Defaults to hash.
 
   * :expr-strict-equiv-fn - a function of a node description returning the value compared to decide
-  which network nodes share: nodes share when these values are equal by Java equals and hashCode.
+  which network nodes share: nodes share when these values are equal by = and hash.
   A description is arbitrary Clojure data: a beta condition node map, or a [condition env] vector
   for an alpha node. Defaults to a function from clara.rules.compiler.expr/->expr-strict-equiv-builder,
   so nodes share only when their descriptions, :env included, are strictly equivalent as it
   describes. Pass another function from it to skip different metadata keys, or identity to compare
-  the descriptions themselves as earlier versions did.
+  descriptions by = as earlier versions did.
 
   * :ancestors-fn - a function that returns a collection of ancestors for a given type. Defaults to
   Clojure's ancestors function. A fact of a given type will match any rule that uses one of that type's

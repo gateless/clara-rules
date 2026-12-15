@@ -208,7 +208,7 @@
   from any ExceptionInfo instances in that chain."
   [e]
   (let [get-ex-chain (fn get-ex-chain [e]
-                       (if-let [cause (.getCause e)]
+                       (if-let [cause (ex-cause e)]
                          (conj (get-ex-chain cause) e)
                          [e]))]
 

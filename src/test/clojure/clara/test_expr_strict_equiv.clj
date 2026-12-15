@@ -65,14 +65,14 @@
     (is (strict-equiv? #{nil false 1} #{1 false nil}))
     (is (not (strict-equiv? #{nil 1} #{false 1}))))
 
-  (testing "A sorted map or set compares with a plain one by its contents"
-    (is (strict-equiv? {:a 1 :b 2} (sorted-map :b 2 :a 1)))
-    (is (strict-equiv? #{:a :b} (sorted-set :b :a)))
-    (testing "and is not equal, without throwing, when its comparator cannot compare the other's keys"
-      (is (not (strict-equiv? {:x 1} (sorted-map 1 :a))))
-      (is (not (strict-equiv? (sorted-map 1 :a) {:x 1})))
-      (is (not (strict-equiv? #{:x} (sorted-set 1))))
-      (is (not (strict-equiv? (sorted-set 1) #{:x})))))
+  (testing "A sorted map or set is equal only to one sorted by an = comparator"
+    (is (strict-equiv? (sorted-map :a 1 :b 2) (sorted-map :b 2 :a 1)))
+    (is (strict-equiv? (sorted-set-by > 1 2) (sorted-set-by > 2 1)))
+    (is (not (strict-equiv? {:a 1 :b 2} (sorted-map :b 2 :a 1))))
+    (is (not (strict-equiv? (sorted-map :b 2 :a 1) {:a 1 :b 2})))
+    (is (not (strict-equiv? #{:a :b} (sorted-set :b :a))))
+    (is (not (strict-equiv? (sorted-set 1 2 3) (sorted-set-by > 1 2 3))))
+    (is (not (strict-equiv? (sorted-map 1 :a) (sorted-map-by > 1 :a)))))
 
   (testing "A regex is equal only to itself"
     (let [pattern #"a+"]
@@ -82,6 +82,27 @@
   (testing "nil compares as a value"
     (is (strict-equiv? '(f nil) '(f nil)))
     (is (not (strict-equiv? '(f nil) '(f false))))))
+
+(defn- unwrapped-strict-equiv?
+  "Returns `clara.rules.compiler.expr/strict-equiv?` of `a` and `b` with the default ignored keys,
+   without the hash check of `ExprStrictEquiv`, which tells apart most values that hash unalike."
+  [a b]
+  (#'expr/strict-equiv? expr/default-ignored-meta-keys a b))
+
+(deftest test-strict-equiv-of-sorted-colls-with-incomparable-contents
+  ;; One comparator can still throw for keys of another sorted collection.
+  (testing "keys of another type than the other's are not equal, without throwing"
+    (is (not (unwrapped-strict-equiv? (sorted-map 1 :a) (sorted-map :k :a))))
+    (is (not (unwrapped-strict-equiv? (sorted-set 1) (sorted-set :k)))))
+  (testing "a nil key that the other's comparator cannot compare is not equal, without throwing"
+    ;; A sorted collection of one item never calls its comparator, so it can hold nil.
+    (is (not (unwrapped-strict-equiv? (sorted-map-by String/CASE_INSENSITIVE_ORDER nil 1)
+                                      (sorted-map-by String/CASE_INSENSITIVE_ORDER "a" 1))))
+    (is (not (unwrapped-strict-equiv? (sorted-set-by String/CASE_INSENSITIVE_ORDER nil)
+                                      (sorted-set-by String/CASE_INSENSITIVE_ORDER "a")))))
+  (testing "a set member found by its lookup is compared, nil included"
+    (is (unwrapped-strict-equiv? #{nil 1} #{1 nil}))
+    (is (not (unwrapped-strict-equiv? #{nil} #{1})))))
 
 (deftest test-ignored-meta-keys-option
   (let [hinted (list '.length (with-meta 's {:tag 'String :line 3}))
@@ -168,6 +189,18 @@
         alpha-count (->> alpha-roots vals (map count) (reduce + 0))]
     {:alpha alpha-count
      :beta (- (count id-to-node) alpha-count)}))
+
+(deftest test-node-sharing-tells-apart-envs-sorted-otherwise
+  ;; The same condition with :env values that hold the same members, sorted by other comparators.
+  ;; A shared node keeps one rule's env, and `first` takes another member of each.
+  (let [->env-rule (fn [rule-name amounts]
+                     (assoc (->order-rule rule-name '(= amount (first amounts)))
+                            :env {:amounts amounts}))
+        productions [(->env-rule "ascending" (sorted-set 0 1))
+                     (->env-rule "descending" (sorted-set-by > 0 1))]]
+    (is (= #{"descending"} (fire productions)))
+    (is (= {:alpha 2 :beta 4}
+           (count-nodes productions)))))
 
 (deftest test-node-sharing-of-strictly-equivalent-exprs
   (let [constraint '(= "2" (pr-str (+ amount 1)))
