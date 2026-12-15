@@ -69,6 +69,34 @@
     (nil? option) default
     :else option))
 
+(defn- transform-session-production
+  "Returns `production` transformed by `transform-fn`, the global production transform fn, see
+   `expr/set-global-production-transform-opts!`, for `mk-session`, or `production` itself when
+   that changes nothing. A transformed rule whose `:rhs` changed has no `:handler`, so its RHS is
+   compiled from the new form. A transformed query keeps the original as `::original` in its
+   metadata, so it can be found by either, see `build-network`."
+  [transform-fn production]
+  (let [transformed (transform-fn production)]
+    (cond
+      (identical? transformed production)
+      production
+
+      (contains? production :rhs)
+      (cond-> transformed
+        (not (identical? (:rhs transformed) (:rhs production)))
+        (dissoc :handler))
+
+      :else
+      (vary-meta transformed assoc ::original production))))
+
+(defn- transform-session-productions
+  "Returns `productions`, each transformed by the global production transform fn, see
+   `transform-session-production`, or `productions` itself when none is set."
+  [productions]
+  (if-let [transform-fn (expr/get-production-transform-fn)]
+    (mapv (partial transform-session-production transform-fn) productions)
+    productions))
+
 ;; Protocol for loading a source of rules and fact hierarchies.
 (defprotocol IClaraSource
   (load-source [source]))
@@ -138,43 +166,34 @@
                         edata
                         e))))))
 
-;; Public API implemented in `expr`, each by the function of the same name with a `*` suffix. Only
-;; the public var below calls its `*` function; every other caller, this namespace included, calls
-;; the public var. The node expression generators among these are extension points whose roots a
-;; caller may replace, so a direct call of a `*` function would bypass a replacement. The project's
-;; clj-kondo config makes any other call of a `*` function a lint error.
+;; Public API implemented in `expr`, each by the function of the same name with a `*` suffix.
 
 (def effective-type
   "Returns the class the fact type `type` names when it is a symbol, else `type` itself. Memoized."
-  #_{:clj-kondo/ignore [:discouraged-var]}
   expr/effective-type*)
 
 (def get-fields
   "Returns a map of each field name of the fact type `type` to the symbol of its accessor: a record's
    fields, by `.-field`, or a Java bean's properties, by their read method, with underscores in the
    name replaced by dashes. Empty for any other type. Memoized."
-  #_{:clj-kondo/ignore [:discouraged-var]}
   expr/get-fields*)
 
 (defn flatten-expression
   "Flattens `expression` as `clojure.core/flatten` does, except that it flattens any collection,
    not only sequential ones."
   [expression]
-  #_{:clj-kondo/ignore [:discouraged-var]}
   (expr/flatten-expression* expression))
 
 (defn variables-as-keywords
   "Returns the set of variables in the s-expression `expression`, the symbols that start with `?`,
    as keywords."
   [expression]
-  #_{:clj-kondo/ignore [:discouraged-var]}
   (expr/variables-as-keywords* expression))
 
 (defn field-name->accessors-used
   "Returns a map of the field names of the fact type `type` that `constraints` use to the symbols
    of their accessors, see `get-fields`."
   [type constraints]
-  #_{:clj-kondo/ignore [:discouraged-var]}
   (expr/field-name->accessors-used* type constraints))
 
 (defn mk-node-fn-name
@@ -186,99 +205,7 @@
    * `fn-type` - what the fn is for the node, since a node can have more than one fn, e.g. an
      accumulate node with a join filter."
   [node-type node-id fn-type]
-  #_{:clj-kondo/ignore [:discouraged-var]}
   (expr/mk-node-fn-name* node-type node-id fn-type))
-
-(defn compile-condition
-  "Returns the form of the fn an alpha node tests a fact with, for a condition on the fact type
-   `type`. The fn takes the fact and the env, and returns the bindings that `constraints` make, with
-   the fact under `result-binding` when given, or nil when the fact fails a constraint.
-
-   `destructured-fact`, the condition's first `:args`, binds the fact for the constraints when given.
-   Else the constraints see the fact as `this`, and each field of `type` they use by its name. The
-   env's keys are bound by name.
-
-   An extension point: clara generates every alpha node's form by this var, so a caller may replace
-   its root, e.g. with `alter-var-root`, to transform the forms."
-  [type node-id destructured-fact constraints result-binding env]
-  #_{:clj-kondo/ignore [:discouraged-var]}
-  (expr/compile-condition* type node-id destructured-fact constraints result-binding env))
-
-(defn compile-test-handler
-  "Returns the form of a test node's fn. The fn takes a token and the env, and returns whether every
-   one of `constraints` holds, with the token's bindings that they use and the env's keys bound by
-   name. A binding shadows an env key of the same name.
-
-   An extension point: clara generates every test node's form by this var, through `compile-test`,
-   so a caller may replace its root, e.g. with `alter-var-root`, to transform the forms."
-  [node-id constraints env]
-  #_{:clj-kondo/ignore [:discouraged-var]}
-  (expr/compile-test-handler* node-id constraints env))
-
-(defn compile-test
-  "Returns the form of a test node's fn, by calling the `compile-test-handler` var.
-
-   An extension point: clara generates every test node's form by this var, so a caller may replace
-   its root, or `compile-test-handler`'s, e.g. with `alter-var-root`, to transform the forms."
-  [node-id constraints env]
-  (compile-test-handler node-id constraints env))
-
-(defn compile-action-handler
-  "Returns the form of an RHS fn, `(fn* action-name [?__token__ ?__env__] body)`. The body runs `rhs`
-   with the token's bindings in `binding-keys` that `rhs` uses, and the env's keys, bound by name. An
-   env key shadows a binding of the same name.
-
-   `clara.rules/defrule` splices the params and body into an arity of the rule's var, so that shape
-   is part of this fn's contract.
-
-   An extension point: clara generates every RHS form by this var, through `compile-action` and
-   `clara.rules/defrule`, so a caller may replace its root, e.g. with `alter-var-root`, to transform
-   the forms."
-  [action-name binding-keys rhs env]
-  #_{:clj-kondo/ignore [:discouraged-var]}
-  (expr/compile-action-handler* action-name binding-keys rhs env))
-
-(defn compile-action
-  "Returns the form of production node `node-id`'s RHS fn, by calling the `compile-action-handler`
-   var.
-
-   An extension point: clara generates the RHS form of every production node by this var, so a
-   caller may replace its root, or `compile-action-handler`'s, e.g. with `alter-var-root`, to
-   transform the forms."
-  [node-id binding-keys rhs env]
-  (let [;; Hardcoding the node-type and fn-type as we would only ever expect 'compile-action' to be used for this scenario
-        fn-name (mk-node-fn-name "ProductionNode" node-id "AE")]
-    (compile-action-handler fn-name binding-keys rhs env)))
-
-(defn compile-accum
-  "Returns the form of the fn that builds an accumulator node's accumulator. The fn takes the env
-   and returns the value of the `accum` expression, with the env's keys bound by name.
-
-   An extension point: clara generates every accumulator's form by this var, so a caller may replace
-   its root, e.g. with `alter-var-root`, to transform the forms."
-  [node-id node-type accum env]
-  #_{:clj-kondo/ignore [:discouraged-var]}
-  (expr/compile-accum* node-id node-type accum env))
-
-(defn compile-join-filter
-  "Returns the form of a join filter fn, a predicate that is truthy when a fact unifies with a token.
-   The fn takes:
-
-   * a token from the parent node
-   * the fact
-   * a map of bindings from the fact, typically computed on the alpha side
-   * the env
-
-   `unification-condition` is the condition whose `:constraints` unify, with its `:type` and
-   optional `:args`, which bind the fact as in `compile-condition`. `ancestor-bindings` are the
-   variables the token already binds, which the constraints only check for equality.
-   `element-bindings` are the variables the fact's bindings hold.
-
-   An extension point: clara generates every join filter's form by this var, so a caller may replace
-   its root, e.g. with `alter-var-root`, to transform the forms."
-  [node-id node-type unification-condition ancestor-bindings element-bindings env]
-  #_{:clj-kondo/ignore [:discouraged-var]}
-  (expr/compile-join-filter* node-id node-type unification-condition ancestor-bindings element-bindings env))
 
 (defn- expr-type [expression]
   (if (map? expression)
@@ -1098,6 +1025,14 @@
    node-id :- sc/Int]
   (= #{0} (get backward-edges node-id)))
 
+(defn ->compile-expr-opts
+  "Returns the `compile-expr-opts` that the node expression generators take, see
+   `expr/compile-condition`, from `options`, the options of `mk-session`, with their defaults:
+
+   * `:unroll-fact-destructuring` - default true."
+  [options]
+  {:unroll-fact-destructuring (get options :unroll-fact-destructuring true)})
+
 (defn- add-extracted-expr!
   [{:keys [node-expr-lookup id expr-node-type s-expr compilation-ctx]}]
   ;; clj-kondo 2026.08.04 infers a numeric key from ham-fisted's assoc!, so ignore it.
@@ -1109,32 +1044,41 @@
 
 (defn- add-join-filter-expr!
   [{{:keys [join-filter-expressions join-filter-join-bindings new-bindings env]} :beta-node
-    :keys [node-expr-lookup id condition node-type msg]}]
+    :keys [node-expr-lookup id condition node-type msg compile-expr-opts]}]
   (add-extracted-expr! {:node-expr-lookup node-expr-lookup
                         :id id
                         :expr-node-type :join-filter-expr
-                        :s-expr (compile-join-filter id
-                                                     node-type
-                                                     join-filter-expressions
-                                                     join-filter-join-bindings
-                                                     new-bindings
-                                                     env)
+                        :s-expr (expr/compile-join-filter
+                                 {:type (:type join-filter-expressions)
+                                  :node-id id
+                                  :node-type node-type
+                                  :destructured-fact (first (:args join-filter-expressions))
+                                  :constraints (:constraints join-filter-expressions)
+                                  :ancestor-bindings join-filter-join-bindings
+                                  :element-bindings new-bindings
+                                  :env env}
+                                 compile-expr-opts)
                         :compilation-ctx {:compile-ctx {:condition condition
                                                         :join-filter-expressions join-filter-expressions
                                                         :env env
                                                         :msg msg}}}))
 
 (defn- extract-exprs-from-alpha-node!
-  [node-expr-lookup alpha-node]
+  [{:keys [node-expr-lookup alpha-node compile-expr-opts]}]
   (let [{:keys [id condition env]} alpha-node
         {:keys [type constraints fact-binding args]} condition
         cmeta (meta condition)]
     (add-extracted-expr! {:node-expr-lookup node-expr-lookup
                           :id id
                           :expr-node-type :alpha-expr
-                          :s-expr (with-meta (compile-condition
-                                              type id (first args) constraints
-                                              fact-binding env)
+                          :s-expr (with-meta (expr/compile-condition
+                                              {:type type
+                                               :node-id id
+                                               :destructured-fact (first args)
+                                               :constraints constraints
+                                               :result-binding fact-binding
+                                               :env env}
+                                              compile-expr-opts)
                                     ;; Remove all metadata but file and line number
                                     ;; to protect from evaluating unsafe metadata
                                     ;; See PR 243 for more detailed discussion
@@ -1145,12 +1089,18 @@
                                                           :msg "compiling alpha node"}}})))
 
 (defn- extract-exprs-from-production-node!
-  [node-expr-lookup id {:keys [production bindings] :as _production-node}]
-  (let [{:keys [rhs env] p-ns-name :ns-name} production]
+  [{:keys [node-expr-lookup id production-node compile-expr-opts]}]
+  (let [{:keys [production bindings]} production-node
+        {:keys [rhs env] p-ns-name :ns-name} production]
     (add-extracted-expr! {:node-expr-lookup node-expr-lookup
                           :id id
                           :expr-node-type :action-expr
-                          :s-expr (with-meta (compile-action id bindings rhs env)
+                          :s-expr (with-meta (expr/compile-action
+                                              {:action-name (mk-node-fn-name "ProductionNode" id "AE")
+                                               :binding-keys bindings
+                                               :rhs rhs
+                                               :env env}
+                                              compile-expr-opts)
                                     (meta rhs))
                           ;; ProductionNode expressions can be arbitrary code, therefore we need the
                           ;; ns where the production was defined so that we can compile the expression
@@ -1161,7 +1111,7 @@
                                                           :msg "compiling production node"}}})))
 
 (defn- extract-exprs-from-beta-node!
-  [{:keys [node-expr-lookup id beta-node is-root]}]
+  [{:keys [node-expr-lookup id beta-node is-root compile-expr-opts]}]
   (let [{:keys [condition node-type join-filter-expressions accumulator env]} beta-node
         condition (if (symbol? condition)
                     (clojure.lang.RT/classForName ^String (name condition))
@@ -1185,19 +1135,24 @@
                                       :beta-node beta-node
                                       :condition condition
                                       :node-type "ExpressionJoinNode"
-                                      :msg "compiling expression join node"}))
+                                      :msg "compiling expression join node"
+                                      :compile-expr-opts compile-expr-opts}))
       :negation (if join-filter-expressions
                   (add-join-filter-expr! {:node-expr-lookup node-expr-lookup
                                           :id id
                                           :beta-node beta-node
                                           :condition condition
                                           :node-type "NegationWithJoinFilterNode"
-                                          :msg "compiling negation with join filter node"})
+                                          :msg "compiling negation with join filter node"
+                                          :compile-expr-opts compile-expr-opts})
                   node-expr-lookup)
       :test (add-extracted-expr! {:node-expr-lookup node-expr-lookup
                                   :id id
                                   :expr-node-type :test-expr
-                                  :s-expr (compile-test id (:constraints condition) env)
+                                  :s-expr (expr/compile-test {:node-id id
+                                                              :constraints (:constraints condition)
+                                                              :env env}
+                                                             compile-expr-opts)
                                   :compilation-ctx {:compile-ctx {:condition condition
                                                                   :env env
                                                                   :msg "compiling test node"}}})
@@ -1205,12 +1160,14 @@
                      (add-extracted-expr! {:node-expr-lookup node-expr-lookup
                                            :id id
                                            :expr-node-type :accum-expr
-                                           :s-expr (compile-accum id
-                                                                  (if join-filter?
-                                                                    "AccumulateWithJoinFilterNode"
-                                                                    "AccumulateNode")
-                                                                  accumulator
-                                                                  env)
+                                           :s-expr (expr/compile-accum
+                                                    {:node-id id
+                                                     :node-type (if join-filter?
+                                                                  "AccumulateWithJoinFilterNode"
+                                                                  "AccumulateNode")
+                                                     :accum accumulator
+                                                     :env env}
+                                                    compile-expr-opts)
                                            :compilation-ctx {:compile-ctx {:condition condition
                                                                            :accumulator accumulator
                                                                            :env env
@@ -1221,7 +1178,8 @@
                                                :beta-node beta-node
                                                :condition condition
                                                :node-type "AccumulateWithJoinFilterNode"
-                                               :msg "compiling accumulate with join filter node"}))
+                                               :msg "compiling accumulate with join filter node"
+                                               :compile-expr-opts compile-expr-opts}))
                      node-expr-lookup)
       :query node-expr-lookup
 
@@ -1237,24 +1195,37 @@
 
    The compilation-ctx holds what evaluation may use: the compile context, and the file and ns when
    known. It is kept beside the expression, not on it, because it holds forms that would fail to
-   eval."
-  [{:keys [backward-edges id-to-production-node id-to-condition-node]} :- schema/BetaGraph
-   alpha-graph :- [schema/AlphaNode]]
-  (let [node-expr-lookup (hf/mut-map)]
+   eval.
 
-    (doseq [alpha-node alpha-graph]
-      (extract-exprs-from-alpha-node! node-expr-lookup alpha-node))
+   `compile-expr-opts`, from `->compile-expr-opts`, decides how the expressions are generated,
+   see `expr/compile-condition`."
+  ([beta-graph :- schema/BetaGraph
+    alpha-graph :- [schema/AlphaNode]]
+   (extract-exprs beta-graph alpha-graph (->compile-expr-opts {})))
+  ([{:keys [backward-edges id-to-production-node id-to-condition-node]} :- schema/BetaGraph
+    alpha-graph :- [schema/AlphaNode]
+    compile-expr-opts :- {sc/Keyword sc/Any}]
+   (let [node-expr-lookup (hf/mut-map)]
 
-    (doseq [[id production-node] id-to-production-node]
-      (extract-exprs-from-production-node! node-expr-lookup id production-node))
+     (doseq [alpha-node alpha-graph]
+       (extract-exprs-from-alpha-node! {:node-expr-lookup node-expr-lookup
+                                        :alpha-node alpha-node
+                                        :compile-expr-opts compile-expr-opts}))
 
-    (doseq [[id beta-node] id-to-condition-node]
-      (extract-exprs-from-beta-node! {:node-expr-lookup node-expr-lookup
-                                      :id id
-                                      :beta-node beta-node
-                                      :is-root (root-node? backward-edges id)}))
+     (doseq [[id production-node] id-to-production-node]
+       (extract-exprs-from-production-node! {:node-expr-lookup node-expr-lookup
+                                             :id id
+                                             :production-node production-node
+                                             :compile-expr-opts compile-expr-opts}))
 
-    (persistent! node-expr-lookup)))
+     (doseq [[id beta-node] id-to-condition-node]
+       (extract-exprs-from-beta-node! {:node-expr-lookup node-expr-lookup
+                                       :id id
+                                       :beta-node beta-node
+                                       :is-root (root-node? backward-edges id)
+                                       :compile-expr-opts compile-expr-opts}))
+
+     (persistent! node-expr-lookup))))
 
 (def forms-per-eval-default
   "The default max number of forms that will be evaluated together as a single batch.
@@ -1296,6 +1267,21 @@
      #'*file* (:file compilation-ctx *file*)}
     (try-eval expr)))
 
+(defn- wrap-node-fns
+  "Returns `node-fn-lookup`, a map of `[node-id expr-kind]` to `[node-fn compilation-ctx]`, with each
+   `node-fn` replaced by `(node-fn-wrapper {:node-id :expr-kind :compilation-ctx} node-fn)`, the fn
+   the node uses instead. `node-fn-wrapper` is the `:node-fn-wrapper` option of `mk-session`."
+  [node-fn-wrapper node-fn-lookup]
+  (into (hf/hash-map)
+        (map (fn wrap-node-fn [[[node-id expr-kind :as node-expr-key] [node-fn compilation-ctx]]]
+               [node-expr-key
+                [(node-fn-wrapper {:node-id node-id
+                                   :expr-kind expr-kind
+                                   :compilation-ctx compilation-ctx}
+                                  node-fn)
+                 compilation-ctx]]))
+        node-fn-lookup))
+
 (sc/defn compile-exprs :- schema/NodeFnLookup
   "Takes a map in the form produced by extract-exprs and evaluates the values(expressions) of the map in a batched manner.
    This allows the eval calls to be more effecient, rather than evaluating each expression on its own.
@@ -1308,17 +1294,24 @@
    false is neither looked up nor cached, and is eval'd on its own.
 
    The RHS expression of a production with an `:ns-name` is eval'd in that namespace, every other expression in a
-   namespace that refers only `clojure.core`."
+   namespace that refers only `clojure.core`.
+
+   With the `:node-fn-wrapper` option, each compiled fn is replaced by the fn that the wrapper returns for it, see
+   `wrap-node-fns`. The expression cache holds the fns before they are wrapped."
   [key->expr :- schema/NodeExprLookup
    options :- {sc/Keyword sc/Any}]
-  (eva/compile-exprs key->expr
-                     (into (select-keys options [:expr-sharing-key-fn :hash-expr-fn])
-                           {:read-only? (:read-only? options false)
-                            :read-only-expr read-only-expr
-                            :try-eval-fn try-eval-in-compilation-ctx
-                            :expr-cache (resolve-cache (:compiler-cache options) default-compiler-cache)
-                            :forms-per-eval (or (:forms-per-eval options)
-                                                forms-per-eval-default)})))
+  (let [{:keys [node-fn-wrapper]} options
+        read-only? (:read-only? options false)]
+    (cond->> (eva/compile-exprs key->expr
+                                (into (select-keys options [:expr-sharing-key-fn :hash-expr-fn])
+                                      {:read-only? read-only?
+                                       :read-only-expr read-only-expr
+                                       :try-eval-fn try-eval-in-compilation-ctx
+                                       :expr-cache (resolve-cache (:compiler-cache options) default-compiler-cache)
+                                       :forms-per-eval (or (:forms-per-eval options)
+                                                           forms-per-eval-default)}))
+      (and node-fn-wrapper (not read-only?))
+      (wrap-node-fns node-fn-wrapper))))
 
 (defn safe-get
   "A helper function for retrieving a given key from the provided map. If the key doesn't exist within the map this
@@ -1691,12 +1684,16 @@
                                :when (= ProductionNode (type node))]
                            node)
 
+        ;; A query is found by its name, and by the query itself. A query transformed by the
+        ;; production transform is found by the original too, see `transform-session-production`.
         query-nodes (->> (for [node beta-nodes
                                :when (= QueryNode (type node))
                                :let [query-map (:query node)
-                                     query-name (:name query-map)]]
+                                     query-name (:name query-map)
+                                     original-query (-> query-map meta ::original)]]
                            (cond-> [[query-map node]]
-                             query-name (conj [query-name node])))
+                             query-name (conj [query-name node])
+                             original-query (conj [original-query node])))
                          (into (hf/hash-map) cat))
         alpha-map (hf/mut-map)]
     ;; Merge the alpha nodes into a multi-map of type to its alpha nodes. Each type's alpha nodes are
@@ -1770,7 +1767,9 @@
 
         ;; Extract the expressions from the graphs and evaluate them in a batch manner.
         ;; This is a performance optimization, see Issue 381 for more information.
-        exprs (compile-exprs (extract-exprs beta-graph alpha-graph) options)
+        exprs (-> beta-graph
+                  (extract-exprs alpha-graph (->compile-expr-opts options))
+                  (compile-exprs options))
 
         ;; If we have made it to this point, it means that we have succeeded in compiling all expressions
         ;; thus we can free the :compile-ctx used for troubleshooting compilation failures.
@@ -1890,7 +1889,9 @@
          {:keys [productions
                  hierarchies]} (->> (mapcat load-source* sources)
                                     (group-by classify-load-type))
-         productions-loaded (add-production-load-data productions options)
+         productions-loaded (-> productions
+                                transform-session-productions
+                                (add-production-load-data options))
          productions-unique (hs/set productions-loaded)
          productions-sorted (with-meta
                               (into (sorted-set-by production-load-order-comp) productions-unique)

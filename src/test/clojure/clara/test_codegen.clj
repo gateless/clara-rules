@@ -1,24 +1,25 @@
 (ns clara.test-codegen
-  "The node expressions `com/compile-condition` and the other generators build with
-   `clara.rules.compiler.expr`: `fn*` and `let*` with keys looked up by keyword, and no map
-   destructuring but a condition's `:args`, which stay in a `let` of their own. Most tests build a
-   session from rules that use the env, `:args`, result bindings, a test, an accumulator, a join
-   filter and an RHS, then check both what the rules do and the forms."
+  "The node expressions that the generators of `clara.rules.compiler.expr`, e.g.
+   `expr/compile-condition`, build: `fn*` and `let*` with keys looked up by keyword, and no map
+   destructuring but a condition's `:args` of any shape other than `{:keys [...]}`, optionally with
+   `:as`, which stay in a `let` of their own. Most tests build a session from rules that use the
+   env, `:args`, result bindings, a test, an accumulator, a join filter and an RHS, then check both
+   what the rules do and the forms. Also the ways a caller changes what is compiled: the
+   `:unroll-fact-destructuring` and `:node-fn-wrapper` options of `com/mk-session`, and
+   `expr/set-global-production-transform-opts!`."
   (:require [clara.rules :as r]
             [clara.rules.accumulators :as acc]
             [clara.rules.compiler :as com]
             [clara.rules.compiler.expr :as expr]
+            [clara.rules.durability :as d]
             [clara.rules.dsl :as dsl]
+            [clara.rules.engine :as eng]
             [clojure.core.cache.wrapped :as cache]
-            [clojure.test :refer [deftest is testing]]))
+            [clojure.test :refer [deftest is testing]]
+            [clojure.walk :as walk]))
 
 (def ^:private out-query
   (dsl/parse-query [] [[?out <- :out]]))
-
-(def ^:private args-patterns
-  "The `:args` patterns of the rules of `->env-productions`, the only map destructuring a generated
-   form may hold."
-  #{'{:keys [v]} '{:keys [w]}})
 
 (defn- ->env-productions
   "A rule, and `out-query`. The rule's expressions capture the locals `limit` and `offset` as their
@@ -35,19 +36,24 @@
 
 (defn- build-session-recording-exprs
   "Builds a session of `productions` from an empty expression cache, recording every generated
-   expression the expression sharing key fn is given. Returns the session and the
-   `[expr-kind expr]` pairs recorded."
-  [productions]
-  (let [recorded (atom [])
-        session (com/mk-session [productions
-                                 :fact-type-fn :type
-                                 :cache false
-                                 :compiler-cache (cache/basic-cache-factory {})
-                                 :expr-sharing-key-fn (fn record-expr [{:keys [expr-kind expr ns-name]}]
-                                                        (swap! recorded conj [expr-kind expr])
-                                                        [expr-kind expr ns-name])])]
-    {:session session
-     :exprs @recorded}))
+   expression the expression sharing key fn is given, which is every one but a precompiled RHS.
+   `options` are more options of `com/mk-session`. Returns the session and the `[expr-kind expr]`
+   pairs recorded."
+  ([productions]
+   (build-session-recording-exprs productions {}))
+  ([productions options]
+   (let [recorded (atom [])
+         session (com/mk-session (into [productions
+                                        :fact-type-fn :type
+                                        :cache false
+                                        :compiler-cache (cache/basic-cache-factory {})
+                                        :expr-sharing-key-fn (fn record-expr [{:keys [expr-kind expr ns-name]}]
+                                                               (swap! recorded conj [expr-kind expr])
+                                                               [expr-kind expr ns-name])]
+                                       cat
+                                       options))]
+     {:session session
+      :exprs @recorded})))
 
 (defn- get-subforms
   "Every seq within `form`, `form` included."
@@ -59,15 +65,6 @@
   [form]
   (filter #(and (map? %) (contains? % :keys))
           (tree-seq coll? seq form)))
-
-(defn- args-let?
-  "True when `form` is the `let` of a condition's `:args`: one pattern of `args-patterns`, bound to
-   the fact."
-  [form]
-  (let [[_ bindings] form]
-    (and (= 2 (count bindings))
-         (contains? args-patterns (first bindings))
-         (= '?__fact__ (second bindings)))))
 
 (defn- get-rule-rhs-exprs
   "The `:action-expr` forms of `exprs` with a body. `out-query`'s production node has a nil one."
@@ -120,10 +117,10 @@
             "the fn's params are simple symbols")
         (is (not-any? #(= `fn (first %)) subforms)
             "no `clojure.core/fn`")
-        (is (every? args-let? (filter #(= `let (first %)) subforms))
-            "no `clojure.core/let` but the one of a condition's `:args`")
-        (is (every? args-patterns (get-destructuring-maps expr))
-            "no map destructuring but a condition's `:args`")
+        (is (not-any? #(= `let (first %)) subforms)
+            "no `clojure.core/let`, since every `:args` is `{:keys [...]}`")
+        (is (empty? (get-destructuring-maps expr))
+            "no map destructuring, since every `:args` is unrolled")
         (is (not-any? #(= `get (first %)) subforms)
             "keys are looked up by keyword, not `get`")))
     (testing "each kind that captures the env looks its keys up by keyword"
@@ -202,32 +199,205 @@
       (is (empty? positioned)
           (pr-str (mapv #(binding [*print-meta* true] (pr-str %)) positioned))))))
 
-(defn- record-generator-calls
-  "Calls `f` with each node expression generator var of `com` replaced by one that records its kind
-   in the returned set, then calls the original."
-  [f]
-  (let [called (atom #{})
-        ->recording-generator (fn [kind generator]
-                                (fn record-call [& args]
-                                  (swap! called conj kind)
-                                  (apply generator args)))]
-    (with-redefs [com/compile-condition (->recording-generator :condition com/compile-condition)
-                  com/compile-test (->recording-generator :test com/compile-test)
-                  com/compile-test-handler (->recording-generator :test-handler com/compile-test-handler)
-                  com/compile-action (->recording-generator :action com/compile-action)
-                  com/compile-action-handler (->recording-generator :action-handler com/compile-action-handler)
-                  com/compile-accum (->recording-generator :accum com/compile-accum)
-                  com/compile-join-filter (->recording-generator :join-filter com/compile-join-filter)]
-      (f))
-    @called))
+(def ^:private unrolled
+  "The `compile-expr-opts` that unroll fact destructuring."
+  {:unroll-fact-destructuring true})
 
-(deftest test-generators-are-called-by-their-compiler-vars
-  (testing "replacing a generator var's root changes the forms clara compiles, as callers rely on"
-    (is (= #{:condition :test :test-handler :action :action-handler :accum :join-filter}
-           (record-generator-calls #(build-session-recording-exprs (->env-productions 10 1))))))
-  (testing "`defrule` generates its RHS by the `compile-action-handler` var"
-    (is (= #{:action-handler}
-           (record-generator-calls #(macroexpand-1 '(clara.rules/defrule recorded-rule
-                                                      [:in/a [{:keys [v]}] (= ?v v)]
-                                                      =>
-                                                      (clara.rules/insert! {:type :out :v ?v}))))))))
+(deftest test-fact-destructuring-bindings
+  (is (= '[a (:a ?__fact__) b (:b ?__fact__)]
+         (expr/->fact-destructuring-bindings '{:keys [a b]} unrolled))
+      "each key is looked up on the fact by keyword")
+  (is (= '[f ?__fact__ a (:a ?__fact__)]
+         (expr/->fact-destructuring-bindings '{:keys [a] :as f} unrolled))
+      "the `:as` local is bound first")
+  (is (= '[type (:fact/type ?__fact__)]
+         (expr/->fact-destructuring-bindings '{:keys [fact/type]} unrolled))
+      "a namespaced key binds its name and looks up the namespaced keyword")
+  (is (= 'String
+         (-> (expr/->fact-destructuring-bindings '{:keys [^String s]} unrolled) first meta :tag)
+         (-> (expr/->fact-destructuring-bindings '{:keys [^String x/s]} unrolled) first meta :tag))
+      "a local keeps its type hint")
+  (testing "any other destructuring is bound as it is, for a `let` of its own"
+    (doseq [destructured-fact '[f
+                                [a b]
+                                {v :v}
+                                {:keys [v] :or {v 0}}
+                                {:keys [v] :strs [w]}
+                                {:keys [:v]}
+                                {:keys [v] :as [a]}]]
+      (is (= [destructured-fact '?__fact__]
+             (expr/->fact-destructuring-bindings destructured-fact unrolled))
+          (pr-str destructured-fact))))
+  (is (= '[{:keys [a] :as f} ?__fact__]
+         (expr/->fact-destructuring-bindings '{:keys [a] :as f} {:unroll-fact-destructuring false}))
+      "nothing is unrolled when `:unroll-fact-destructuring` is false"))
+
+(deftest test-keys-only-args-are-unrolled
+  (let [rule (dsl/parse-rule [[:in/a [{:keys [v fact/kind] :as a}] (= ?v v) (= ?kind kind) (= ?a a)]
+                              [:in/b [{:keys [w ^String label]}] (= ?w w) (> ?w ?v) (= ?label (.toUpperCase label))]]
+                             (r/insert! {:type :out :v ?v :w ?w :kind ?kind :label ?label :a-type (:type ?a)}))
+        {:keys [session exprs]} (build-session-recording-exprs [rule out-query])
+        subforms (mapcat (comp get-subforms second) exprs)]
+    (is (= #{{:type :out :v 1 :w 2 :kind :k :label "X" :a-type :in/a}}
+           (fire-out-query session
+                           {:type :in/a :v 1 :fact/kind :k}
+                           {:type :in/b :w 2 :label "x"}
+                           ;; Fails the join filter.
+                           {:type :in/b :w 0 :label "y"}))
+        "keys, a namespaced key, `:as` and a hinted key bind as `{:keys [...]}` destructuring did")
+    (is (not-any? #(= `let (first %)) subforms)
+        "no `clojure.core/let`")
+    (is (empty? (mapcat get-destructuring-maps (map second exprs)))
+        "no map destructuring")
+    (is (some #{'(:fact/kind ?__fact__)} subforms)
+        "a namespaced key is looked up by its namespaced keyword")
+    (is (some #{'(:label ?__fact__)} subforms)
+        "the join filter looks its keys up too")))
+
+(deftest test-other-args-keep-a-let
+  (let [rule (dsl/parse-rule [[:in/a [{v :v}] (= ?v v)]
+                              [:in/b [{:keys [w] :or {w 5}}] (= ?w w) (> ?w ?v)]]
+                             (r/insert! {:type :out :v ?v :w ?w}))
+        {:keys [session exprs]} (build-session-recording-exprs [rule out-query])
+        lets (filter #(= `let (first %)) (mapcat (comp get-subforms second) exprs))]
+    (is (= #{{:type :out :v 1 :w 5}}
+           (fire-out-query session {:type :in/a :v 1} {:type :in/b}))
+        "the destructuring still binds, `:or` default included")
+    (is (= '#{{v :v} {:keys [w] :or {w 5}}}
+           (into #{} (map (comp first second)) lets))
+        "each pattern stays in a `clojure.core/let` of its own")))
+
+(deftest test-unroll-fact-destructuring-false
+  (let [rule (dsl/parse-rule [[:in/a [{:keys [v]}] (= ?v v)]
+                              [:in/b [{:keys [w]}] (= ?w w) (> ?w ?v)]]
+                             (r/insert! {:type :out :v ?v :w ?w}))
+        {:keys [session exprs]} (build-session-recording-exprs [rule out-query]
+                                                               {:unroll-fact-destructuring false})
+        lets (filter #(= `let (first %)) (mapcat (comp get-subforms second) exprs))]
+    (is (= #{{:type :out :v 1 :w 2}}
+           (fire-out-query session {:type :in/a :v 1} {:type :in/b :w 2} {:type :in/b :w 0})))
+    (is (= '#{{:keys [v]} {:keys [w]}}
+           (into #{} (map (comp first second)) lets))
+        "each `:args` stays in a `clojure.core/let`, the alpha nodes' and the join filter's")))
+
+(defn- replace-before-marker
+  "Returns `form` with each `:before` replaced by `:after`, or `form` itself when it holds none."
+  [form]
+  (if (some #{:before} (tree-seq coll? seq form))
+    (walk/postwalk-replace {:before :after} form)
+    form))
+
+(defn- replace-before-marker-transform
+  "A production transform fn, see `expr/set-global-production-transform-opts!`, that replaces
+   `:before` with `:after` in a production's `:lhs` and `:rhs`. Idempotent, and returns `production`
+   itself when it holds no `:before`."
+  [{:keys [lhs rhs] :as production}]
+  (let [transformed-lhs (replace-before-marker lhs)
+        transformed-rhs (some-> rhs replace-before-marker)]
+    (if (and (identical? lhs transformed-lhs)
+             (identical? rhs transformed-rhs))
+      production
+      (cond-> (assoc production :lhs transformed-lhs)
+        rhs (assoc :rhs transformed-rhs)))))
+
+(defn- call-with-production-transform
+  "Calls `f` with `transform-fn` set as the global production transform fn, and clears it after."
+  [transform-fn f]
+  (expr/set-global-production-transform-opts! {:transform-fn transform-fn})
+  (try
+    (f)
+    (finally
+      (expr/set-global-production-transform-opts! nil))))
+
+(defn- eval-marker-rule
+  "Defines the rule `marker-rule` in this namespace by `r/defrule`, and returns its production."
+  []
+  (binding [*ns* (the-ns 'clara.test-codegen)]
+    (eval '(clara.rules/defrule marker-rule
+             [:in/a [{:keys [v]}] (= ?v v)]
+             =>
+             (clara.rules/insert! {:type :out :v ?v :marker :before}))))
+  ((ns-resolve 'clara.test-codegen 'marker-rule)))
+
+(deftest test-production-transform
+  (try
+    (testing "`defrule` defines the transformed rule, with its RHS precompiled from it"
+      (let [rule (call-with-production-transform replace-before-marker-transform eval-marker-rule)
+            {:keys [session exprs]} (build-session-recording-exprs [rule out-query])]
+        (is (= '(do (clara.rules/insert! {:type :out :v ?v :marker :after})) (:rhs rule)))
+        (is (some? (:handler rule)))
+        (is (empty? (get-rule-rhs-exprs exprs))
+            "the precompiled RHS is used")
+        (is (= #{{:type :out :v 1 :marker :after}}
+               (fire-out-query session {:type :in/a :v 1})))
+        (testing "and `mk-session` transforms it again to the same rule, keeping the handler"
+          (let [{:keys [session exprs]} (call-with-production-transform
+                                         replace-before-marker-transform
+                                         #(build-session-recording-exprs [rule out-query]))]
+            (is (empty? (get-rule-rhs-exprs exprs)))
+            (is (= #{{:type :out :v 1 :marker :after}}
+                   (fire-out-query session {:type :in/a :v 1})))))))
+    (testing "`mk-session` transforms a rule defined before the transform was set"
+      (let [rule (eval-marker-rule)
+            {:keys [session exprs]} (call-with-production-transform
+                                     replace-before-marker-transform
+                                     #(build-session-recording-exprs [rule out-query]))]
+        (is (some? (:handler rule)))
+        (is (= 1 (count (get-rule-rhs-exprs exprs)))
+            "the handler is dropped, so the RHS is compiled from the transformed form")
+        (is (= #{{:type :out :v 1 :marker :after}}
+               (fire-out-query session {:type :in/a :v 1})))))
+    (finally
+      (ns-unmap 'clara.test-codegen 'marker-rule))))
+
+(deftest test-production-transform-of-a-query
+  (let [query (dsl/parse-query [] [[?out <- :out (= :before (:marker this))]])
+        rule (dsl/parse-rule [[:in/a [{:keys [v]}] (= ?v v)]]
+                             (r/insert! {:type :out :v ?v :marker :after}))
+        session (call-with-production-transform
+                 replace-before-marker-transform
+                 #(com/mk-session [[rule query] :fact-type-fn :type :cache false]))
+        results (-> session
+                    (r/insert {:type :in/a :v 1})
+                    r/fire-rules
+                    (r/query query))]
+    (is (= [{:type :out :v 1 :marker :after}]
+           (mapv :?out results))
+        "the transformed query is found by the original")))
+
+(defn- ->counting-node-fn-wrapper
+  "Returns a `:node-fn-wrapper` that records the args of each of its calls in `wrapped`, and wraps
+   each node fn to count its calls by expr kind in `called`."
+  [wrapped called]
+  (fn wrap-node-fn [{:keys [expr-kind] :as wrapper-args} node-fn]
+    (swap! wrapped conj wrapper-args)
+    (fn counted-node-fn [& args]
+      (swap! called update expr-kind (fnil inc 0))
+      (apply node-fn args))))
+
+(deftest test-node-fn-wrapper
+  (let [wrapped (atom [])
+        called (atom {})
+        node-fn-wrapper (->counting-node-fn-wrapper wrapped called)
+        {:keys [session]} (build-session-recording-exprs (->env-productions 10 1)
+                                                         {:node-fn-wrapper node-fn-wrapper})
+        all-expr-kinds #{:alpha-expr :test-expr :join-filter-expr :accum-expr :action-expr}]
+    (is (= all-expr-kinds (into #{} (map :expr-kind) @wrapped))
+        "every node fn is wrapped")
+    (is (every? (comp int? :node-id) @wrapped))
+    (is (every? (comp :compile-ctx :compilation-ctx) @wrapped)
+        "the wrapper sees the compile-ctx at build")
+    (is (= #{{:type :out :v 3 :w 5 :n 1 :offset 1}}
+           (fire-out-query session {:type :in/a :v 3} {:type :in/b :w 5} {:type :in/c :w 2})))
+    (is (= all-expr-kinds (set (keys @called)))
+        "the session calls the wrapped fns")
+    (testing "a restored rulebase's node fns are wrapped too, the stored expressions in hand"
+      (let [restored-wrapped (atom [])
+            expr-lookup (-> session eng/components :rulebase :node-expr-fn-lookup (update-vals second))]
+        (d/reconstruct-node-expr-fn-lookup expr-lookup
+                                           {:node-fn-wrapper (->counting-node-fn-wrapper restored-wrapped (atom {}))
+                                            :compiler-cache false})
+        (is (= (count @wrapped) (count @restored-wrapped)))
+        (is (every? (fn [{:keys [expr-kind compilation-ctx]}]
+                      (seq? (get compilation-ctx expr-kind)))
+                    @restored-wrapped))))))

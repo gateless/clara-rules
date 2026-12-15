@@ -3,6 +3,7 @@
   (:require [clara.rules.engine :as eng]
             [clara.rules.platform :as platform]
             [clara.rules.compiler :as com]
+            [clara.rules.compiler.expr :as expr]
             [clara.rules.dsl :as dsl]))
 
 (defn insert
@@ -281,6 +282,22 @@
   :default-rule-props {:cache true} enables activation caching (see the :cache prop) for all rules
   by default. This option also applies to defsession, which delegates to the same session creation.
 
+  * :unroll-fact-destructuring - When true, a condition's fact destructuring of only {:keys [...]},
+  optionally with :as, is compiled to keyword lookups on the fact, with no let to macroexpand, which
+  compiles faster. It assumes the fact is a map: a fact that is a seq is not converted to a map, as
+  Clojure's map destructuring would. When false, every fact destructuring is compiled through
+  clojure.core/let as in earlier versions. Defaults to true. It changes only how expressions are
+  built, so a restored session is as it was built.
+
+  * :node-fn-wrapper - optional, a function called as (node-fn-wrapper wrapper-args node-fn) for each
+  compiled node fn, which returns the fn the node uses instead, e.g. to instrument the nodes.
+  wrapper-args is a map of :node-id, :expr-kind (eg. :alpha-expr or :action-expr), and
+  :compilation-ctx, which holds the generated form under the :expr-kind key, and, when the session
+  is built from rules, the :compile-ctx of the node's condition or production. The expression cache
+  (see :compiler-cache) holds the fns before they are wrapped, and the wrapped fns are not
+  serialized: pass the option to clara.rules.durability deserialization too, to wrap the fns of a
+  restored session.
+
   This is not supported in ClojureScript, since it requires eval to dynamically build a session.
   ClojureScript users must use pre-defined rule sessions using defsession."
   [& args]
@@ -306,6 +323,36 @@
   [name & sources-and-options]
   `(def ~name (com/mk-session ~(vec sources-and-options))))
 
+(defn- transform-rule-definition
+  "Returns `[rule rule-action]`, the rule `defrule` defines as code and as data, with the `:lhs` and
+   `:rhs` of `rule-action` transformed by the global production transform, see
+   `expr/set-global-production-transform-opts!`. Returns them as given when it changes neither."
+  [rule rule-action]
+  (let [{:keys [lhs rhs]} (expr/transform-production (cond-> rule-action
+                                                       (contains? rule :props)
+                                                       (assoc :props (:props rule))))]
+    (if (and (identical? lhs (:lhs rule-action))
+             (identical? rhs (:rhs rule-action)))
+      [rule rule-action]
+      [(assoc rule
+              :lhs (list 'quote lhs)
+              :rhs (list 'quote rhs))
+       (assoc rule-action
+              :lhs lhs
+              :rhs rhs)])))
+
+(defn- transform-query-definition
+  "Returns `query`, the query `defquery` defines as code, with its `:lhs` transformed by the
+   global production transform, see `expr/set-global-production-transform-opts!`. Returns it as
+   given when that changes nothing."
+  [query]
+  (let [;; The LHS is code, `(quote lhs)`.
+        lhs (second (:lhs query))
+        transformed-lhs (:lhs (expr/transform-production (assoc query :lhs lhs)))]
+    (if (identical? lhs transformed-lhs)
+      query
+      (assoc query :lhs (list 'quote transformed-lhs)))))
+
 (defmacro defrule
   "Defines a rule and stores it in the given var. For instance, a simple rule would look like this:
 
@@ -323,13 +370,16 @@
   [rule-name & body]
   (let [doc (if (string? (first body)) (first body) nil)
         ns-props (dsl/get-ns-props *ns*)
-        rule (dsl/build-rule rule-name body &env (meta &form) ns-props) ;;; Full rule LHS + RHS
-        rule-action (dsl/build-rule-action rule-name body &env (meta &form)) ;;; Only the RHS
+        [rule rule-action] (transform-rule-definition
+                            (dsl/build-rule rule-name body &env (meta &form) ns-props) ;;; Full rule LHS + RHS
+                            (dsl/build-rule-action rule-name body &env (meta &form))) ;;; Only the RHS
         rule-node (com/build-rule-node rule-action) ;;; The Node of the RHS
         {:keys [bindings production]} rule-node
-        rule-handler (com/compile-action-handler rule-name bindings
-                                                 (:rhs production)
-                                                 &env)
+        rule-handler (expr/compile-action {:action-name rule-name
+                                           :binding-keys bindings
+                                           :rhs (:rhs production)
+                                           :env &env}
+                                          (com/->compile-expr-opts {}))
         [rule-args & rule-body] (drop 2 rule-handler)
         name-with-meta (vary-meta rule-name assoc :rule true :doc doc)
         handler-name (symbol (name (ns-name *ns*)) (name rule-name))] ;;; The compiled RHS
@@ -354,7 +404,7 @@
   [name & body]
   (let [doc (if (string? (first body)) (first body) nil)]
     `(def ~(vary-meta name assoc :query true :doc doc)
-       ~(dsl/build-query name body &env (meta &form)))))
+       ~(transform-query-definition (dsl/build-query name body &env (meta &form))))))
 
 (defmacro defhierarchy
   "Defines a hierarchy and stores it in the given var. For instance, a simple hierarchy that adds

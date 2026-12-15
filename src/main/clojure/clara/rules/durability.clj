@@ -616,6 +616,9 @@
    * :expr-sharing-key-fn - as documented at clara.rules/mk-session. With it, the :cache-key that each compilation
      context of a rulebase compiled without the option holds is dropped.
 
+   * :node-fn-wrapper - as documented at clara.rules/mk-session. Wrapped node fns are not serialized, so this
+     wraps the node fns of the restored rulebase. It is not called for a :read-only? or :query-only? session.
+
    Options for the rulebase semantics that are documented at clara.rules/mk-session include:
 
    * :fact-type-fn

@@ -1,12 +1,4 @@
-(ns ^{:clj-kondo/config '{:linters {:discouraged-var
-                                    ;; The generators use these implementations. Calls of the
-                                    ;; generator implementations stay errors here too.
-                                    {clara.rules.compiler.expr/effective-type* {:level :off}
-                                     clara.rules.compiler.expr/get-fields* {:level :off}
-                                     clara.rules.compiler.expr/variables-as-keywords* {:level :off}
-                                     clara.rules.compiler.expr/field-name->accessors-used* {:level :off}
-                                     clara.rules.compiler.expr/mk-node-fn-name* {:level :off}}}}}
- clara.rules.compiler.expr
+(ns clara.rules.compiler.expr
   "Rule expressions as data: the ?variables they bind and use, strict equivalence for node sharing,
    and the node expression forms the compiler generates from them.
 
@@ -240,10 +232,51 @@
           (->keyword-lookup-bindings '?__token-bindings__ binding-keys))
     []))
 
+(defn- keys-only-destructuring?
+  "Returns true when `destructured-fact`, a condition's fact destructuring, is a map of `:keys`, a
+   vector of symbols, and optionally `:as`, a simple symbol, and nothing else."
+  [destructured-fact]
+  (and (map? destructured-fact)
+       (vector? (:keys destructured-fact))
+       (every? #{:keys :as} (keys destructured-fact))
+       (every? symbol? (:keys destructured-fact))
+       (or (not (contains? destructured-fact :as))
+           (simple-symbol? (:as destructured-fact)))))
+
+(defn ^:internal ->fact-destructuring-bindings
+  "Returns `let*` bindings, a flat vector, that bind a condition's fact destructuring,
+   `destructured-fact`, to the fact `?__fact__`.
+
+   A map of only `:keys`, a vector of symbols, and optionally `:as` binds the `:as` local to the
+   fact, then each key's local to its value looked up by keyword, as `clojure.core/destructure`
+   binds them, but with no `let` to macroexpand. A key `ns/k` binds the local `k` to
+   `(:ns/k ?__fact__)`, and each local keeps its metadata, such as a type hint. Destructuring a fact
+   assumes it is a map: unlike `clojure.core/destructure`, a fact that is a seq is not converted to
+   a map.
+
+   Any other `destructured-fact`, or any at all when the `:unroll-fact-destructuring` of
+   `compile-expr-opts` is false, is bound as it is, so it gets a `clojure.core/let` of its own, see
+   `->nested-let-forms`. `compile-expr-opts` is described at `compile-condition`."
+  [destructured-fact {:keys [unroll-fact-destructuring] :as _compile-expr-opts}]
+  (if (and unroll-fact-destructuring
+           (keys-only-destructuring? destructured-fact))
+    (let [{ks :keys as-sym :as} destructured-fact]
+      ;; The `:as` local first, so a key's local of the same name shadows it, as in
+      ;; `clojure.core/destructure`.
+      (into (if as-sym [as-sym '?__fact__] [])
+            (mapcat (fn [k]
+                      [(if (simple-symbol? k)
+                         k
+                         (with-meta (symbol (name k)) (meta k)))
+                       (list (keyword (namespace k) (name k)) '?__fact__)]))
+            ks))
+    [destructured-fact '?__fact__]))
+
 (defn ^:internal ->nested-let-forms
   "Returns `body` inside nested lets that bind `bindings`, a flat vector of targets and inits, in
    order. Each run of pairs whose targets are simple symbols becomes one `let*`. Any other target,
-   such as a condition's `:args` destructuring, keeps a `clojure.core/let` of its own. Returns `body`
+   such as a condition's `:args` destructuring that `->fact-destructuring-bindings` does not
+   unroll, keeps a `clojure.core/let` of its own. Returns `body`
    alone when there are no bindings."
   [bindings body]
   (let [simple-target? (comp simple-symbol? first)]
@@ -481,39 +514,60 @@
                      :node-id node-id
                      :fn-type fn-type}))))
 
-(defn ^:internal compile-condition*
-  "Returns the form of an alpha node's condition fn, of the fact and the env."
-  [type node-id destructured-fact constraints result-binding env]
-  (let [;; Get a map of fieldnames to access function symbols.
-        accessors (field-name->accessors-used* type constraints)
-        ;; The assignments should use the argument destructuring if provided, or default to accessors otherwise.
-        assignments (if destructured-fact
-                      ;; Simply destructure the fact if arguments are provided.
-                      [destructured-fact '?__fact__]
-                      ;; No argument provided, so use our default destructuring logic.
-                      (concat '(this ?__fact__)
-                              (mapcat (fn [[name accessor]]
-                                        [name (list accessor '?__fact__)])
-                                      accessors)))
+(defn- ->fact-assignments
+  "Returns the `let*` bindings, a flat vector, that bind a condition's fact `?__fact__` for its
+   `constraints`: by `destructured-fact`, the condition's first `:args`, when given, see
+   `->fact-destructuring-bindings`. Else `this` is bound to the fact, and each field of the fact
+   type `type` that the constraints use to its value by the field's name."
+  [{:keys [type destructured-fact constraints]} compile-expr-opts]
+  (if destructured-fact
+    (->fact-destructuring-bindings destructured-fact compile-expr-opts)
+    (into '[this ?__fact__]
+          (mapcat (fn [[field-name accessor]]
+                    [field-name (list accessor '?__fact__)]))
+          (field-name->accessors-used* type constraints))))
 
+(defn ^:internal compile-condition
+  "Returns the form of an alpha node's condition fn, of the fact and the env. The fn returns the
+   bindings that `constraints` make, with the fact under `result-binding` when given, or nil when
+   the fact fails a constraint.
+
+   * `:type` - the condition's fact type.
+   * `:node-id` - the alpha node's id.
+   * `:destructured-fact` - the condition's first `:args`, optional, see `->fact-assignments`.
+   * `:constraints` - the condition's constraints.
+   * `:result-binding` - the variable the condition binds the fact to, optional.
+   * `:env` - the production's env, whose keys are bound by name.
+
+   `compile-expr-opts`, which every generator takes, is the map of options that decide how forms are
+   generated, rather than what they compute:
+
+   * `:unroll-fact-destructuring` - see `->fact-destructuring-bindings`."
+  [{:keys [type node-id constraints result-binding env] :as condition-args}
+   compile-expr-opts]
+  (let [fact-assignments (->fact-assignments condition-args compile-expr-opts)
         ;; Initial bindings used in the return of the compiled condition expresion.
-        initial-bindings (if result-binding {result-binding '?__fact__}  {})
-
-        ;; Hardcoding the node-type and fn-type as we would only ever expect 'compile-condition*' to be used for this scenario
+        initial-bindings (if result-binding {result-binding '?__fact__} {})
         fn-name (mk-node-fn-name* "AlphaNode" node-id "AE")]
     `(fn* ~fn-name [~(add-meta '?__fact__ type)
                     ~'?__env__]
           ~(->nested-let-forms (-> (->keyword-lookup-bindings '?__env__ (keys env))
-                                   (into assignments)
+                                   (into fact-assignments)
                                    (conj '?__bindings__ initial-bindings))
                                (compile-constraints constraints)))))
 
-(defn ^:internal compile-test-handler*
-  "Returns the form of a test node's fn, of a token and the env."
-  [node-id constraints env]
-  (let [binding-keys (variables-as-keywords* constraints)
+(defn ^:internal compile-test
+  "Returns the form of a test node's fn, of a token and the env. The fn returns whether every one of
+   `constraints` holds, with the token's bindings that they use and the env's keys bound by name. A
+   binding shadows an env key of the same name.
 
-        ;; Hardcoding the node-type and fn-type as we would only ever expect 'compile-test' to be used for this scenario
+   * `:node-id` - the test node's id.
+   * `:constraints` - the test condition's constraints.
+   * `:env` - the production's env.
+
+   `compile-expr-opts` is described at `compile-condition`."
+  [{:keys [node-id constraints env]} _compile-expr-opts]
+  (let [binding-keys (variables-as-keywords* constraints)
         fn-name (mk-node-fn-name* "TestNode" node-id "TE")]
     ;; exceedingly unlikely that we'd have a test node without bound variables to be tested,
     ;; however since the contract is that of arbitrary clojure there is nothing preventing users
@@ -525,9 +579,21 @@
                                      (->token-binding-lookups binding-keys))
                                `(and ~@constraints)))))
 
-(defn ^:internal compile-action-handler*
-  "Returns the form of an RHS fn named `action-name`, of a token and the env."
-  [action-name binding-keys rhs env]
+(defn ^:internal compile-action
+  "Returns the form of an RHS fn, `(fn* action-name [?__token__ ?__env__] body)`. The body runs
+   `rhs` with the token's bindings in `binding-keys` that `rhs` uses, and the env's keys, bound by
+   name. An env key shadows a binding of the same name.
+
+   `clara.rules/defrule` splices the params and body into an arity of the rule's var, so that shape
+   is relied on.
+
+   * `:action-name` - the fn's name.
+   * `:binding-keys` - the variables, as keywords, that the production's LHS binds.
+   * `:rhs` - the production's RHS form.
+   * `:env` - the production's env.
+
+   `compile-expr-opts` is described at `compile-condition`."
+  [{:keys [action-name binding-keys rhs env]} _compile-expr-opts]
   (let [;; Avoid creating let bindings in the compile code that aren't actually used in the body.
         ;; The bindings only exist in the scope of the RHS body, not in any code called by it,
         ;; so this scanning strategy will detect all possible uses of binding variables in the RHS.
@@ -542,43 +608,49 @@
     ;; similarly we will not bind anything in this event, and thus the let block would be superfluous.
     ;; The token's bindings are bound before the env, so an env key shadows a binding of its name, as
     ;; when both were destructured in the fn's params in that order.
-    ;; `clara.rules/defrule` splices this fn's params and body into an arity of its own, so the shape
-    ;; `(fn* name [params] body)` is relied on.
     `(fn* ~action-name [~'?__token__ ~'?__env__]
           ~(->nested-let-forms (into (->token-binding-lookups token-binding-keys)
                                      (->keyword-lookup-bindings '?__env__ (keys env)))
                                rhs))))
 
-(defn ^:internal compile-accum*
-  "Returns the form of an accumulator node's accumulator fn, of the env."
-  [node-id node-type accum env]
+(defn ^:internal compile-accum
+  "Returns the form of the fn that builds an accumulator node's accumulator. The fn takes the env
+   and returns the value of the `accum` expression, with the env's keys bound by name.
+
+   * `:node-id` - the accumulator node's id.
+   * `:node-type` - the node's type, a key of `eng/node-type->abbreviated-type`.
+   * `:accum` - the accumulator expression.
+   * `:env` - the production's env.
+
+   `compile-expr-opts` is described at `compile-condition`."
+  [{:keys [node-id node-type accum env]} _compile-expr-opts]
   (let [;; AccE will stand for AccumExpr
         fn-name (mk-node-fn-name* node-type node-id "AccE")]
     `(fn* ~fn-name [~'?__env__]
           ~(->nested-let-forms (->keyword-lookup-bindings '?__env__ (keys env))
                                accum))))
 
-(defn ^:internal compile-join-filter*
-  "Returns the form of a join filter fn, a predicate of a token, a fact, the fact's element bindings
-   and the env."
-  [node-id
-   node-type
-   {:keys [type constraints args] :as _unification-condition}
-   ancestor-bindings
-   element-bindings
-   env]
-  (let [accessors (field-name->accessors-used* type constraints)
+(defn ^:internal compile-join-filter
+  "Returns the form of a join filter fn, a predicate that is truthy when a fact unifies with a token.
+   The fn takes a token from the parent node, the fact, a map of bindings from the fact, typically
+   computed on the alpha side, and the env.
 
-        destructured-fact (first args)
+   * `:type` - the joined condition's fact type.
+   * `:node-id` - the node's id.
+   * `:node-type` - the node's type, a key of `eng/node-type->abbreviated-type`.
+   * `:destructured-fact` - the joined condition's first `:args`, optional, see
+     `->fact-assignments`.
+   * `:constraints` - the constraints that unify the fact with the token.
+   * `:ancestor-bindings` - the variables the token already binds, which the constraints only
+     check for equality.
+   * `:element-bindings` - the variables the fact's bindings hold.
+   * `:env` - the production's env.
 
-        fact-assignments (if destructured-fact
-                           ;; Simply destructure the fact if arguments are provided.
-                           [destructured-fact '?__fact__]
-                           ;; No argument provided, so use our default destructuring logic.
-                           (concat '(this ?__fact__)
-                                   (mapcat (fn [[name accessor]]
-                                             [name (list accessor '?__fact__)])
-                                           accessors)))
+   `compile-expr-opts` is described at `compile-condition`."
+  [{:keys [type node-id node-type constraints ancestor-bindings element-bindings env]
+    :as join-filter-args}
+   compile-expr-opts]
+  (let [fact-assignments (->fact-assignments join-filter-args compile-expr-opts)
 
         ;; Get the bindings used in the join filter expression that are pulled from
         ;; the token. This is simply the bindings in the constraints with the newly
@@ -603,3 +675,56 @@
                                    (into (->token-binding-lookups token-binding-keys))
                                    (conj '?__bindings__ {}))
                                (compile-constraints constraints equality-only-variables)))))
+
+(defonce ^:internal global-production-transform-opts
+  ;; The production transform opts, see `set-global-production-transform-opts!`. A `defonce`, so
+  ;; reloading this namespace keeps them.
+  (atom {}))
+
+(defn ^:internal set-global-production-transform-opts!
+  "Sets `production-transform-opts`, a map, as the global production transform opts, which apply to
+   every rule and query defined, and every session made, after they are set. nil clears them.
+   Returns nil.
+
+   * `:transform-fn` - optional, a fn that clara calls on each production, a rule or query, before
+     it compiles it, so a caller can rewrite the rules it compiles, e.g. a form in an RHS or a
+     condition's `:args`.
+
+   `:transform-fn` is called at two points:
+
+   * When `clara.rules/defrule` or `clara.rules/defquery` defines a production, before the RHS is
+     compiled into the rule's var. So the precompiled RHS, and a production serialized from the var,
+     hold what it returns. Of the returned production, only `:lhs` and `:rhs` are kept. At this point
+     the production's values are as written in the definition, e.g. the values of `:env` are the
+     symbols of the locals, not their values.
+   * When `clara.rules.compiler/mk-session` loads the productions, on every production, before
+     anything else is done with them. This covers productions that were defined before it was set,
+     or not by `defrule` and `defquery`, e.g. rules held as data.
+
+   Its contract:
+
+   * It takes a production, see `clara.rules.schema/Production`, and returns one.
+   * It is idempotent and deterministic, since a production defined by `defrule` is transformed
+     again by `mk-session`.
+   * It returns its argument itself, and the same `:lhs` and `:rhs` objects, when it changes
+     nothing. A production that `mk-session` gets back changed and with an RHS that is not
+     `identical?` to its RHS before has its `:handler` dropped, so its precompiled RHS is not used,
+     and the RHS is compiled from the returned form instead. A query that `mk-session` gets back
+     changed can still be found by the query given, see `clara.rules/query`."
+  [production-transform-opts]
+  (reset! global-production-transform-opts (or production-transform-opts {}))
+  nil)
+
+(defn ^:internal get-production-transform-fn
+  "Returns the `:transform-fn` of the global production transform opts, or nil, see
+   `set-global-production-transform-opts!`."
+  []
+  (:transform-fn @global-production-transform-opts))
+
+(defn ^:internal transform-production
+  "Returns `production` transformed by the `:transform-fn` of the global production transform opts,
+   see `set-global-production-transform-opts!`, or `production` itself when there is none."
+  [production]
+  (if-let [transform-fn (get-production-transform-fn)]
+    (transform-fn production)
+    production))

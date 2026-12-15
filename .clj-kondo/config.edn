@@ -1,21 +1,4 @@
 ;; clj-kondo config for linting this project only. It is outside the `:paths` of deps.edn, so it is
 ;; not in the jar; users of clara-rules import `clj-kondo/clj-kondo.exports/clara/rules` instead.
-;;
-;; Each `clara.rules.compiler.expr` function with a `*` suffix implements the public
-;; `clara.rules.compiler` var of the same name, and only that var may call it. Several of those vars
-;; are extension points whose roots callers replace, and a direct call would bypass a replacement.
 {:config-paths ["../clj-kondo/clj-kondo.exports/clara/rules"]
- :hooks {:analyze-call {schema.core/defrecord hooks.schema/analyze-defrecord}}
- :linters {:discouraged-var
-           {:level :error
-            clara.rules.compiler.expr/effective-type* {:message "Use clara.rules.compiler/effective-type."}
-            clara.rules.compiler.expr/get-fields* {:message "Use clara.rules.compiler/get-fields."}
-            clara.rules.compiler.expr/flatten-expression* {:message "Use clara.rules.compiler/flatten-expression."}
-            clara.rules.compiler.expr/variables-as-keywords* {:message "Use clara.rules.compiler/variables-as-keywords."}
-            clara.rules.compiler.expr/field-name->accessors-used* {:message "Use clara.rules.compiler/field-name->accessors-used."}
-            clara.rules.compiler.expr/mk-node-fn-name* {:message "Use clara.rules.compiler/mk-node-fn-name."}
-            clara.rules.compiler.expr/compile-condition* {:message "Use clara.rules.compiler/compile-condition, an extension point."}
-            clara.rules.compiler.expr/compile-test-handler* {:message "Use clara.rules.compiler/compile-test-handler, an extension point."}
-            clara.rules.compiler.expr/compile-action-handler* {:message "Use clara.rules.compiler/compile-action-handler, an extension point."}
-            clara.rules.compiler.expr/compile-accum* {:message "Use clara.rules.compiler/compile-accum, an extension point."}
-            clara.rules.compiler.expr/compile-join-filter* {:message "Use clara.rules.compiler/compile-join-filter, an extension point."}}}}
+ :hooks {:analyze-call {schema.core/defrecord hooks.schema/analyze-defrecord}}}

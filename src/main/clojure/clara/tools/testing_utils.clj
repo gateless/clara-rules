@@ -6,6 +6,7 @@
   (:require [clara.rules.update-cache.core :as uc]
             [clara.rules.update-cache.cancelling :as ca]
             [clara.rules.compiler :as com]
+            [clara.rules.compiler.expr :as expr]
             [clara.rules.dsl :as dsl]
             [clara.rules :as r]
             [clojure.test :refer [is]]
@@ -66,30 +67,27 @@
                        ~@forms))]
     test-form))
 
-(defn test-compile-async-action
-  "Compile the right-hand-side action of a rule as an async action for testing"
-  [node-id binding-keys rhs env]
-  (let [rhs-bindings-used (com/variables-as-keywords rhs)
+(defn- ->async-rhs-production
+  "Returns `production` with its RHS run in `futurama.core/async`, for testing async actions, or
+   `production` itself when it is a query or its RHS already is. A production transform fn, see
+   `expr/set-global-production-transform-opts!`, so it is idempotent: the wrapped RHS is marked in
+   its metadata."
+  [{:keys [rhs] :as production}]
+  (if (or (nil? rhs)
+          (-> rhs meta ::async-rhs))
+    production
+    (assoc production :rhs (with-meta `(async ~rhs)
+                             (assoc (meta rhs) ::async-rhs true)))))
 
-        token-binding-keys (sequence
-                            (filter rhs-bindings-used)
-                            binding-keys)
-
-        ;; The destructured environment, if any.
-        destructured-env (if (> (count env) 0)
-                           {:keys (mapv #(symbol (name %)) (keys env))}
-                           '?__env__)
-
-        ;; Hardcoding the node-type and fn-type as we would only ever expect 'compile-action' to be used for this scenario
-        fn-name (com/mk-node-fn-name "ProductionNode" node-id "AE")]
-    `(fn ~fn-name [~'?__token__ ~destructured-env]
-       ;; similar to test nodes, nothing in the contract of an RHS enforces that bound variables must be used.
-       ;; similarly we will not bind anything in this event, and thus the let block would be superfluous.
-       (async
-        ~(if (seq token-binding-keys)
-           `(let [{:keys [~@(map (comp symbol name) token-binding-keys)]} (:bindings ~'?__token__)]
-              ~rhs)
-           rhs)))))
+(defn- call-with-async-actions
+  "Calls `f` with every RHS compiled as an async action, see `->async-rhs-production`, and clears
+   the global production transform opts after."
+  [f]
+  (expr/set-global-production-transform-opts! {:transform-fn ->async-rhs-production})
+  (try
+    (f)
+    (finally
+      (expr/set-global-production-transform-opts! nil))))
 
 (defn test-fire-rules-async
   ([session]
@@ -106,16 +104,14 @@
   [f]
   (f)
   (with-redefs [parallel-testing true
-                r/fire-rules test-fire-rules-async
-                com/compile-action test-compile-async-action]
-    (f))
+                r/fire-rules test-fire-rules-async]
+    (call-with-async-actions f))
   (with-redefs [uc/get-ordered-update-cache ca/get-cancelling-update-cache]
     (f))
   (with-redefs [parallel-testing true
                 r/fire-rules test-fire-rules-async
-                com/compile-action test-compile-async-action
                 uc/get-ordered-update-cache ca/get-cancelling-update-cache]
-    (f)))
+    (call-with-async-actions f)))
 
 (defn join-filter-equals
   "Intended to be a test function that is the same as equals, but is not visible to Clara as such
