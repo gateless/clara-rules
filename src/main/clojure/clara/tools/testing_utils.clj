@@ -80,14 +80,19 @@
                              (assoc (meta rhs) ::async-rhs true)))))
 
 (defn- call-with-async-actions
-  "Calls `f` with every RHS compiled as an async action, see `->async-rhs-production`, and clears
-   the global production transform opts after."
+  "Calls `f` with every RHS compiled as an async action, see `->async-rhs-production`. A production
+   transform fn already set, see `expr/set-global-production-transform-opts!`, still applies, before
+   `->async-rhs-production`, and the global production transform opts are restored after."
   [f]
-  (expr/set-global-production-transform-opts! {:transform-fn ->async-rhs-production})
-  (try
-    (f)
-    (finally
-      (expr/set-global-production-transform-opts! nil))))
+  (let [previous-opts @expr/global-production-transform-opts
+        transform-fn (if-let [previous-transform-fn (:transform-fn previous-opts)]
+                       (comp ->async-rhs-production previous-transform-fn)
+                       ->async-rhs-production)]
+    (expr/set-global-production-transform-opts! (assoc previous-opts :transform-fn transform-fn))
+    (try
+      (f)
+      (finally
+        (expr/set-global-production-transform-opts! previous-opts)))))
 
 (defn test-fire-rules-async
   ([session]
