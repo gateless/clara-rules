@@ -3,7 +3,6 @@
   (:require [clara.rules.engine :as eng]
             [clara.rules.platform :as platform]
             [clara.rules.compiler :as com]
-            [clara.rules.compiler.expr :as expr]
             [clara.rules.dsl :as dsl]))
 
 (defn insert
@@ -227,30 +226,21 @@
   memoizing eval expr, valid values are true, false, or a wrapped CacheProtocol. Defaults to true.
   Callers may wish to set this to false when needing to dynamically reload rules.
 
-  * :expr-sharing-key-fn - optional, a function that returns the key a compiled expression is shared
-  by. Expressions with equal keys share one compiled fn, within a compile, also when :compiler-cache
-  is false, and, through :compiler-cache, across compiles. It receives a map of :expr-kind (eg.
-  :alpha-expr or :action-expr), :expr (the form), and, for an RHS of a production with an
-  :ns-name, :ns-name (the symbol naming the namespace it is eval'd in). A nil or false key compiles
-  the expression on its own, uncached. Keys are compared by =, and by
-  the default :compiler-cache with Java equals and hashCode, so use values that compare the same
-  under both, such as maps of keywords, symbols and strings. When not given, :hash-expr-fn keys
-  expressions instead.
+  * :expr-sharing-key-fn - optional, a function of a map of :expr-kind (eg. :alpha-expr), :expr (the
+  form), and :ns-name for an RHS with one given, that returns the key compiled expressions are
+  shared by, within a compile and through :compiler-cache. Give equal keys only to expressions whose
+  evaluated behavior is equivalent. A nil key compiles the expression unshared. When not given,
+  :hash-expr-fn keys expressions.
 
   * :hash-expr-fn - a function used to hash the productions and options into the session cache key
   (see :cache), and, without :expr-sharing-key-fn, each expression and its compilation context into
   its expression cache key. Defaults to hash.
 
-  * :expr-strict-equiv-fn - a function of a node description returning the value compared to decide
-  which network nodes share: nodes share when these values are equal by = and hash. A description is
-  arbitrary Clojure data: a beta condition node map, or a [condition env] vector for an alpha node.
-  Defaults to a function from clara.rules.compiler.expr/->expr-strict-equiv-builder, so nodes share
-  only when their descriptions, :env included, are strictly equivalent as it describes. Pass another
-  function from it to skip different metadata keys, or identity to compare descriptions by =. The
-  productions given are deduped by the same function, each without its own metadata: strictly
-  equivalent productions are one production, while productions that only = equates are kept apart.
-  Two such unnamed queries cannot be told apart by a query of the map, so a session that has both
-  throws; give them distinct names.
+  * :expr-strict-equiv-fn - a function of a node description, or of a production, that returns the
+  value compared, by = and hash, to decide which network nodes share and which productions given are
+  one. Return equal values only for descriptions whose evaluated behavior is equivalent. Defaults to
+  strict equivalence, see clara.rules.compiler.expr/->expr-strict-equiv-builder; identity compares
+  by =.
 
   * :ancestors-fn - a function that returns a collection of ancestors for a given type. Defaults to
   Clojure's ancestors function. A fact of a given type will match any rule that uses one of that type's
@@ -326,36 +316,6 @@
   [name & sources-and-options]
   `(def ~name (com/mk-session ~(vec sources-and-options))))
 
-(defn- transform-rule-definition
-  "Returns `[rule rule-action]`, the rule `defrule` defines as code and as data, with the `:lhs` and
-   `:rhs` of `rule-action` transformed by the global production transform, see
-   `expr/set-global-production-transform-opts!`. Returns them as given when it changes neither."
-  [rule rule-action]
-  (let [{:keys [lhs rhs]} (expr/transform-production (cond-> rule-action
-                                                       (contains? rule :props)
-                                                       (assoc :props (:props rule))))]
-    (if (and (identical? lhs (:lhs rule-action))
-             (identical? rhs (:rhs rule-action)))
-      [rule rule-action]
-      [(assoc rule
-              :lhs (list 'quote lhs)
-              :rhs (list 'quote rhs))
-       (assoc rule-action
-              :lhs lhs
-              :rhs rhs)])))
-
-(defn- transform-query-definition
-  "Returns `query`, the query `defquery` defines as code, with its `:lhs` transformed by the
-   global production transform, see `expr/set-global-production-transform-opts!`. Returns it as
-   given when that changes nothing."
-  [query]
-  (let [;; The LHS is code, `(quote lhs)`.
-        lhs (second (:lhs query))
-        transformed-lhs (:lhs (expr/transform-production (assoc query :lhs lhs)))]
-    (if (identical? lhs transformed-lhs)
-      query
-      (assoc query :lhs (list 'quote transformed-lhs)))))
-
 (defmacro defrule
   "Defines a rule and stores it in the given var. For instance, a simple rule would look like this:
 
@@ -371,28 +331,7 @@
 
   See the [rule authoring documentation](http://www.clara-rules.org/docs/rules/) for details."
   [rule-name & body]
-  (let [doc (if (string? (first body)) (first body) nil)
-        ns-props (dsl/get-ns-props *ns*)
-        [rule rule-action] (transform-rule-definition
-                            (dsl/build-rule rule-name body &env (meta &form) ns-props) ;;; Full rule LHS + RHS
-                            (dsl/build-rule-action rule-name body &env (meta &form))) ;;; Only the RHS
-        rule-node (com/build-rule-node rule-action) ;;; The Node of the RHS
-        {:keys [bindings production]} rule-node
-        rule-handler (expr/compile-action {:action-name rule-name
-                                           :binding-keys bindings
-                                           :rhs (:rhs production)
-                                           :env &env}
-                                          (com/->compile-expr-opts {}))
-        [rule-args & rule-body] (drop 2 rule-handler)
-        name-with-meta (vary-meta rule-name assoc :rule true :doc doc)
-        handler-name (symbol (name (ns-name *ns*)) (name rule-name))] ;;; The compiled RHS
-    `(defn ~name-with-meta
-       ([]
-        (assoc ~rule :handler '~handler-name))
-       ([~'?__token__]
-        (~rule-name ~'?__token__ {}))
-       ([~@rule-args]
-        ~@rule-body))))
+  (dsl/rule-body->rule-def-form rule-name body &env (meta &form)))
 
 (defmacro defquery
   "Defines a query and stores it in the given var. For instance, a simple query that accepts no
@@ -407,7 +346,7 @@
   [name & body]
   (let [doc (if (string? (first body)) (first body) nil)]
     `(def ~(vary-meta name assoc :query true :doc doc)
-       ~(transform-query-definition (dsl/build-query name body &env (meta &form))))))
+       ~(dsl/build-query name body &env (meta &form)))))
 
 (defmacro defhierarchy
   "Defines a hierarchy and stores it in the given var. For instance, a simple hierarchy that adds

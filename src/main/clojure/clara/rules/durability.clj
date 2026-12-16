@@ -613,8 +613,7 @@
    * :compiler-cache, indicating wether the expression compilation can be cached, effectively memoizing eval expr,
      valid values are true, false, or a wrapped CacheProtocol.
 
-   * :expr-sharing-key-fn - as documented at clara.rules/mk-session. With it, the :cache-key that each compilation
-     context of a rulebase compiled without the option holds is dropped.
+   * :expr-sharing-key-fn - as documented at clara.rules/mk-session.
 
    * :node-fn-wrapper - as documented at clara.rules/mk-session. Wrapped node fns are not serialized, so this
      wraps the node fns of the restored rulebase. It is not called for a :read-only? or :query-only? session.

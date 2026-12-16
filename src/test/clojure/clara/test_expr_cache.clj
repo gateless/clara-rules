@@ -77,13 +77,14 @@
                                  :fact-type-fn :type
                                  :cache false
                                  :compiler-cache expr-cache
-                                 :hash-expr-fn (fn [x] (hash [::salted x]))])
-        stored-keys (get-stored-cache-keys (get-node-expr-fn-lookup session))]
+                                 :hash-expr-fn (fn [x] (hash [::salted x]))])]
     (testing "each expression is keyed by `:hash-expr-fn` of its form and compilation-ctx, as before"
+      (is (seq @expr-cache))
       (is (every? (fn [[h1 h2 :as k]]
                     (and (= 2 (count k)) (int? h1) (int? h2)))
-                  stored-keys))
-      (is (= (set stored-keys) (set (keys @expr-cache)))))
+                  (keys @expr-cache))))
+    (testing "the compilation-ctxs hold no key"
+      (is (every? nil? (get-stored-cache-keys (get-node-expr-fn-lookup session)))))
     (is (= #{{:?out {:type :out :v 2}}}
            (fire-out-query session {:type :in/a :v 1})))))
 
@@ -221,18 +222,46 @@
     (is (= (->> session get-node-expr-fn-lookup (into {} (map (fn [[k [f]]] [k f]))))
            (->> restored :node-expr-fn-lookup (into {} (map (fn [[k [f]]] [k f]))))))))
 
-(deftest test-key-fn-drops-a-stored-cache-key
-  (let [hash-keyed (com/mk-session [[rule-a out-query]
-                                    :fact-type-fn :type
-                                    :cache false
-                                    :compiler-cache (cache/basic-cache-factory {})])
-        restored (rulebase-serde hash-keyed {:fact-type-fn :type
-                                             :compiler-cache (cache/basic-cache-factory {})
-                                             :expr-sharing-key-fn ->form-key})]
-    (testing "a rulebase built without a key fn stores each expression's key"
-      (is (every? some? (get-stored-cache-keys (get-node-expr-fn-lookup hash-keyed)))))
-    (testing "restored with a key fn, its compilation-ctxs drop it"
-      (is (every? nil? (get-stored-cache-keys (:node-expr-fn-lookup restored)))))))
+(deftest test-a-stored-cache-key-is-dropped
+  ;; As a compilation-ctx from an earlier version holds one.
+  (let [key->expr {[1 :test-expr] ['(fn* TN-TE [?__token__ ?__env__] true)
+                                   {:cache-key [1 2]}]}]
+    (doseq [[key-desc key-opts] [["hash keys" {}]
+                                 ["`:expr-sharing-key-fn` keys" {:expr-sharing-key-fn ->form-key}]]]
+      (testing key-desc
+        (let [compiled (com/compile-exprs key->expr (assoc key-opts
+                                                           :compiler-cache (cache/basic-cache-factory {})))]
+          (is (every? nil? (get-stored-cache-keys compiled))))))))
+
+(defn- ->rule-with-bound
+  "Returns a rule whose condition is `(> v bound)`, so each `bound` makes a distinct alpha
+   expression. Every such rule has the same RHS."
+  [bound]
+  {:name (str "rule-with-bound-" bound)
+   :ns-name (:ns-name rule-a)
+   :lhs [{:type :in/a
+          :constraints [(list '> 'v bound)]
+          :args '[{:keys [v]}]}]
+   :rhs '(clara.rules/insert! {:type :out})})
+
+(deftest test-batches-are-full-after-cache-hits
+  (let [expr-cache (cache/basic-cache-factory {})
+        build-session (fn [bounds]
+                        (com/mk-session [(mapv ->rule-with-bound bounds)
+                                         :fact-type-fn :type
+                                         :cache false
+                                         :compiler-cache expr-cache
+                                         :expr-sharing-key-fn ->form-key
+                                         :forms-per-eval 2]))
+        _ (build-session (range 0 10 2))
+        batch-sizes (atom [])
+        core-eval eval]
+    (with-redefs [eval (fn [form]
+                         (swap! batch-sizes conj (count form))
+                         (core-eval form))]
+      (build-session (range 10)))
+    (testing "the 5 alpha expressions not cached, of 10, fill batches of 2, cache hits taking none"
+      (is (= [2 2 1] @batch-sizes)))))
 
 (deftest test-same-rhs-in-one-namespace-shares-a-fn
   (let [session (com/mk-session [[rule-a rule-b out-query]

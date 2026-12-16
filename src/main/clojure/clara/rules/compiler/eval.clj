@@ -39,41 +39,24 @@
                          ns (assoc :ns-name ns))))
 
 (defn- build-hash-cache-key
-  "Returns an expression's cache key from the `:hash-expr-fn` option `hash-expr-fn`, as in earlier
-   versions."
+  "Returns an expression's cache key from the `:hash-expr-fn` option `hash-expr-fn`. See:
+  `->cache-key-fn`."
   [hash-expr-fn _ expr compilation-ctx]
   [(hash-expr-fn expr) (hash-expr-fn compilation-ctx)])
 
-(defn- drop-cache-key
-  "Returns `compilation-ctx` without a `:cache-key`. A key from the `:expr-sharing-key-fn` option is
-   computed again from the form on every compile, so a stored copy is never read; it would only
-   be serialized with each rulebase, and go stale when the key fn changes. This also drops the
-   `:cache-key` that a rulebase compiled without the option holds."
-  [compilation-ctx _]
-  (dissoc compilation-ctx :cache-key))
+(defn- ->cache-key-fn
+  "Returns the fn of an expression's kind, form and compilation-ctx that returns its cache key: from
+  the `:expr-sharing-key-fn` option when given, else from the `:hash-expr-fn` option, `hash` by
+  default.
 
-(defn- store-cache-key
-  [compilation-ctx cache-key]
-  (cond-> compilation-ctx
-    cache-key (assoc :cache-key cache-key)))
-
-(defn- ->expr-cache-fns
-  "Returns the fns `compile-exprs` keys expressions in the expression cache with, as a map of:
-
-   * `:cache-key-fn` - a fn of an expression's kind, form and compilation-ctx that returns its key.
-   * `:compilation-ctx-fn` - a fn of a compilation-ctx and that key that returns the ctx kept with
-     the compiled fn.
-
-   With the `:expr-sharing-key-fn` option, the key is what that fn returns, and the ctx holds no
-   `:cache-key`, see `drop-cache-key`. Without it, expressions are keyed as in earlier versions, by
-   the `:hash-expr-fn` option, `hash` by default, and the ctx holds the key as `:cache-key`."
+  NOTE: Using simple `hash` equates forms that eval differently, e.g. `[a b]` and `(a b)`, so such
+  expressions share one fn erroneously. `:expr-sharing-key-fn` is preferred. `hash` as a default
+  fallback is left for backwards compatibility and for basic rulebases that do not hit this nuance."
   [{:keys [expr-sharing-key-fn hash-expr-fn]
     :or {hash-expr-fn hash}}]
   (if expr-sharing-key-fn
-    {:cache-key-fn (partial build-sharing-cache-key expr-sharing-key-fn)
-     :compilation-ctx-fn drop-cache-key}
-    {:cache-key-fn (partial build-hash-cache-key hash-expr-fn)
-     :compilation-ctx-fn store-cache-key}))
+    (partial build-sharing-cache-key expr-sharing-key-fn)
+    (partial build-hash-cache-key hash-expr-fn)))
 
 (defn- get-handler
   "Returns the symbol naming the var that holds an RHS precompiled, or nil. A deserialized
@@ -88,30 +71,35 @@
    checked in this order:
 
    * a read-only session's, which is replaced by `read-only-expr`;
-   * an RHS whose `:handler` var resolves, see `resolve-precompiled`, whichever the `expr-cache`.
-     The var is used for normal var semantics, and is not cached since it already exists. Its ctx
-     keeps the `:handler`, so a serialized rulebase points at the var again;
+
+   * an RHS whose `:handler` var resolves, see `resolve-precompiled` (does not use the `expr-cache`).
+     The var is used for normal var semantics, and is not cached since it already exists.
+
    * one found in `expr-cache` under its key.
 
    Else returns `[:prepared prepared-expr]`, `prepared-expr` a map of `:node-expr-key`, `:expr`,
-   `:compilation-ctx`, `:cache-key` and `:dedupe-key` for `eval-prepared-exprs`. No key is computed
-   for an expression of the first two kinds. `expr-cache-fns` is from `->expr-cache-fns`."
-  [{:keys [read-only? read-only-expr expr-cache expr-cache-fns]}
+   `:compilation-ctx`, `:cache-key` and `:dedupe-key` for `eval-prepared-exprs`. A key is computed
+   only when `keyed?`, and not for an expression of the first two kinds listed above."
+  [{:keys [read-only? read-only-expr expr-cache keyed? cache-key-fn]}
    [node-expr-key [expr compilation-ctx]]]
-  (let [{:keys [cache-key-fn compilation-ctx-fn]} expr-cache-fns
+  (let [;; Older rulebases may have stored this here. It was stale and unused information that does
+        ;; not need preserved (eg. via serialization). Removing it here to ensure the
+        ;; compilation-ctx does not consider it in any new hashing passes since it is recomputed
+        ;; where applicable.
+        compilation-ctx (dissoc compilation-ctx :cache-key)
         handler (when-not read-only?
                   (get-handler compilation-ctx))
         precompiled (some-> handler resolve-precompiled)
-        cache-key (when (and expr-cache
+        cache-key (when (and keyed?
                              (not read-only?)
                              (not precompiled))
                     (cache-key-fn (second node-expr-key) expr compilation-ctx))
-        compilation-ctx (cond-> (compilation-ctx-fn compilation-ctx cache-key)
+        compilation-ctx (cond-> compilation-ctx
                           precompiled (assoc :handler handler))
         compiled-expr (cond
                         read-only? read-only-expr
                         precompiled precompiled
-                        cache-key (cache/lookup expr-cache cache-key))]
+                        (and expr-cache cache-key) (cache/lookup expr-cache cache-key))]
     (if compiled-expr
       [:compiled [node-expr-key [compiled-expr compilation-ctx]]]
       [:prepared {:node-expr-key node-expr-key
@@ -121,24 +109,26 @@
                   :dedupe-key (or cache-key node-expr-key)}])))
 
 (defn- batch-eval-exprs
-  "Evals the `:expr` of each of `prepared` as one batch and returns their fns in order, adding each to
-   `expr-cache` under its `:cache-key` when that is non-nil. When the batch fails, evals each
-   expression on its own with `try-eval-fn`, given the expression and its `:compilation-ctx`, so the
-   failing expression is reported with its context."
+  "Evals the `:expr` of each of `prepared` as one batch and returns a vector of tuples of the form
+  `[dedupe-key fn]` in the order given. Each evaluated fn is added to `expr-cache`, when given,
+  under its `:cache-key` when that is non-nil.
+
+  If the batch fails, evals each expression on its own with `try-eval-fn`, given the expression and
+  its `:compilation-ctx`, so the failing expression is reported with its context."
   [expr-cache try-eval-fn prepared]
   (try
-    (mapv (fn cache-compiled-expr [compiled-expr {:keys [cache-key]}]
-            (when cache-key
+    (mapv (fn cache-compiled-expr [compiled-expr {:keys [dedupe-key cache-key]}]
+            (when (and expr-cache cache-key)
               (cache/miss expr-cache cache-key compiled-expr))
-            compiled-expr)
+            [dedupe-key compiled-expr])
           (eval (mapv :expr prepared))
           prepared)
     (catch Exception e
-      ;; Using mapv here rather than map to avoid laziness, otherwise compilation failure might
-      ;; fall into the throw below for the wrong reason.
-      (mapv (fn [{:keys [expr compilation-ctx]}]
-              (try-eval-fn expr compilation-ctx))
-            prepared)
+      ;; Using `doseq` here since the result is not used and is being computed only to find the
+      ;; first exception throwing case.
+      (doseq [{:keys [expr compilation-ctx]} prepared]
+        (try-eval-fn expr compilation-ctx))
+
       ;; If none of the rules are the issue, it is likely that the
       ;; size of the code trying to be evaluated has exceeded the limit
       ;; set by java.
@@ -148,77 +138,97 @@
                       {:compilation-ctxs (mapv :compilation-ctx prepared)}
                       e)))))
 
+(defn- dedupe-prepared-exprs
+  "Returns the first of `prepared` for each `:dedupe-key`, in order."
+  [prepared]
+  (->> prepared
+       (reduce (fn add-first-of-key [{:keys [dedupe-keys] :as acc} {:keys [dedupe-key] :as prepared-expr}]
+                 (if (contains? dedupe-keys dedupe-key)
+                   acc
+                   (-> acc
+                       (update :dedupe-keys conj dedupe-key)
+                       (update :distinct-prepared conj prepared-expr))))
+               {:dedupe-keys #{}
+                :distinct-prepared []})
+       :distinct-prepared))
+
 (defn- eval-prepared-exprs
-  "Evals the `prepared` expressions of one batch, each a map from `prepare-expr`, and returns
-   `[node-expr-key [fn compilation-ctx]]` for each. Expressions with equal `:dedupe-key`s are
-   eval'd once and share the one fn. A batch looks up all its expressions before it evals any, so
-   this is what lets equal keys in one batch share, as equal keys in different batches do through
-   the cache, and makes sharing independent of where `:forms-per-eval` cuts the batches."
-  [expr-cache try-eval-fn prepared]
-  (let [distinct-prepared (->> prepared
-                               (group-by :dedupe-key)
-                               vals
-                               (mapv first))
-        dedupe-key->fn (zipmap (mapv :dedupe-key distinct-prepared)
-                               (batch-eval-exprs expr-cache try-eval-fn distinct-prepared))]
-    (mapv (fn [{:keys [node-expr-key compilation-ctx dedupe-key]}]
-            [node-expr-key [(dedupe-key->fn dedupe-key) compilation-ctx]])
-          prepared)))
+  "Evals `distinct-prepared`, maps from `prepare-expr` with distinct `:dedupe-key`s, and returns a
+  map of each `:dedupe-key` to its fn. They are eval'd by namespace, each in batches of
+  `forms-per-eval`. The RHS expr of a production with an `:ns-name` is eval'd in that namespace,
+  every other expression in `lhs-eval-ns`."
+  [{:keys [expr-cache try-eval-fn forms-per-eval]}
+   distinct-prepared]
+  (let [fn-map-holder (volatile! {})]
+    (doseq [[nspace ns-prepared] (->> distinct-prepared
+                                      (group-by (comp :ns :compilation-ctx))
+                                      (sort-by key))
+            ;; Partitioning the number of forms to be evaluated, Java has a limit to the size of
+            ;; methods if we were evaluate all expressions at once it would likely exceed this limit
+            ;; and throw an exception.
+            expr-batch (partition-all forms-per-eval ns-prepared)]
+      ;; Avoid any type of lazy eval so bindings are present during `batch-eval-exprs`.
+      (with-bindings {#'*ns* (if nspace
+                               (the-ns nspace)
+                               lhs-eval-ns)}
+        (vswap! fn-map-holder into (batch-eval-exprs expr-cache try-eval-fn expr-batch))))
+    @fn-map-holder))
 
 (defn ^:internal compile-exprs
   "Evals the expressions of `key->expr`, a map of node expression key to `[expr compilation-ctx]`,
-   in batches, and returns a map of each key to `[fn compilation-ctx]`.
+  in batches, and returns a map of each key to `[fn compilation-ctx]`.
 
-   An expression found in `expr-cache` under its key is not eval'd again. The key comes from the
-   `:expr-sharing-key-fn` option when it is given, else from the `:hash-expr-fn` option as in
-   earlier versions, see `->expr-cache-fns`. Expressions with equal keys share one compiled fn,
-   whichever batches they are in. With `:expr-sharing-key-fn`, an expression whose key is nil or
-   false is neither looked up nor cached, and is eval'd on its own. Given `:expr-sharing-key-fn`
-   without an `expr-cache`, expressions share through a cache that lives for this call only.
+   Every expression is first looked up, see `prepare-expr`, and only those left are eval'd. An
+  expression found in `expr-cache` under its key is not eval'd again. The key comes the fn created
+  by `->cache-key-fn`. Expressions with equal keys share one compiled fn: the first of them, in
+  namespace order, is eval'd once. With `:expr-sharing-key-fn`, they share also without an
+  `expr-cache`, and an expression whose key is nil or false is neither looked up, shared nor cached.
+  Without it and without an `expr-cache`, no expression is keyed or shared.
 
-   The RHS expression of a production with an `:ns-name` is eval'd in that namespace, every other
-   expression in a namespace that refers only `clojure.core`, see `lhs-eval-ns`.
+   The expressions left are eval'd in full batches, see `eval-prepared-exprs`.
 
    Options:
-   * `:read-only?` - when true, nothing is eval'd and every expression is replaced by
-     `read-only-expr`.
-   * `:read-only-expr` - the fn that replaces each expression when `read-only?`.
-   * `:try-eval-fn` - a fn of an expression and its compilation-ctx that evals it alone, reporting a
-     failure with that context. Used when a batch fails to eval.
-   * `:expr-cache` - the cache atom of compiled fns, or nil for none.
-   * `:forms-per-eval` - the max number of expressions eval'd together as one batch.
-   * `:expr-sharing-key-fn` - optional, see `->expr-cache-fns`.
-   * `:hash-expr-fn` - optional, see `->expr-cache-fns`."
-  [key->expr {:keys [read-only? read-only-expr try-eval-fn expr-cache forms-per-eval expr-sharing-key-fn]
-              :as options}]
-  (let [expr-cache (or expr-cache
-                       ;; Equal keys share within this compile, across its batches, and no fn is kept
-                       ;; after it.
-                       (when (and expr-sharing-key-fn
-                                  (not read-only?))
-                         (cache/basic-cache-factory {})))
-        prepare-opts {:read-only? read-only?
+
+  * `:read-only?` - when true, nothing is eval'd and every expression is replaced by
+  `:read-only-expr`.
+
+  * `:try-eval-fn` - a fn of an expression and its compilation-ctx that evals it alone, reporting a
+  failure with that context. Used when a batch fails to eval.
+
+  * `:expr-cache` - the cache atom of compiled fns, or nil for none.
+
+  * `:forms-per-eval` - the max number of expressions eval'd together as one batch.
+
+  * `:expr-sharing-key-fn` - optional, see `->cache-key-fn`.
+
+  * `:hash-expr-fn` - optional, see `->cache-key-fn`."
+  [key->expr
+   {:keys [read-only? read-only-expr try-eval-fn expr-cache forms-per-eval expr-sharing-key-fn]
+    :as options}]
+  (let [prepare-opts {:read-only? read-only?
                       :read-only-expr read-only-expr
                       :expr-cache expr-cache
-                      :expr-cache-fns (->expr-cache-fns options)}]
-    (into (hf/hash-map)
-          cat
-          ;; Grouping by ns, most expressions will not have a defined ns, only expressions from production nodes.
-          ;; These expressions must be evaluated in the ns where they were defined, as they will likely contain code
-          ;; that is namespace dependent.
-          (for [[nspace ns-expr-group] (sort-by key (group-by (comp :ns second val) key->expr))
-                ;; Partitioning the number of forms to be evaluated, Java has a limit to the size of methods if we were
-                ;; evaluate all expressions at once it would likely exceed this limit and throw an exception.
-                expr-batch (partition-all forms-per-eval ns-expr-group) ;;;; [<node-expr-keys> [<expr> <ctx>]]
-                :let [{:keys [compiled prepared]} (group-by first (mapv (partial prepare-expr prepare-opts) expr-batch))
-                      ;; Nothing is prepared when every expression is precompiled, cached or
-                      ;; read-only. The namespace is then not needed, and need not exist, as when a
-                      ;; rulebase is restored from a warm cache before its rule namespaces load.
-                      next-compiled-exprs (when (seq prepared)
-                                            (with-bindings {#'*ns* (if nspace
-                                                                     (the-ns nspace)
-                                                                     lhs-eval-ns)}
-                                              (->> prepared
-                                                   (mapv second)
-                                                   (eval-prepared-exprs expr-cache try-eval-fn))))]]
-            (into (mapv second compiled) next-compiled-exprs)))))
+                      :keyed? (boolean (or expr-cache expr-sharing-key-fn))
+                      :cache-key-fn (->cache-key-fn options)}
+        {:keys [compiled prepared]} (->> key->expr
+                                         (mapv (partial prepare-expr prepare-opts))
+                                         (group-by first))
+        ;; In namespace order, so that of expressions with equal keys, the first in that order is eval'd.
+        ;; Sorted after lookup, so only the expressions left to eval are.
+        prepared (->> prepared
+                      (map second)
+                      (sort-by (comp :ns :compilation-ctx))
+                      vec)
+        ;; Nothing is prepared when every expression is precompiled, cached or read-only. No namespace
+        ;; is then needed, and need not exist, as when a rulebase is restored from a warm cache before
+        ;; its rule namespaces load.
+        dedupe-key->fn (when (seq prepared)
+                         (eval-prepared-exprs {:expr-cache expr-cache
+                                               :try-eval-fn try-eval-fn
+                                               :forms-per-eval forms-per-eval}
+                                              (dedupe-prepared-exprs prepared)))]
+    (-> (hf/hash-map)
+        (into (map second) compiled)
+        (into (map (fn [{:keys [node-expr-key compilation-ctx dedupe-key]}]
+                     [node-expr-key [(get dedupe-key->fn dedupe-key) compilation-ctx]]))
+              prepared))))

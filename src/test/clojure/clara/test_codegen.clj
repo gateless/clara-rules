@@ -6,11 +6,12 @@
    env, `:args`, result bindings, a test, an accumulator, a join filter and an RHS, then check both
    what the rules do and the forms. Also the ways a caller changes what is compiled: the
    `:unroll-fact-destructuring` and `:node-fn-wrapper` options of `com/mk-session`, and
-   `expr/set-global-production-transform-opts!`."
+   `transform/set-global-transform-opts!`."
   (:require [clara.rules :as r]
             [clara.rules.accumulators :as acc]
             [clara.rules.compiler :as com]
             [clara.rules.compiler.expr :as expr]
+            [clara.rules.compiler.transform :as transform]
             [clara.rules.durability :as d]
             [clara.rules.dsl :as dsl]
             [clara.rules.engine :as eng]
@@ -287,27 +288,20 @@
     (walk/postwalk-replace {:before :after} form)
     form))
 
-(defn- replace-before-marker-transform
-  "A production transform fn, see `expr/set-global-production-transform-opts!`, that replaces
-   `:before` with `:after` in a production's `:lhs` and `:rhs`. Idempotent, and returns `production`
-   itself when it holds no `:before`."
-  [{:keys [lhs rhs] :as production}]
-  (let [transformed-lhs (replace-before-marker lhs)
-        transformed-rhs (some-> rhs replace-before-marker)]
-    (if (and (identical? lhs transformed-lhs)
-             (identical? rhs transformed-rhs))
-      production
-      (cond-> (assoc production :lhs transformed-lhs)
-        rhs (assoc :rhs transformed-rhs)))))
+(defn- replace-before-marker-in-rhs
+  "An RHS transform fn, see `transform/set-global-transform-opts!`, that replaces `:before` with
+   `:after` in an RHS. Idempotent."
+  [rhs _production]
+  (replace-before-marker rhs))
 
-(defn- call-with-production-transform
-  "Calls `f` with `transform-fn` set as the global production transform fn, and clears it after."
-  [transform-fn f]
-  (expr/set-global-production-transform-opts! {:transform-fn transform-fn})
+(defn- call-with-rhs-transform
+  "Calls `f` with `transform-rhs-fn` set as the global RHS transform fn, and clears it after."
+  [transform-rhs-fn f]
+  (transform/set-global-transform-opts! {:transform-rhs-fn transform-rhs-fn})
   (try
     (f)
     (finally
-      (expr/set-global-production-transform-opts! nil))))
+      (transform/set-global-transform-opts! nil))))
 
 (defn- eval-marker-rule
   "Defines the rule `marker-rule` in this namespace by `r/defrule`, and returns its production."
@@ -319,10 +313,10 @@
              (clara.rules/insert! {:type :out :v ?v :marker :before}))))
   ((ns-resolve 'clara.test-codegen 'marker-rule)))
 
-(deftest test-production-transform
+(deftest test-rhs-transform
   (try
     (testing "`defrule` defines the transformed rule, with its RHS precompiled from it"
-      (let [rule (call-with-production-transform replace-before-marker-transform eval-marker-rule)
+      (let [rule (call-with-rhs-transform replace-before-marker-in-rhs eval-marker-rule)
             {:keys [session exprs]} (build-session-recording-exprs [rule out-query])]
         (is (= '(do (clara.rules/insert! {:type :out :v ?v :marker :after})) (:rhs rule)))
         (is (some? (:handler rule)))
@@ -331,39 +325,38 @@
         (is (= #{{:type :out :v 1 :marker :after}}
                (fire-out-query session {:type :in/a :v 1})))
         (testing "and `mk-session` transforms it again to the same rule, keeping the handler"
-          (let [{:keys [session exprs]} (call-with-production-transform
-                                         replace-before-marker-transform
+          (let [{:keys [session exprs]} (call-with-rhs-transform
+                                         replace-before-marker-in-rhs
                                          #(build-session-recording-exprs [rule out-query]))]
             (is (empty? (get-rule-rhs-exprs exprs)))
             (is (= #{{:type :out :v 1 :marker :after}}
                    (fire-out-query session {:type :in/a :v 1})))))))
     (testing "`mk-session` transforms a rule defined before the transform was set"
       (let [rule (eval-marker-rule)
-            {:keys [session exprs]} (call-with-production-transform
-                                     replace-before-marker-transform
+            {:keys [session exprs]} (call-with-rhs-transform
+                                     replace-before-marker-in-rhs
                                      #(build-session-recording-exprs [rule out-query]))]
         (is (some? (:handler rule)))
         (is (= 1 (count (get-rule-rhs-exprs exprs)))
             "the handler is dropped, so the RHS is compiled from the transformed form")
         (is (= #{{:type :out :v 1 :marker :after}}
                (fire-out-query session {:type :in/a :v 1})))))
+    (testing "an RHS transformed to a strictly equivalent copy is not changed, so its handler is kept"
+      (let [rule (eval-marker-rule)
+            given (atom [])
+            copy-rhs (fn [rhs production]
+                       (swap! given conj production)
+                       (walk/postwalk identity rhs))
+            {:keys [session exprs]} (call-with-rhs-transform
+                                     copy-rhs
+                                     #(build-session-recording-exprs [rule out-query]))]
+        (is (= [rule] @given)
+            "the transform is given the rule, and not the query")
+        (is (empty? (get-rule-rhs-exprs exprs)))
+        (is (= #{{:type :out :v 1 :marker :before}}
+               (fire-out-query session {:type :in/a :v 1})))))
     (finally
       (ns-unmap 'clara.test-codegen 'marker-rule))))
-
-(deftest test-production-transform-of-a-query
-  (let [query (dsl/parse-query [] [[?out <- :out (= :before (:marker this))]])
-        rule (dsl/parse-rule [[:in/a [{:keys [v]}] (= ?v v)]]
-                             (r/insert! {:type :out :v ?v :marker :after}))
-        session (call-with-production-transform
-                 replace-before-marker-transform
-                 #(com/mk-session [[rule query] :fact-type-fn :type :cache false]))
-        results (-> session
-                    (r/insert {:type :in/a :v 1})
-                    r/fire-rules
-                    (r/query query))]
-    (is (= [{:type :out :v 1 :marker :after}]
-           (mapv :?out results))
-        "the transformed query is found by the original")))
 
 (defn- ->counting-node-fn-wrapper
   "Returns a `:node-fn-wrapper` that records the args of each of its calls in `wrapped`, and wraps
@@ -458,24 +451,19 @@
                         (build-session [string-length-query char-sequence-length-query]))
       "two query nodes, which a query by the map cannot tell apart"))
 
-(def ^:private before-marker-query
-  (dsl/parse-query [] [[?out <- :out (= :before (:marker this))]]))
-
-(def ^:private after-marker-query
-  (dsl/parse-query [] [[?out <- :out (= :after (:marker this))]]))
+(def ^:private before-marker-rule
+  (dsl/parse-rule [[:in/a [{:keys [v]}] (= ?v v)]]
+                  (r/insert! {:type :out :v ?v :marker :before})))
 
 (def ^:private after-marker-rule
   (dsl/parse-rule [[:in/a [{:keys [v]}] (= ?v v)]]
                   (r/insert! {:type :out :v ?v :marker :after})))
 
-(deftest test-productions-are-deduped-after-the-production-transform
-  (let [session (call-with-production-transform
-                 replace-before-marker-transform
-                 #(build-session [after-marker-rule before-marker-query after-marker-query]))
-        fired (-> session (r/insert {:type :in/a :v 1}) r/fire-rules)]
+(deftest test-productions-are-deduped-after-the-rhs-transform
+  (let [session (call-with-rhs-transform
+                 replace-before-marker-in-rhs
+                 #(build-session [before-marker-rule after-marker-rule out-query]))]
     (is (= 2 (get-production-count session))
-        "the transformed query is the other query, so they are one production")
+        "the transformed rule is the other rule, so they are one production")
     (is (= [{:type :out :v 1 :marker :after}]
-           (mapv :?out (r/query fired before-marker-query))
-           (mapv :?out (r/query fired after-marker-query)))
-        "both queries find the one query node")))
+           (fire-out-query-results session {:type :in/a :v 1})))))

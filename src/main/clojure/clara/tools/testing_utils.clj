@@ -6,7 +6,7 @@
   (:require [clara.rules.update-cache.core :as uc]
             [clara.rules.update-cache.cancelling :as ca]
             [clara.rules.compiler :as com]
-            [clara.rules.compiler.expr :as expr]
+            [clara.rules.compiler.transform :as transform]
             [clara.rules.dsl :as dsl]
             [clara.rules :as r]
             [clojure.test :refer [is]]
@@ -67,32 +67,33 @@
                        ~@forms))]
     test-form))
 
-(defn- ->async-rhs-production
-  "Returns `production` with its RHS run in `futurama.core/async`, for testing async actions, or
-   `production` itself when it is a query or its RHS already is. A production transform fn, see
-   `expr/set-global-production-transform-opts!`, so it is idempotent: the wrapped RHS is marked in
-   its metadata."
-  [{:keys [rhs] :as production}]
-  (if (or (nil? rhs)
-          (-> rhs meta ::async-rhs))
-    production
-    (assoc production :rhs (with-meta `(async ~rhs)
-                             (assoc (meta rhs) ::async-rhs true)))))
+(defn- ->async-rhs
+  "Returns `rhs` run in `futurama.core/async`, for testing async actions, or `rhs` itself when it
+   already is. An RHS transform fn, see `transform/set-global-transform-opts!`, so it is idempotent:
+   the wrapped RHS is marked in its metadata."
+  [rhs _production]
+  (if (-> rhs meta ::async-rhs)
+    rhs
+    (with-meta `(async ~rhs)
+      (assoc (meta rhs) ::async-rhs true))))
 
 (defn- call-with-async-actions
-  "Calls `f` with every RHS compiled as an async action, see `->async-rhs-production`. A production
-   transform fn already set, see `expr/set-global-production-transform-opts!`, still applies, before
-   `->async-rhs-production`, and the global production transform opts are restored after."
+  "Calls `f` with every RHS compiled as an async action, see `->async-rhs`. An RHS transform fn
+   already set, see `transform/set-global-transform-opts!`, still applies, before `->async-rhs`,
+   and the global transform opts are restored after."
   [f]
-  (let [previous-opts @expr/global-production-transform-opts
-        transform-fn (if-let [previous-transform-fn (:transform-fn previous-opts)]
-                       (comp ->async-rhs-production previous-transform-fn)
-                       ->async-rhs-production)]
-    (expr/set-global-production-transform-opts! (assoc previous-opts :transform-fn transform-fn))
+  (let [previous-opts (transform/get-global-transform-opts)
+        transform-rhs-fn (if-let [previous-transform-rhs-fn (:transform-rhs-fn previous-opts)]
+                           (fn transform-rhs-to-async [rhs production]
+                             (-> rhs
+                                 (previous-transform-rhs-fn production)
+                                 (->async-rhs production)))
+                           ->async-rhs)]
+    (transform/set-global-transform-opts! (assoc previous-opts :transform-rhs-fn transform-rhs-fn))
     (try
       (f)
       (finally
-        (expr/set-global-production-transform-opts! previous-opts)))))
+        (transform/set-global-transform-opts! previous-opts)))))
 
 (defn test-fire-rules-async
   ([session]

@@ -7,6 +7,7 @@
             [clara.rules.platform :refer [jeq-wrap] :as platform]
             [clara.rules.compiler.eval :as eva]
             [clara.rules.compiler.expr :as expr]
+            [clara.rules.compiler.transform :as transform]
             [clojure.core.cache.wrapped :as cache]
             [ham-fisted.api :as hf]
             [ham-fisted.set :as hs]
@@ -69,66 +70,26 @@
     (nil? option) default
     :else option))
 
-(defn- transform-session-production
-  "Returns `production` transformed by `transform-fn`, the global production transform fn, see
-   `expr/set-global-production-transform-opts!`, for `mk-session`, or `production` itself when
-   that changes nothing. A transformed rule whose `:rhs` changed has no `:handler`, so its RHS is
-   compiled from the new form. A transformed query keeps the original in the set `::originals` in
-   its metadata, so it can be found by either, see `build-network`."
-  [transform-fn production]
-  (let [transformed (transform-fn production)]
-    (cond
-      (identical? transformed production)
-      production
-
-      (contains? production :rhs)
-      (cond-> transformed
-        (not (identical? (:rhs transformed) (:rhs production)))
-        (dissoc :handler))
-
-      :else
-      (vary-meta transformed assoc ::originals #{production}))))
-
-(defn- transform-session-productions
-  "Returns `productions`, each transformed by the global production transform fn, see
-   `transform-session-production`, or `productions` itself when none is set."
-  [productions]
-  (if-let [transform-fn (expr/get-production-transform-fn)]
-    (mapv (partial transform-session-production transform-fn) productions)
-    productions))
-
-(defn- merge-production-originals
-  "Returns `kept`, a production, with the `::originals` of `removed`, a production strictly
-   equivalent to it, added to its own, see `transform-session-production`."
-  [kept removed]
-  (if-let [removed-originals (-> removed meta ::originals)]
-    (vary-meta kept update ::originals (fnil set/union #{}) removed-originals)
-    kept))
-
 (defn- dedupe-productions
   "Returns `productions` in order, without each production that is strictly equivalent to an earlier
    one, compared by `expr-strict-equiv-fn`, the `:expr-strict-equiv-fn` option of `mk-session`, as
    network nodes are. A production's own metadata is left out of the comparison: it holds what
-   `mk-session` adds, such as the load order, not what the production compiles to. The production
-   kept gets the `::originals` of those removed, see `merge-production-originals`.
+   `mk-session` adds, such as the load order, not what the production compiles to.
 
    Productions that only `=` equates, e.g. two whose conditions differ only by a type hint, are kept
    apart, since they compile to different code."
   [productions expr-strict-equiv-fn]
-  (let [{:keys [production-keys key->production]}
-        (reduce (fn add-production [{:keys [key->production] :as acc} production]
-                  (let [production-key (expr-strict-equiv-fn (with-meta production nil))]
-                    (if-let [kept (get key->production production-key)]
-                      (assoc-in acc
-                                [:key->production production-key]
-                                (merge-production-originals kept production))
-                      (-> acc
-                          (update :production-keys conj production-key)
-                          (assoc-in [:key->production production-key] production)))))
-                {:production-keys []
-                 :key->production {}}
-                productions)]
-    (mapv key->production production-keys)))
+  (->> productions
+       (reduce (fn add-production [{:keys [production-keys] :as acc} production]
+                 (let [production-key (expr-strict-equiv-fn (with-meta production nil))]
+                   (if (contains? production-keys production-key)
+                     acc
+                     (-> acc
+                         (update :production-keys conj production-key)
+                         (update :productions conj production)))))
+               {:production-keys #{}
+                :productions []})
+       :productions))
 
 ;; Protocol for loading a source of rules and fact hierarchies.
 (defprotocol IClaraSource
@@ -949,20 +910,18 @@
         build-state))))
 
 (sc/defn build-rule-node :- schema/ProductionNode
-  [production :- schema/Production]
-  (when (:rhs production)
-    (let [env (:env production)
-          add-conjunction-bindings (fn add-conjunction-bindings
-                                     [build-state conjuncts ancestor-bindings _parent-ids]
-                                     (let [{:keys [bindings]} (conjunction->nodes conjuncts env ancestor-bindings)]
-                                       (update build-state :bindings set/union bindings)))
-          {:keys [bindings]}
-          (fold-production-conditions {:production production
-                                       :seed-build-state {:bindings #{}}
-                                       :process-conjunctions-fn add-conjunction-bindings})]
-      {:node-type :production
-       :production production
-       :bindings bindings})))
+  [{:keys [rhs env] :as production} :- schema/Production]
+  (when rhs
+    (letfn [(add-conjunction-bindings [build-state conjuncts ancestor-bindings _parent-ids]
+              (let [{:keys [bindings]} (conjunction->nodes conjuncts env ancestor-bindings)]
+                (update build-state :bindings set/union bindings)))]
+      (let [{:keys [bindings]}
+            (fold-production-conditions {:production production
+                                         :seed-build-state {:bindings #{}}
+                                         :process-conjunctions-fn add-conjunction-bindings})]
+        {:node-type :production
+         :production production
+         :bindings bindings}))))
 
 (sc/defn ^:private add-beta-production! :- schema/BetaGraph
   "Adds `production` to `beta-graph`: its conditions, sharing nodes as `add-beta-conjunction!`
@@ -1314,35 +1273,33 @@
         node-fn-lookup))
 
 (sc/defn compile-exprs :- schema/NodeFnLookup
-  "Takes a map in the form produced by extract-exprs and evaluates the values(expressions) of the map in a batched manner.
-   This allows the eval calls to be more effecient, rather than evaluating each expression on its own.
-   See #381 for more details.
+  "Takes a map in the form produced by `extract-exprs` and evaluates the values (expressions) of the
+   map in a batched manner. This allows the eval calls to be more effecient, rather than evaluating
+   each expression on its own. See https://github.com/oracle-samples/clara-rules/issues/381 for more
+   details.
 
-   An expression found in the expression cache (the `:compiler-cache` option) under its key is not eval'd again.
-   The key comes from the `:expr-sharing-key-fn` option when it is given, else from the `:hash-expr-fn` option as in
-   earlier versions, see `eva/compile-exprs`. Expressions with equal keys share one compiled fn, whichever batches
-   they are in, also when `:compiler-cache` is false. With `:expr-sharing-key-fn`, an expression whose key is nil or
-   false is neither looked up nor cached, and is eval'd on its own.
+   An expression found in the expression cache (the `:compiler-cache` option) under its key is not
+   eval'd again. The key comes from the `:expr-sharing-key-fn` option when it is given, else from
+   the `:hash-expr-fn` option, see `eva/compile-exprs`. Expressions with equal keys share one
+   compiled fn, and with `:expr-sharing-key-fn` also when `:compiler-cache` is false.
 
-   The RHS expression of a production with an `:ns-name` is eval'd in that namespace, every other expression in a
-   namespace that refers only `clojure.core`.
+   The RHS expression of a production with an `:ns-name` is eval'd in that namespace, every other
+   expression in a namespace that refers only `clojure.core`.
 
-   With the `:node-fn-wrapper` option, each compiled fn is replaced by the fn that the wrapper returns for it, see
-   `wrap-node-fns`. The expression cache holds the fns before they are wrapped."
+   With the `:node-fn-wrapper` option, each compiled fn is replaced by the fn that the wrapper
+   returns for it, see `wrap-node-fns`. The expression cache holds the fns before they are wrapped."
   [key->expr :- schema/NodeExprLookup
    options :- {sc/Keyword sc/Any}]
   (let [{:keys [node-fn-wrapper]} options
-        read-only? (:read-only? options false)]
-    (cond->> (eva/compile-exprs key->expr
-                                (into (select-keys options [:expr-sharing-key-fn :hash-expr-fn])
-                                      {:read-only? read-only?
-                                       :read-only-expr read-only-expr
-                                       :try-eval-fn try-eval-in-compilation-ctx
-                                       :expr-cache (resolve-cache (:compiler-cache options) default-compiler-cache)
-                                       :forms-per-eval (or (:forms-per-eval options)
-                                                           forms-per-eval-default)}))
-      (and node-fn-wrapper (not read-only?))
-      (wrap-node-fns node-fn-wrapper))))
+        read-only? (:read-only? options false)
+        opts (into (select-keys options [:expr-sharing-key-fn :hash-expr-fn])
+                   {:read-only? read-only?
+                    :read-only-expr read-only-expr
+                    :try-eval-fn try-eval-in-compilation-ctx
+                    :expr-cache (resolve-cache (:compiler-cache options) default-compiler-cache)
+                    :forms-per-eval (or (:forms-per-eval options) forms-per-eval-default)})]
+    (cond->> (eva/compile-exprs key->expr opts)
+      (and node-fn-wrapper (not read-only?)) (wrap-node-fns node-fn-wrapper))))
 
 (defn safe-get
   "A helper function for retrieving a given key from the provided map. If the key doesn't exist within the map this
@@ -1720,14 +1677,13 @@
                        :node-ids [(:id other-node) (:id node)]})))))
 
 (defn- ->query-nodes
-  "Returns the map a query node is found by, of `beta-nodes`: under its name, its query, and each
-   query it was transformed from by the production transform, see `transform-session-production`."
+  "Returns the map a query node is found by, of `beta-nodes`: under its name and its query."
   [beta-nodes]
   (->> (for [node beta-nodes
              :when (= QueryNode (type node))
              :let [query-map (:query node)
                    query-name (:name query-map)]
-             query-key (cond-> (into [query-map] (-> query-map meta ::originals))
+             query-key (cond-> [query-map]
                          query-name (conj query-name))]
          [query-key node])
        (reduce add-query-node! (hf/mut-map))
@@ -1946,7 +1902,7 @@
                  hierarchies]} (->> (mapcat load-source* sources)
                                     (group-by classify-load-type))
          productions-unique (-> productions
-                                transform-session-productions
+                                transform/transform-session-productions
                                 (add-production-load-data options)
                                 (dedupe-productions (expr/get-expr-strict-equiv-fn options)))
          productions-sorted (with-meta
