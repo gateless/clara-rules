@@ -401,3 +401,81 @@
         (is (every? (fn [{:keys [expr-kind compilation-ctx]}]
                       (seq? (get compilation-ctx expr-kind)))
                     @restored-wrapped))))))
+
+(def ^:private string-length-rule
+  (dsl/parse-rule [[:in/a [{:keys [s]}] (= ?n (.length ^String s))]]
+                  (r/insert! {:type :out :n ?n})))
+
+(def ^:private char-sequence-length-rule
+  ;; `=` to `string-length-rule`, but not strictly equivalent: only the type hint differs.
+  (dsl/parse-rule [[:in/a [{:keys [s]}] (= ?n (.length ^CharSequence s))]]
+                  (r/insert! {:type :out :n ?n})))
+
+(defn- build-session
+  [productions & options]
+  (com/mk-session (into [productions :fact-type-fn :type :cache false] options)))
+
+(defn- get-production-count
+  [session]
+  (-> session eng/components :rulebase :productions count))
+
+(defn- fire-out-query-results
+  "The `?out` of each result of `out-query`, duplicates kept, after `facts` are inserted and fired."
+  [session & facts]
+  (mapv :?out (-> session (r/insert-all facts) r/fire-rules (r/query out-query))))
+
+(deftest test-productions-are-deduped-by-strict-equivalence
+  (testing "strictly equivalent productions are one production, whatever their source position"
+    (let [moved-rule (update string-length-rule :rhs vary-meta assoc :line 1000)
+          session (build-session [string-length-rule moved-rule out-query])]
+      (is (= 2 (get-production-count session)))
+      (is (= [{:type :out :n 3}]
+             (fire-out-query-results session {:type :in/a :s "abc"})))))
+  (testing "productions that only `=` equates are kept apart, since they compile differently"
+    (let [session (build-session [string-length-rule char-sequence-length-rule out-query])]
+      (is (= 3 (get-production-count session)))
+      (is (= [{:type :out :n 3} {:type :out :n 3}]
+             (fire-out-query-results session {:type :in/a :s "abc"})))))
+  (testing "`:expr-strict-equiv-fn` `identity` dedupes by `=`, as earlier versions did"
+    (let [session (build-session [string-length-rule char-sequence-length-rule out-query]
+                                 :expr-strict-equiv-fn identity)]
+      (is (= 2 (get-production-count session)))))
+  (testing "named productions that only `=` equates have non-unique names"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Non-unique production names"
+                          (build-session [(assoc string-length-rule :name "dup")
+                                          (assoc char-sequence-length-rule :name "dup")])))))
+
+;; Defined at the top level: in a `let`, `dsl/parse-query` would capture the locals as an `:env`.
+(def ^:private string-length-query
+  (dsl/parse-query [] [[?out <- :out (= 3 (.length ^String (:s this)))]]))
+
+(def ^:private char-sequence-length-query
+  (dsl/parse-query [] [[?out <- :out (= 3 (.length ^CharSequence (:s this)))]]))
+
+(deftest test-ambiguous-query-maps-throw
+  (is (= string-length-query char-sequence-length-query))
+  (is (thrown-with-msg? clojure.lang.ExceptionInfo #"ambiguous"
+                        (build-session [string-length-query char-sequence-length-query]))
+      "two query nodes, which a query by the map cannot tell apart"))
+
+(def ^:private before-marker-query
+  (dsl/parse-query [] [[?out <- :out (= :before (:marker this))]]))
+
+(def ^:private after-marker-query
+  (dsl/parse-query [] [[?out <- :out (= :after (:marker this))]]))
+
+(def ^:private after-marker-rule
+  (dsl/parse-rule [[:in/a [{:keys [v]}] (= ?v v)]]
+                  (r/insert! {:type :out :v ?v :marker :after})))
+
+(deftest test-productions-are-deduped-after-the-production-transform
+  (let [session (call-with-production-transform
+                 replace-before-marker-transform
+                 #(build-session [after-marker-rule before-marker-query after-marker-query]))
+        fired (-> session (r/insert {:type :in/a :v 1}) r/fire-rules)]
+    (is (= 2 (get-production-count session))
+        "the transformed query is the other query, so they are one production")
+    (is (= [{:type :out :v 1 :marker :after}]
+           (mapv :?out (r/query fired before-marker-query))
+           (mapv :?out (r/query fired after-marker-query)))
+        "both queries find the one query node")))

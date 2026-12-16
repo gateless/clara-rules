@@ -73,8 +73,8 @@
   "Returns `production` transformed by `transform-fn`, the global production transform fn, see
    `expr/set-global-production-transform-opts!`, for `mk-session`, or `production` itself when
    that changes nothing. A transformed rule whose `:rhs` changed has no `:handler`, so its RHS is
-   compiled from the new form. A transformed query keeps the original as `::original` in its
-   metadata, so it can be found by either, see `build-network`."
+   compiled from the new form. A transformed query keeps the original in the set `::originals` in
+   its metadata, so it can be found by either, see `build-network`."
   [transform-fn production]
   (let [transformed (transform-fn production)]
     (cond
@@ -87,7 +87,7 @@
         (dissoc :handler))
 
       :else
-      (vary-meta transformed assoc ::original production))))
+      (vary-meta transformed assoc ::originals #{production}))))
 
 (defn- transform-session-productions
   "Returns `productions`, each transformed by the global production transform fn, see
@@ -96,6 +96,39 @@
   (if-let [transform-fn (expr/get-production-transform-fn)]
     (mapv (partial transform-session-production transform-fn) productions)
     productions))
+
+(defn- merge-production-originals
+  "Returns `kept`, a production, with the `::originals` of `removed`, a production strictly
+   equivalent to it, added to its own, see `transform-session-production`."
+  [kept removed]
+  (if-let [removed-originals (-> removed meta ::originals)]
+    (vary-meta kept update ::originals (fnil set/union #{}) removed-originals)
+    kept))
+
+(defn- dedupe-productions
+  "Returns `productions` in order, without each production that is strictly equivalent to an earlier
+   one, compared by `expr-strict-equiv-fn`, the `:expr-strict-equiv-fn` option of `mk-session`, as
+   network nodes are. A production's own metadata is left out of the comparison: it holds what
+   `mk-session` adds, such as the load order, not what the production compiles to. The production
+   kept gets the `::originals` of those removed, see `merge-production-originals`.
+
+   Productions that only `=` equates, e.g. two whose conditions differ only by a type hint, are kept
+   apart, since they compile to different code."
+  [productions expr-strict-equiv-fn]
+  (let [{:keys [production-keys key->production]}
+        (reduce (fn add-production [{:keys [key->production] :as acc} production]
+                  (let [production-key (expr-strict-equiv-fn (with-meta production nil))]
+                    (if-let [kept (get key->production production-key)]
+                      (assoc-in acc
+                                [:key->production production-key]
+                                (merge-production-originals kept production))
+                      (-> acc
+                          (update :production-keys conj production-key)
+                          (assoc-in [:key->production production-key] production)))))
+                {:production-keys []
+                 :key->production {}}
+                productions)]
+    (mapv key->production production-keys)))
 
 ;; Protocol for loading a source of rules and fact hierarchies.
 (defprotocol IClaraSource
@@ -165,8 +198,6 @@
                              edata \newline)
                         edata
                         e))))))
-
-;; Public API implemented in `expr`, each by the function of the same name with a `*` suffix.
 
 (def effective-type
   "Returns the class the fact type `type` names when it is a symbol, else `type` itself. Memoized."
@@ -1667,6 +1698,41 @@
       (comp (partial apply set/union) (juxt ancestors-fn hierarchy-fn))
       (or ancestors-fn hierarchy-fn ancestors))))
 
+(defn- add-query-node!
+  "Adds `node` under `query-key` to `query-nodes`, a mutable map, and returns it. Throws when another
+   query node is under a key `=` to it already: queries that only `=` equates, such as two unnamed
+   queries whose conditions differ only by a type hint, are different productions with their own
+   nodes, see `dedupe-productions`, which a query given by its map cannot tell apart."
+  [query-nodes [query-key node]]
+  (let [other-node (get query-nodes query-key)]
+    (cond
+      (nil? other-node)
+      (doto query-nodes
+        (hf/assoc! query-key node))
+
+      (identical? other-node node)
+      query-nodes
+
+      :else
+      (throw (ex-info (str "Different queries are found by the same query map, so a query by it is "
+                           "ambiguous. Give the queries distinct names.")
+                      {:query query-key
+                       :node-ids [(:id other-node) (:id node)]})))))
+
+(defn- ->query-nodes
+  "Returns the map a query node is found by, of `beta-nodes`: under its name, its query, and each
+   query it was transformed from by the production transform, see `transform-session-production`."
+  [beta-nodes]
+  (->> (for [node beta-nodes
+             :when (= QueryNode (type node))
+             :let [query-map (:query node)
+                   query-name (:name query-map)]
+             query-key (cond-> (into [query-map] (-> query-map meta ::originals))
+                         query-name (conj query-name))]
+         [query-key node])
+       (reduce add-query-node! (hf/mut-map))
+       hf/persistent!))
+
 (sc/defn build-network :- Rulebase
   "Constructs the network from compiled beta tree and condition functions."
   [id-to-node :- schema/MutableLongHashMap
@@ -1684,17 +1750,7 @@
                                :when (= ProductionNode (type node))]
                            node)
 
-        ;; A query is found by its name, and by the query itself. A query transformed by the
-        ;; production transform is found by the original too, see `transform-session-production`.
-        query-nodes (->> (for [node beta-nodes
-                               :when (= QueryNode (type node))
-                               :let [query-map (:query node)
-                                     query-name (:name query-map)
-                                     original-query (-> query-map meta ::original)]]
-                           (cond-> [[query-map node]]
-                             query-name (conj [query-name node])
-                             original-query (conj [original-query node])))
-                         (into (hf/hash-map) cat))
+        query-nodes (->query-nodes beta-nodes)
         alpha-map (hf/mut-map)]
     ;; Merge the alpha nodes into a multi-map of type to its alpha nodes. Each type's alpha nodes are
     ;; a list, so each node is added to the front and the list ends up in the reverse order of
@@ -1889,10 +1945,10 @@
          {:keys [productions
                  hierarchies]} (->> (mapcat load-source* sources)
                                     (group-by classify-load-type))
-         productions-loaded (-> productions
+         productions-unique (-> productions
                                 transform-session-productions
-                                (add-production-load-data options))
-         productions-unique (hs/set productions-loaded)
+                                (add-production-load-data options)
+                                (dedupe-productions (expr/get-expr-strict-equiv-fn options)))
          productions-sorted (with-meta
                               (into (sorted-set-by production-load-order-comp) productions-unique)
                               ;; Store the name of the custom comparator for durability.

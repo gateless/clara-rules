@@ -242,12 +242,15 @@
   its expression cache key. Defaults to hash.
 
   * :expr-strict-equiv-fn - a function of a node description returning the value compared to decide
-  which network nodes share: nodes share when these values are equal by = and hash.
-  A description is arbitrary Clojure data: a beta condition node map, or a [condition env] vector
-  for an alpha node. Defaults to a function from clara.rules.compiler.expr/->expr-strict-equiv-builder,
-  so nodes share only when their descriptions, :env included, are strictly equivalent as it
-  describes. Pass another function from it to skip different metadata keys, or identity to compare
-  descriptions by = as earlier versions did.
+  which network nodes share: nodes share when these values are equal by = and hash. A description is
+  arbitrary Clojure data: a beta condition node map, or a [condition env] vector for an alpha node.
+  Defaults to a function from clara.rules.compiler.expr/->expr-strict-equiv-builder, so nodes share
+  only when their descriptions, :env included, are strictly equivalent as it describes. Pass another
+  function from it to skip different metadata keys, or identity to compare descriptions by =. The
+  productions given are deduped by the same function, each without its own metadata: strictly
+  equivalent productions are one production, while productions that only = equates are kept apart.
+  Two such unnamed queries cannot be told apart by a query of the map, so a session that has both
+  throws; give them distinct names.
 
   * :ancestors-fn - a function that returns a collection of ancestors for a given type. Defaults to
   Clojure's ancestors function. A fact of a given type will match any rule that uses one of that type's
@@ -286,8 +289,8 @@
   optionally with :as, is compiled to keyword lookups on the fact, with no let to macroexpand, which
   compiles faster. It assumes the fact is a map: a fact that is a seq is not converted to a map, as
   Clojure's map destructuring would. When false, every fact destructuring is compiled through
-  clojure.core/let as in earlier versions. Defaults to true. It changes only how expressions are
-  built, so a restored session is as it was built.
+  regular clojure.core/let. Defaults to true. It changes only how expressions are built, so a
+  restored session is as it was built.
 
   * :node-fn-wrapper - optional, a function called as (node-fn-wrapper wrapper-args node-fn) for each
   compiled node fn, which returns the fn the node uses instead, e.g. to instrument the nodes.
