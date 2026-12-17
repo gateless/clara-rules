@@ -76,13 +76,14 @@
                                                  (swap! hashed inc)
                                                  (hash x))])]
     (testing "each expression is keyed by its kind, RHS namespace and strictly equivalent form"
-      (is (seq @expr-cache))
-      (is (every? (fn [[_ _ form-key]] (instance? ExprStrictEquiv form-key)) (keys @expr-cache)))
-      ;; `out-query`'s production node has an RHS with no namespace.
-      (is (= #{[:alpha-expr nil] [:action-expr 'clara.test-expr-cache] [:action-expr nil]}
-             (into #{}
-                   (map (fn [[expr-kind nspace]] [expr-kind nspace]))
-                   (keys @expr-cache)))))
+      (let [cached @expr-cache]
+        (is (seq cached))
+        (is (every? (fn [[_ _ form-key]] (instance? ExprStrictEquiv form-key)) (keys cached)))
+        ;; `out-query`'s production node has an RHS with no namespace.
+        (is (= #{[:alpha-expr nil] [:action-expr 'clara.test-expr-cache] [:action-expr nil]}
+               (into #{}
+                     (map (fn [[expr-kind nspace]] [expr-kind nspace]))
+                     (keys cached))))))
     (testing "`:hash-expr-fn` keys no expression"
       (is (zero? @hashed)))
     (testing "the compilation-ctxs hold no key"
@@ -111,7 +112,7 @@
 
 (defn- build-test-condition-session
   "Builds a session of two rules that share a test condition, with `opts` added to the options of
-   `clara.rules.compiler/mk-session`."
+   `com/mk-session`."
   [opts]
   (com/mk-session (into [[(->rule-with-test-condition "rule-x" :in/x)
                           (->rule-with-test-condition "rule-y" :in/y)
@@ -258,7 +259,7 @@
    (list fn-head (with-meta fn-name fn-name-meta) '[?__token__ ?__env__] true)))
 
 (defn- restore-test-exprs
-  "Restores test node expressions `[node-id expr]` with `clara.rules.durability/reconstruct-node-expr-fn-lookup`."
+  "Restores test node expressions `[node-id expr]` with `d/reconstruct-node-expr-fn-lookup`."
   [node-id+exprs]
   (-> (into {}
             (map (fn [[node-id expr]]
@@ -485,3 +486,96 @@
     (testing "when it is not there, the RHS is eval'd"
       (is (= #{{:?out {:type :out :v 2}}}
              (fire-out-query session {:type :in/a :v 1}))))))
+
+(deftest test-false-compile-equiv-fn-shares-unlike-nil
+  ;; Only `nil` means "share with nothing"; `false` is a regular sharing key everywhere.
+  (let [make-id-fn #(let [c (atom 0)] (fn [] (swap! c inc)))
+        rules #{(->rule-with-test-condition "rule-x" :in/x)
+                (->rule-with-test-condition "rule-y" :in/y)}]
+    (testing "beta and alpha graphs share nodes keyed by `false`"
+      ;; Under root 0, both rules' first condition share 1 beta node, and both test nodes share 1.
+      ;; Plus the virtual root 0 -> 3 entries in :id-to-condition-node.
+      (let [false-beta (com/to-beta-graph rules
+                                          (make-id-fn)
+                                          {:compile-equiv-fn (constantly false)})
+            two-fact-beta (com/to-beta-graph rules (make-id-fn))]
+        (is (= 3 (count (:id-to-condition-node false-beta))))
+        (is (= 1 (count (com/to-alpha-graph two-fact-beta
+                                            (make-id-fn)
+                                            {:compile-equiv-fn (constantly false)})))
+            "`false` shares alpha nodes")
+        (is (= 2 (count (com/to-alpha-graph two-fact-beta
+                                            (make-id-fn)
+                                            {:compile-equiv-fn (constantly nil)})))
+            "`nil` shares no alpha nodes")))
+    (testing "expressions keyed by `false` share one fn and cache under `false`"
+      (let [expr-cache (cache/basic-cache-factory {})
+            compiled (com/compile-exprs {[1 :test-expr] ['(fn* [] true) {}]
+                                         [2 :test-expr] ['(fn* [] false) {}]}
+                                        {:compiler-cache expr-cache
+                                         :compile-equiv-fn (constantly false)})]
+        (is (identical? (first (get compiled [1 :test-expr]))
+                        (first (get compiled [2 :test-expr]))))
+        (is (= #{[:test-expr nil false]} (set (keys @expr-cache))))))
+    (testing "productions keyed by `false` are deduped"
+      (let [unnamed-a (dissoc rule-a :name)
+            unnamed-b (dissoc rule-b :name)
+            session (com/mk-session [[unnamed-a unnamed-b]
+                                     :fact-type-fn :type
+                                     :cache false
+                                     :compiler-cache false
+                                     :compile-equiv-fn (constantly false)])]
+        (is (= 1 (count (-> session eng/components :rulebase :productions))))))))
+
+(deftest test-restore-with-compile-equiv-fn
+  (let [session (com/mk-session [[rule-a rule-b out-query]
+                                 :fact-type-fn :type
+                                 :cache false
+                                 :compiler-cache false])]
+    (testing "restoring with `(constantly nil)` shares no fns and populates no expression cache"
+      (let [expr-cache (cache/basic-cache-factory {})
+            restored-rb (rulebase-serde session {:fact-type-fn :type
+                                                 :compiler-cache expr-cache
+                                                 :compile-equiv-fn (constantly nil)})
+            restored-session (d/assemble-restored-session restored-rb {})
+            rhs-fns (get-rhs-fns-by-rule restored-session)]
+        (is (empty? @expr-cache))
+        (is (not (identical? (get rhs-fns "rule-a") (get rhs-fns "rule-b"))))
+        (is (= #{{:?out {:type :out :v 2}} {:?out {:type :out :v 3}}}
+               (fire-out-query restored-session {:type :in/a :v 1} {:type :in/b :v 2})))))
+    (testing "restoring with default `:compile-equiv-fn` shares equal RHS fns"
+      (let [expr-cache (cache/basic-cache-factory {})
+            restored-rb (rulebase-serde session {:fact-type-fn :type
+                                                 :compiler-cache expr-cache})
+            restored-session (d/assemble-restored-session restored-rb {})
+            rhs-fns (get-rhs-fns-by-rule restored-session)]
+        (is (seq @expr-cache))
+        (is (identical? (get rhs-fns "rule-a") (get rhs-fns "rule-b")))
+        (is (= #{{:?out {:type :out :v 2}} {:?out {:type :out :v 3}}}
+               (fire-out-query restored-session {:type :in/a :v 1} {:type :in/b :v 2})))))))
+
+(deftest test-deterministic-dedupe-and-eval-order
+  (let [core-eval eval]
+    (testing "of equal-keyed expressions, the lowest `[node-id expr-kind]` is always eval'd"
+      (let [entry-2 [[2 :test-expr] [(with-meta '(fn* [] :ok) {:line 2}) {}]]
+            entry-10 [[10 :test-expr] [(with-meta '(fn* [] :ok) {:line 10}) {}]]]
+        (doseq [entries [[entry-10 entry-2]
+                         [entry-2 entry-10]]]
+          (let [evaled-lines (atom [])
+                key->expr (apply array-map (apply concat entries))]
+            (with-redefs [eval (fn [forms]
+                                 (swap! evaled-lines into (map (comp :line meta) forms))
+                                 (core-eval forms))]
+              (com/compile-exprs key->expr {:compiler-cache false}))
+            (is (= [2] @evaled-lines))))))
+    (testing "distinct expressions in one namespace are eval'd in ascending `[node-id expr-kind]` order"
+      (let [evaled-results (atom [])
+            key->expr (array-map [30 :test-expr] ['(fn* [] 30) {}]
+                                 [10 :test-expr] ['(fn* [] 10) {}]
+                                 [20 :test-expr] ['(fn* [] 20) {}])]
+        (with-redefs [eval (fn [forms]
+                             (let [fns (core-eval forms)]
+                               (swap! evaled-results into (map #(%) fns))
+                               fns))]
+          (com/compile-exprs key->expr {:compiler-cache false}))
+        (is (= [10 20 30] @evaled-results))))))

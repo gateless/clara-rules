@@ -270,9 +270,9 @@
   * :unroll-fact-destructuring - When true, a condition's fact destructuring of only {:keys [...]},
   optionally with :as, is compiled to keyword lookups on the fact, with no let to macroexpand, which
   compiles faster. It assumes the fact is a map: a fact that is a seq is not converted to a map, as
-  Clojure's map destructuring would. When false, every map or vector fact destructuring is compiled
-  through regular clojure.core/let. Defaults to true. It changes only how expressions are built, so a
-  restored session is as it was built.
+  Clojure's map destructuring would. When false, fact destructuring forms are not unrolled and
+  compile through clojure.core/let as before. Defaults to true. It changes only how expressions are
+  built, so a restored session is as it was built.
 
   * :node-fn-wrapper - optional, a function called as (node-fn-wrapper wrapper-args node-fn) for each
   compiled node fn, which returns the fn the node uses instead, e.g. to instrument the nodes.

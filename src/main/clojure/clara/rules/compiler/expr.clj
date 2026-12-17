@@ -175,7 +175,7 @@
    production, or share one compiled fn. Return equal keys only for forms whose evaluated behavior is
    equivalent, and nil for a form that shares with nothing. An expression's key is combined with its
    kind and the namespace of an RHS, so equal forms of different kinds or namespaces share no fn. A
-   precompiled RHS, as from `clara.rules/defrule`, is used as it is and never keyed. `identity` keys
+   precompiled RHS, as from `clara.rules/defrule`, is used as it is and never keyed. `:form` keys
    by `=`, which equates some forms that compile differently.
 
    The returned fn wraps the map's `:form` in an `ExprStrictEquiv`, ignoring the map's other keys.

@@ -70,12 +70,13 @@
 (defn- ->async-rhs
   "Returns `rhs` run in `futurama.core/async`, for testing async actions, or `rhs` itself when it
    already is. An RHS transform fn, see `transform/set-global-transform-opts!`, so it is idempotent:
-   the wrapped RHS is marked in its metadata."
+   it checks the form's head rather than metadata, so another transform that drops metadata cannot
+   cause it to wrap twice."
   [rhs _production]
-  (if (-> rhs meta ::async-rhs)
+  (if (and (seq? rhs) (= `async (first rhs)))
     rhs
     (with-meta `(async ~rhs)
-      (assoc (meta rhs) ::async-rhs true))))
+      (meta rhs))))
 
 (defn- call-with-async-actions
   "Calls `f` with every RHS compiled as an async action, see `->async-rhs`. An RHS transform fn

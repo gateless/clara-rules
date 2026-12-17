@@ -221,13 +221,16 @@
 
 (defn- qualify-tag
   "Returns the type hint `tag` as the full name of the class it names, e.g. `String` as
-   `java.lang.String`, or `tag` itself when it names no class, e.g. the primitive `long`."
+   `java.lang.String`, or `tag` itself when it names no class, e.g. the primitive `long`. An array
+   class hint, e.g. `String/1`, returns its class name as a string, e.g. `\"[Ljava.lang.String;\"`,
+   since a symbol of that name is not readable."
   [tag]
   (let [resolved (when (symbol? tag)
                    (resolve tag))]
-    (if (class? resolved)
-      (-> resolved Class/.getName symbol)
-      tag)))
+    (cond
+      (not (class? resolved)) tag
+      (Class/.isArray resolved) (Class/.getName resolved)
+      :else (-> resolved Class/.getName symbol))))
 
 (defn- qualify-meta
   "Qualify metadata associated with the symbol."
@@ -406,8 +409,8 @@
 
 (defn- ->rule-handler-form
   "Returns the `fn` form named `rule-name` of the RHS of `rule-map`, a rule as data, compiled with
-   its bindings and its `:env`, as `clara.rules.compiler/mk-session` compiles the RHS when the rule
-   has no `:handler`."
+   its bindings and its `:env`, as `com/mk-session` compiles the RHS when the rule has no
+   `:handler`."
   [rule-name rule-map]
   (let [{:keys [bindings]} (com/build-rule-node rule-map)]
     (expr/compile-action {:action-name rule-name

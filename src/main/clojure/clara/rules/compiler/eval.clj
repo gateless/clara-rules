@@ -167,9 +167,9 @@
 
    Every expression is first looked up, see `prepare-expr`, and only those left are eval'd. An
   expression found in `expr-cache` under its key, see `build-cache-key`, is not eval'd again.
-  Expressions with equal keys share one compiled fn: the first of them, in namespace order, is
-  eval'd once, also without an `expr-cache`. An expression without a key is neither looked up,
-  shared nor cached.
+  Expressions with equal keys share one compiled fn: the first of them, in `:node-expr-key`
+  (`[node-id expr-kind]`) order, is eval'd once, also without an `expr-cache`. An expression without
+  a key is neither looked up, shared nor cached.
 
    The expressions left are eval'd in full batches, see `eval-prepared-exprs`.
 
@@ -181,7 +181,7 @@
   * `:try-eval-fn` - a fn of an expression and its compilation-ctx that evals it alone, reporting a
   failure with that context. Used when a batch fails to eval.
 
-  * `:expr-cache` - the cache atom of compiled fns, or nil for none.
+  * `:expr-cache` - the cache atom of compiled fns, or nil/false for none.
 
   * `:forms-per-eval` - the max number of expressions eval'd together as one batch.
 
@@ -195,11 +195,12 @@
         {:keys [compiled prepared]} (->> key->expr
                                          (mapv (partial prepare-expr prepare-opts))
                                          (group-by first))
-        ;; In namespace order, so that of expressions with equal keys, the first in that order is eval'd.
-        ;; Sorted after lookup, so only the expressions left to eval are.
+        ;; In `[node-id expr-kind]` order, so that deduping equal keys and batching within each
+        ;; namespace are deterministic regardless of `key->expr`'s map order. Sorted after lookup,
+        ;; so only the expressions left to eval are.
         prepared (->> prepared
                       (map second)
-                      (sort-by (comp :ns :compilation-ctx))
+                      (sort-by :node-expr-key)
                       vec)
         ;; Nothing is prepared when every expression is precompiled, cached or read-only. No namespace
         ;; is then needed, and need not exist, as when a rulebase is restored from a warm cache before

@@ -26,7 +26,7 @@
    and every session made, after they are set. nil clears them. Returns nil.
 
    * `:transform-rhs-fn` - optional, a fn called as `(transform-rhs-fn rhs production)` with the RHS
-     form of a rule and the rule, see `clara.rules.schema/Production`, that returns the RHS form to
+     form of a rule and the rule, see `clara.rules.schema/Rule`, that returns the RHS form to
      compile instead. It must be deterministic and idempotent, and return a form, not nil or false,
      which throws. Returning `rhs` itself when it changes nothing is not required, but is cheaper.
      At definition time, the rule's `:env` and `:props` values are unevaluated forms, e.g. the

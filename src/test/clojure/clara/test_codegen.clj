@@ -13,11 +13,14 @@
             [clara.rules.compiler.expr :as expr]
             [clara.rules.compiler.transform :as transform]
             [clara.rules.durability :as d]
+            [clara.rules.durability.fressian :as df]
             [clara.rules.dsl :as dsl]
             [clara.rules.engine :as eng]
+            [clara.tools.testing-utils :as tu]
             [clojure.core.cache.wrapped :as cache]
             [clojure.test :refer [deftest is testing]]
-            [clojure.walk :as walk]))
+            [clojure.walk :as walk])
+  (:import [java.io ByteArrayInputStream ByteArrayOutputStream]))
 
 (def ^:private out-query
   (dsl/parse-query [] [[?out <- :out]]))
@@ -445,32 +448,55 @@
       (swap! called update expr-kind (fnil inc 0))
       (apply node-fn args))))
 
+(defn- rulebase-serde
+  [session opts]
+  (with-open [out (ByteArrayOutputStream.)]
+    (d/serialize-rulebase session (df/create-session-serializer out))
+    (with-open [in (ByteArrayInputStream. (.toByteArray out))]
+      (d/deserialize-rulebase (df/create-session-serializer in) opts))))
+
 (deftest test-node-fn-wrapper
   (let [wrapped (atom [])
         called (atom {})
         node-fn-wrapper (->counting-node-fn-wrapper wrapped called)
         {:keys [session]} (build-session-recording-exprs (->env-productions 10 1)
                                                          {:node-fn-wrapper node-fn-wrapper})
+        wrapped-calls @wrapped
         all-expr-kinds #{:alpha-expr :test-expr :join-filter-expr :accum-expr :action-expr}]
-    (is (= all-expr-kinds (into #{} (map :expr-kind) @wrapped))
+    (is (= all-expr-kinds (into #{} (map :expr-kind) wrapped-calls))
         "every node fn is wrapped")
-    (is (every? (comp int? :node-id) @wrapped))
-    (is (every? (comp :compile-ctx :compilation-ctx) @wrapped)
+    (is (every? (comp int? :node-id) wrapped-calls))
+    (is (every? (comp :compile-ctx :compilation-ctx) wrapped-calls)
         "the wrapper sees the compile-ctx at build")
     (is (= #{{:type :out :v 3 :w 5 :n 1 :offset 1}}
            (fire-out-query session {:type :in/a :v 3} {:type :in/b :w 5} {:type :in/c :w 2})))
     (is (= all-expr-kinds (set (keys @called)))
         "the session calls the wrapped fns")
-    (testing "a restored rulebase's node fns are wrapped too, the stored expressions in hand"
+    (testing "a restored rulebase's node fns are wrapped too, end-to-end through durability"
       (let [restored-wrapped (atom [])
-            expr-lookup (-> session eng/components :rulebase :node-expr-fn-lookup (update-vals second))]
-        (d/reconstruct-node-expr-fn-lookup expr-lookup
-                                           {:node-fn-wrapper (->counting-node-fn-wrapper restored-wrapped (atom {}))
-                                            :compiler-cache false})
-        (is (= (count @wrapped) (count @restored-wrapped)))
+            restored-called (atom {})
+            restored-rb (rulebase-serde session
+                                        {:fact-type-fn :type
+                                         :compiler-cache false
+                                         :node-fn-wrapper (->counting-node-fn-wrapper restored-wrapped
+                                                                                      restored-called)})
+            restored-wrapped-calls @restored-wrapped
+            restored-session (d/assemble-restored-session restored-rb {})]
+        (is (= (count wrapped-calls) (count restored-wrapped-calls)))
         (is (every? (fn [{:keys [expr-kind compilation-ctx]}]
                       (seq? (get compilation-ctx expr-kind)))
-                    @restored-wrapped))))
+                    restored-wrapped-calls))
+        (is (= #{{:type :out :v 3 :w 5 :n 1 :offset 1}}
+               (fire-out-query restored-session {:type :in/a :v 3} {:type :in/b :w 5} {:type :in/c :w 2})))
+        (is (= all-expr-kinds (set (keys @restored-called)))
+            "the restored session calls the newly wrapped fns, including :accum-expr")))
+    (testing "a rulebase restored without :node-fn-wrapper does not retain previously wrapped fns"
+      (let [called-before @called
+            restored-rb (rulebase-serde session {:fact-type-fn :type :compiler-cache false})
+            restored-session (d/assemble-restored-session restored-rb {})]
+        (is (= #{{:type :out :v 3 :w 5 :n 1 :offset 1}}
+               (fire-out-query restored-session {:type :in/a :v 3} {:type :in/b :w 5} {:type :in/c :w 2})))
+        (is (= called-before @called))))
     (testing "a rulebase restored read-only or query-only is not wrapped"
       (let [expr-lookup (-> session eng/components :rulebase :node-expr-fn-lookup (update-vals second))]
         (doseq [read-only-opt [:read-only? :query-only?]]
@@ -569,9 +595,9 @@
       (is (= 3 (get-production-count session)))
       (is (= [{:type :out :n 3} {:type :out :n 3}]
              (fire-out-query-results session {:type :in/a :s "abc"})))))
-  (testing "`:compile-equiv-fn` `identity` dedupes by `=`, as earlier versions did"
+  (testing "`:compile-equiv-fn` `:form` dedupes by `=`, as earlier versions did"
     (let [session (build-session [string-length-rule char-sequence-length-rule out-query]
-                                 :compile-equiv-fn identity)]
+                                 :compile-equiv-fn :form)]
       (is (= 2 (get-production-count session)))))
   (testing "named productions that only `=` equates have non-unique names"
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Non-unique production names"
@@ -610,15 +636,92 @@
 
 (deftest test-type-hints-in-a-parsed-rule
   ;; Eval'd, so that a parse that throws fails this test rather than the loading of this namespace.
-  (let [rule (binding [*ns* (the-ns 'clara.test-codegen)]
-               (eval '(clara.rules.dsl/parse-rule [[:in/a [{:keys [v s]}]
-                                                    (= ?v (inc ^long v))
-                                                    (= ?n (.length ^String s))]]
-                                                  (clara.rules/insert! {:type :out :v ?v :n ?n}))))
-        tags (into #{}
-                   (keep (comp :tag meta))
-                   (tree-seq coll? seq (-> rule :lhs first :constraints)))]
-    (is (= '#{long java.lang.String} tags)
-        "a primitive hint is kept as it is, and a class hint is qualified")
-    (is (= #{{:type :out :v 2 :n 3}}
-           (fire-out-query (build-session [rule out-query]) {:type :in/a :v 1 :s "abc"})))))
+  (testing "`dsl/parse-rule` qualifies class hints, keeps primitive hints, and uses readable string tags for arrays"
+    (let [rule (binding [*ns* (the-ns 'clara.test-codegen)]
+                 (eval '(clara.rules.dsl/parse-rule [[:in/a [{:keys [v s xs ns-arr]}]
+                                                      (= ?v (inc ^long v))
+                                                      (= ?n (.length ^String s))
+                                                      (= ?xs-len (alength ^String/1 xs))
+                                                      (= ?ns-len (alength ^long/1 ns-arr))]]
+                                                    (clara.rules/insert! {:type :out
+                                                                          :v ?v
+                                                                          :n ?n
+                                                                          :xs-len ?xs-len
+                                                                          :ns-len ?ns-len}))))
+          constraints (-> rule :lhs first :constraints)
+          tags (into #{}
+                     (keep (comp :tag meta))
+                     (tree-seq coll? seq constraints))]
+      (is (= '#{long java.lang.String "[Ljava.lang.String;" "[J"} tags)
+          "primitive hints stay symbols, class hints are qualified, array hints are readable strings")
+      (is (= constraints
+             (read-string (binding [*print-meta* true] (pr-str constraints))))
+          "constraints with metadata round-trip cleanly through print/read")
+      (is (= #{{:type :out :v 2 :n 3 :xs-len 2 :ns-len 3}}
+             (fire-out-query (build-session [rule out-query])
+                             {:type :in/a
+                              :v 1
+                              :s "abc"
+                              :xs (into-array String ["a" "b"])
+                              :ns-arr (long-array [1 2 3])})))))
+  (testing "`r/defrule` supports primitive and Clojure 1.12 array hints"
+    (try
+      (binding [*ns* (the-ns 'clara.test-codegen)]
+        (eval '(clara.rules/defrule hinted-defrule
+                 [:in/a [{:keys [v xs]}]
+                  (= ?v (inc ^long v))
+                  (= ?xs-len (alength ^String/1 xs))]
+                 =>
+                 (clara.rules/insert! {:type :out :v ?v :xs-len ?xs-len}))))
+      (let [rule ((ns-resolve 'clara.test-codegen 'hinted-defrule))]
+        (is (= #{{:type :out :v 2 :xs-len 2}}
+               (fire-out-query (build-session [rule out-query])
+                               {:type :in/a :v 1 :xs (into-array String ["a" "b"])}))))
+      (finally
+        (ns-unmap 'clara.test-codegen 'hinted-defrule)))))
+
+(deftest test-generated-forms-shadowing-order
+  ;; Locks down the shadowing precedences that the unrolled `let*` bindings preserve:
+  ;; * `:keys` shadows `:as` in fact destructuring
+  ;; * fact destructuring shadows `:env`
+  ;; * token bindings shadow `:env` in `:test`
+  ;; * `:env` shadows token bindings in an RHS
+  (let [rule {:name "shadowing-rule"
+              :ns-name (ns-name *ns*)
+              :env {:shared :from-env
+                    :?v :from-env}
+              :lhs [{:type :in/a
+                     :args '[{:keys [v] :as v}]
+                     :constraints '[(= ?v v)]}
+                    {:type :in/b
+                     :args '[{:keys [shared]}]
+                     :constraints '[(= ?shared shared)]}
+                    {:constraints '[(= ?v 42)]}]
+              :rhs '(clara.rules/insert! {:type :out :rhs-v ?v :shared ?shared})}
+        {:keys [session]} (build-session-recording-exprs [rule out-query])]
+    (is (= #{{:type :out :rhs-v :from-env :shared :from-fact}}
+           (fire-out-query session
+                           {:type :in/a :v 42}
+                           {:type :in/b :shared :from-fact})))))
+
+(deftest test-async-actions-transform-idempotent-with-metadata-stripping-transform
+  ;; A pre-existing `:transform-rhs-fn` that rebuilds forms without preserving metadata
+  ;; (such as `walk/postwalk`) must not cause `tu/call-with-async-actions` to wrap an
+  ;; already-async RHS a second time when `mk-session` transforms a `defrule` rule again.
+  (let [strip-meta-and-replace (fn [rhs _production]
+                                 (walk/postwalk #(if (= :before %) :after %) rhs))]
+    (try
+      (call-with-rhs-transform
+       strip-meta-and-replace
+       (fn []
+         (#'tu/call-with-async-actions
+          (fn []
+            (let [rule (eval-marker-rule)
+                  {:keys [exprs]} (build-session-recording-exprs [rule out-query])]
+              (is (= 'futurama.core/async (first (:rhs rule))))
+              (is (not= 'futurama.core/async (first (second (:rhs rule))))
+                  "the RHS is wrapped once, not nested")
+              (is (empty? (get-rule-rhs-exprs exprs))
+                  "the second pass at `mk-session` sees the RHS unchanged and keeps its precompiled handler"))))))
+      (finally
+        (ns-unmap 'clara.test-codegen 'marker-rule)))))

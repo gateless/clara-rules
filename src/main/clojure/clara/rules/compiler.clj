@@ -491,7 +491,7 @@
 
 (defn- analyze-and-sort-conditions
   "Topologically sorts `conditions` so that variables needed by later conditions are bound by
-   earlier ones. Returns each condition paired with its `analyze-condition` result."
+   earlier ones. Returns the `analyze-condition` results in sorted order."
   [conditions]
   ;; Get the bound and unbound variables for all conditions and sort them.
   (let [classified-conditions (map analyze-condition conditions)]
@@ -1284,7 +1284,7 @@
 
 (sc/defn compile-exprs :- schema/NodeFnLookup
   "Takes a map in the form produced by `extract-exprs` and evaluates the values (expressions) of the
-   map in a batched manner. This allows the eval calls to be more effecient, rather than evaluating
+   map in a batched manner. This allows the eval calls to be more efficient, rather than evaluating
    each expression on its own. See https://github.com/oracle-samples/clara-rules/issues/381 for more
    details.
 
@@ -1517,8 +1517,9 @@
              :when (:type condition)]
        (hm/compute! condition-to-node-map
                     ;; A condition that shares with nothing gets a key of its own.
-                    (or (expr/->sharing-key compile-equiv-fn [condition env])
-                        [::unshared-alpha node-id])
+                    (if-some [sharing-key (expr/->sharing-key compile-equiv-fn [condition env])]
+                      sharing-key
+                      [::unshared-alpha node-id])
                     (fn add-beta-node-id
                       [_ entry]
                       (if entry

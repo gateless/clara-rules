@@ -107,7 +107,7 @@
       (is (not (strict-equiv? (->queue (with-meta 'x {:tag 'String})) (->queue 'x)))))))
 
 (defn- unwrapped-strict-equiv?
-  "Returns `clara.rules.compiler.expr/strict-equiv?` of `a` and `b` with the default ignored keys,
+  "Returns `expr/strict-equiv?` of `a` and `b` with the default ignored keys,
    without the hash check of `ExprStrictEquiv`, which tells apart most values that hash unalike."
   [a b]
   (#'expr/strict-equiv? expr/default-ignored-meta-keys a b))
@@ -254,12 +254,12 @@
                           :compile-equiv-fn (expr/->expr-strict-equiv-builder
                                                  {:ignored-meta-keys #{:line :column :file :tag}})))))))
 
-(deftest test-identity-compile-equiv-fn
+(deftest test-form-compile-equiv-fn
   (let [productions [(->order-rule "long" '(= "2" (pr-str (+ amount 1))))
                      (->order-rule "big" '(= "2" (pr-str (+ amount 1N))))]]
-    (testing "identity compares node descriptions by =, as earlier versions did"
+    (testing "`:form` compares node descriptions by =, as earlier versions did"
       (is (= {:alpha 1 :beta 3}
-             (count-nodes productions :compile-equiv-fn identity))
+             (count-nodes productions :compile-equiv-fn :form))
           "The pair = equates shares one alpha and one join node.")
       (is (= {:alpha 2 :beta 4}
              (count-nodes productions))
