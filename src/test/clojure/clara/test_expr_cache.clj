@@ -307,19 +307,34 @@
       (is (= (set (map ->form-key @calls))
              (set (keys @expr-cache)))))))
 
-(deftest test-nil-key-compiles-uncached
-  (let [expr-cache (cache/basic-cache-factory {})
-        session (com/mk-session [[rule-a rule-b out-query]
-                                 :fact-type-fn :type
-                                 :cache false
-                                 :compiler-cache expr-cache
-                                 :expr-sharing-key-fn (constantly nil)])]
-    (is (empty? @expr-cache))
-    (testing "an expression without a key shares no fn"
-      (is (not (identical? (get (get-rhs-fns-by-rule session) "rule-a")
-                           (get (get-rhs-fns-by-rule session) "rule-b")))))
-    (is (= #{{:?out {:type :out :v 2}}}
-           (fire-out-query session {:type :in/a :v 1})))))
+(deftest test-nil-or-false-key-compiles-uncached
+  (doseq [no-key [nil false]]
+    (testing (format "a %s key" (pr-str no-key))
+      (let [expr-cache (cache/basic-cache-factory {})
+            session (com/mk-session [[rule-a rule-b out-query]
+                                     :fact-type-fn :type
+                                     :cache false
+                                     :compiler-cache expr-cache
+                                     :expr-sharing-key-fn (constantly no-key)])]
+        (is (empty? @expr-cache))
+        (testing "an expression without a key shares no fn"
+          (is (not (identical? (get (get-rhs-fns-by-rule session) "rule-a")
+                               (get (get-rhs-fns-by-rule session) "rule-b")))))
+        (is (= #{{:?out {:type :out :v 2}}}
+               (fire-out-query session {:type :in/a :v 1})))))))
+
+(deftest test-unkeyed-expression-shares-with-no-keyed-one
+  ;; The key of the second expression is the node expression key of the first, which has no key.
+  (let [key->expr {[1 :test-expr] ['(fn* TN-TE-1 [] 1) {}]
+                   [2 :test-expr] ['(fn* TN-TE-2 [] 2) {}]}
+        compiled (com/compile-exprs key->expr
+                                    {:compiler-cache false
+                                     :expr-sharing-key-fn (fn [{:keys [expr]}]
+                                                            (when (= 'TN-TE-2 (second expr))
+                                                              [1 :test-expr]))})]
+    (is (= {[1 :test-expr] 1
+            [2 :test-expr] 2}
+           (update-vals compiled (fn [[compiled-fn]] (compiled-fn)))))))
 
 (deftest test-lhs-eval-namespace
   ;; An LHS leaves clojure.core symbols unqualified; they resolve to clojure.core whatever
@@ -364,6 +379,17 @@
                                      out-query])]
     (testing "the namespace is not required again"
       (is (empty? required)))
+    (testing "the RHS is eval'd"
+      (is (= #{{:?out {:type :out :v 2}}}
+             (fire-out-query session {:type :in/a :v 1}))))))
+
+(declare unbound-rule-handler)
+
+(deftest test-unbound-handler-is-not-precompiled
+  ;; As for a rule var that is only declared.
+  (let [{:keys [session]} (build-session-recording-requires
+                           [(assoc rule-a :handler `unbound-rule-handler)
+                            out-query])]
     (testing "the RHS is eval'd"
       (is (= #{{:?out {:type :out :v 2}}}
              (fire-out-query session {:type :in/a :v 1}))))))

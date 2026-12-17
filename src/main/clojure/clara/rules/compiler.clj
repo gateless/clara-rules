@@ -1015,7 +1015,7 @@
    node-id :- sc/Int]
   (= #{0} (get backward-edges node-id)))
 
-(defn ->compile-expr-opts
+(defn ^:internal ->compile-expr-opts
   "Returns the `compile-expr-opts` that the node expression generators take, see
    `expr/compile-condition`, from `options`, the options of `mk-session`, with their defaults:
 

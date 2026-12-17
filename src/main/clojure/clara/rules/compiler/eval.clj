@@ -3,10 +3,12 @@
    cache, or a batched eval.
    This namespace is for internal use and may change without notice."
   (:require [clojure.core.cache.wrapped :as cache]
-            [ham-fisted.api :as hf]))
+            [ham-fisted.api :as hf])
+  (:import [clojure.lang Var]))
 
 (defn- resolve-precompiled
-  "Returns the rule var that holds the precompiled RHS fn, or nil when it is not available.
+  "Returns the rule var that holds the precompiled RHS fn, or nil when it is not available or not
+   bound, as a var that is only declared is not.
 
    A handler whose namespace exists resolves by `find-var` alone, so a missing var costs a map
    lookup, and an alias in the compiling thread's `*ns*` cannot shadow the namespace. Only a
@@ -16,9 +18,11 @@
    classpath: requiring it would search the classpath and throw, once for every RHS of every
    compile."
   [handler]
-  (if (some-> handler namespace symbol find-ns)
-    (find-var handler)
-    (try (requiring-resolve handler) (catch Exception _ nil))))
+  (let [handler-var (if (some-> handler namespace symbol find-ns)
+                      (find-var handler)
+                      (try (requiring-resolve handler) (catch Exception _ nil)))]
+    (when (and handler-var (Var/.isBound handler-var))
+      handler-var)))
 
 (def ^:private lhs-eval-ns
   "The namespace each expression without an `:ns` is eval'd in: every LHS expression, and the RHS
@@ -106,7 +110,9 @@
                   :expr expr
                   :compilation-ctx compilation-ctx
                   :cache-key cache-key
-                  :dedupe-key (or cache-key node-expr-key)}])))
+                  ;; An expression without a key shares with no other: its node expression key is
+                  ;; unique, and tagged so that it cannot equal a key from `cache-key-fn`.
+                  :dedupe-key (or cache-key [::unshared node-expr-key])}])))
 
 (defn- batch-eval-exprs
   "Evals the `:expr` of each of `prepared` as one batch and returns a vector of tuples of the form
@@ -179,9 +185,9 @@
   in batches, and returns a map of each key to `[fn compilation-ctx]`.
 
    Every expression is first looked up, see `prepare-expr`, and only those left are eval'd. An
-  expression found in `expr-cache` under its key is not eval'd again. The key comes the fn created
-  by `->cache-key-fn`. Expressions with equal keys share one compiled fn: the first of them, in
-  namespace order, is eval'd once. With `:expr-sharing-key-fn`, they share also without an
+  expression found in `expr-cache` under its key is not eval'd again. The key comes from the fn
+  created by `->cache-key-fn`. Expressions with equal keys share one compiled fn: the first of them,
+  in namespace order, is eval'd once. With `:expr-sharing-key-fn`, they share also without an
   `expr-cache`, and an expression whose key is nil or false is neither looked up, shared nor cached.
   Without it and without an `expr-cache`, no expression is keyed or shared.
 

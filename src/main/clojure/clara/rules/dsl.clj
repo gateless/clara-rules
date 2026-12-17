@@ -219,11 +219,21 @@
           sym)
         sym))))
 
+(defn- qualify-tag
+  "Returns the type hint `tag` as the full name of the class it names, e.g. `String` as
+   `java.lang.String`, or `tag` itself when it names no class, e.g. the primitive `long`."
+  [tag]
+  (let [resolved (when (symbol? tag)
+                   (resolve tag))]
+    (if (class? resolved)
+      (-> resolved Class/.getName symbol)
+      tag)))
+
 (defn- qualify-meta
   "Qualify metadata associated with the symbol."
   [_env sym]
   (if (:tag (meta sym))
-    (vary-meta sym update :tag #(-> % resolve Class/.getName symbol))
+    (vary-meta sym update :tag qualify-tag)
     sym))
 
 (defn- resolve-vars
@@ -384,15 +394,26 @@
   [name body rule-env rule-meta & {:as extra-properties}]
   (rule-map->form (rule-body->rule-map name body rule-env rule-meta extra-properties)))
 
+(defn- add-transformed-rhs-env
+  "Returns `rule-map`, a rule as data whose RHS the global RHS transform returned in place of
+   `rhs`, with each local of `env`, the `&env` of the macro that defines the rule, that the
+   transformed RHS uses added to its `:env`. `rule-map` itself when the RHS is unchanged."
+  [rule-map rhs env]
+  (if (or (empty? env)
+          (identical? rhs (:rhs rule-map)))
+    rule-map
+    (update rule-map :env merge (->referenced-env env (:rhs rule-map)))))
+
 (defn- ->rule-handler-form
   "Returns the `fn` form named `rule-name` of the RHS of `rule-map`, a rule as data, compiled with
-   its bindings. `env` is the `&env` of the macro that defines the rule."
-  [rule-name rule-map env]
+   its bindings and its `:env`, as `clara.rules.compiler/mk-session` compiles the RHS when the rule
+   has no `:handler`."
+  [rule-name rule-map]
   (let [{:keys [bindings]} (com/build-rule-node rule-map)]
     (expr/compile-action {:action-name rule-name
                           :binding-keys bindings
                           :rhs (:rhs rule-map)
-                          :env env}
+                          :env (:env rule-map)}
                          (com/->compile-expr-opts {}))))
 
 (defn ^:internal rule-body->rule-def-form
@@ -406,9 +427,11 @@
   compiled, so the rule returned holds the RHS that is compiled. `env` and `form-meta` are the
   `&env` and the metadata of the defining form, and `*ns*` is the namespace the rule is defined in."
   [rule-name body env form-meta]
-  (let [rule-map (-> (rule-body->rule-map rule-name body env form-meta (get-ns-props *ns*))
-                     transform/transform-rhs)
-        [handler-args & handler-body] (drop 2 (->rule-handler-form rule-name rule-map env))
+  (let [parsed-rule-map (rule-body->rule-map rule-name body env form-meta (get-ns-props *ns*))
+        rule-map (-> parsed-rule-map
+                     transform/transform-rhs
+                     (add-transformed-rhs-env (:rhs parsed-rule-map) env))
+        [handler-args & handler-body] (drop 2 (->rule-handler-form rule-name rule-map))
         name-with-meta (vary-meta rule-name assoc :rule true :doc (:doc rule-map))
         handler-name (symbol (name (ns-name *ns*)) (name rule-name))]
     `(defn ~name-with-meta

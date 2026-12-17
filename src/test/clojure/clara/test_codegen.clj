@@ -281,6 +281,19 @@
            (into #{} (map (comp first second)) lets))
         "each `:args` stays in a `clojure.core/let`, the alpha nodes' and the join filter's")))
 
+(deftest test-unroll-fact-destructuring-false-with-seq-facts
+  ;; Map destructuring converts a seq to a map, which unrolled keyword lookups would not.
+  (let [rule (dsl/parse-rule [[:in/a [{:keys [v]}] (= ?v v)]]
+                             (r/insert! {:type :out :v ?v}))
+        {:keys [session]} (build-session-recording-exprs [rule out-query]
+                                                         {:unroll-fact-destructuring false
+                                                          :fact-type-fn (fn [fact]
+                                                                          (if (seq? fact)
+                                                                            :in/a
+                                                                            (:type fact)))})]
+    (is (= #{{:type :out :v 1}}
+           (fire-out-query session (list :v 1))))))
+
 (defn- replace-before-marker
   "Returns `form` with each `:before` replaced by `:after`, or `form` itself when it holds none."
   [form]
@@ -358,6 +371,65 @@
     (finally
       (ns-unmap 'clara.test-codegen 'marker-rule))))
 
+(deftest test-rhs-transform-must-return-a-form
+  (let [rule (dsl/parse-rule [[:in/a [{:keys [v]}] (= ?v v)]]
+                             (r/insert! {:type :out :v ?v}))]
+    (doseq [no-rhs [nil false]]
+      (testing (format "a transform that returns %s throws, rather than make the rule a query"
+                       (pr-str no-rhs))
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"must return a form"
+                              (call-with-rhs-transform
+                               (constantly no-rhs)
+                               #(build-session-recording-exprs [rule out-query]))))))))
+
+(deftest test-defrule-handler-binds-only-the-locals-its-rule-uses
+  (let [rule-def-form (binding [*ns* (the-ns 'clara.test-codegen)]
+                        (dsl/rule-body->rule-def-form 'env-rule
+                                                      '([:in/a [{:keys [v]}] (= ?v v)]
+                                                        =>
+                                                        (clara.rules/insert! {:type :out :v (+ ?v used)}))
+                                                      {'used nil
+                                                       'unused nil}
+                                                      {}))
+        rule-def-symbols (into #{} (filter symbol?) (tree-seq coll? seq rule-def-form))]
+    (is (contains? rule-def-symbols 'used))
+    (is (not (contains? rule-def-symbols 'unused))
+        "the precompiled RHS does not bind a local that its rule's `:env` does not hold")))
+
+(defn- replace-before-marker-with-offset
+  "An RHS transform fn that replaces `:before` with the symbol `offset`, a local where the rule is
+   defined. Idempotent."
+  [rhs _production]
+  (if (some #{:before} (tree-seq coll? seq rhs))
+    (walk/postwalk-replace {:before 'offset} rhs)
+    rhs))
+
+(defn- eval-offset-marker-rule
+  "Defines the rule `offset-marker-rule` in this namespace by `r/defrule`, in the scope of the locals
+   `offset` and `unused`, and returns its production. Its RHS uses neither local as written."
+  []
+  (binding [*ns* (the-ns 'clara.test-codegen)]
+    (eval '(let [offset 5
+                 unused 7]
+             (clara.rules/defrule offset-marker-rule
+               [:in/a [{:keys [v]}] (= ?v v)]
+               =>
+               (clara.rules/insert! {:type :out :v ?v :marker :before})))))
+  ((ns-resolve 'clara.test-codegen 'offset-marker-rule)))
+
+(deftest test-rhs-transform-that-uses-a-local
+  (try
+    (let [rule (call-with-rhs-transform replace-before-marker-with-offset eval-offset-marker-rule)
+          {:keys [session exprs]} (build-session-recording-exprs [rule out-query])]
+      (is (= {:offset 5} (:env rule))
+          "the local that the transformed RHS uses is in the rule's `:env`")
+      (is (empty? (get-rule-rhs-exprs exprs))
+          "the precompiled RHS is used")
+      (is (= #{{:type :out :v 1 :marker 5}}
+             (fire-out-query session {:type :in/a :v 1}))))
+    (finally
+      (ns-unmap 'clara.test-codegen 'offset-marker-rule))))
+
 (defn- ->counting-node-fn-wrapper
   "Returns a `:node-fn-wrapper` that records the args of each of its calls in `wrapped`, and wraps
    each node fn to count its calls by expr kind in `called`."
@@ -393,7 +465,70 @@
         (is (= (count @wrapped) (count @restored-wrapped)))
         (is (every? (fn [{:keys [expr-kind compilation-ctx]}]
                       (seq? (get compilation-ctx expr-kind)))
-                    @restored-wrapped))))))
+                    @restored-wrapped))))
+    (testing "a rulebase restored read-only or query-only is not wrapped"
+      (let [expr-lookup (-> session eng/components :rulebase :node-expr-fn-lookup (update-vals second))]
+        (doseq [read-only-opt [:read-only? :query-only?]]
+          (let [restored-wrapped (atom [])]
+            (d/reconstruct-node-expr-fn-lookup expr-lookup
+                                               {read-only-opt true
+                                                :node-fn-wrapper (->counting-node-fn-wrapper restored-wrapped (atom {}))})
+            (is (empty? @restored-wrapped) (str read-only-opt))))))))
+
+(deftest test-node-fn-wrapper-and-the-expression-cache
+  (let [expr-cache (cache/basic-cache-factory {})
+        called (atom {})
+        build (fn [options]
+                (com/mk-session (into [(->env-productions 10 1)
+                                       :fact-type-fn :type
+                                       :cache false
+                                       :compiler-cache expr-cache]
+                                      cat
+                                      options)))
+        facts [{:type :in/a :v 3} {:type :in/b :w 5} {:type :in/c :w 2}]]
+    (-> {:node-fn-wrapper (->counting-node-fn-wrapper (atom []) called)}
+        build
+        (as-> session (apply fire-out-query session facts)))
+    (is (seq @called))
+    (testing "a session built from the same expression cache without the wrapper calls no wrapped fn"
+      (let [called-before @called
+            session (build {})]
+        (is (= #{{:type :out :v 3 :w 5 :n 1 :offset 1}}
+               (apply fire-out-query session facts)))
+        (is (= called-before @called))))))
+
+(defn- eval-plain-rule
+  "Defines the rule `plain-rule` in this namespace by `r/defrule`, and returns its production."
+  []
+  (binding [*ns* (the-ns 'clara.test-codegen)]
+    (eval '(clara.rules/defrule plain-rule
+             [:in/a [{:keys [v]}] (= ?v v)]
+             =>
+             (clara.rules/insert! {:type :out :v ?v}))))
+  ((ns-resolve 'clara.test-codegen 'plain-rule)))
+
+(deftest test-node-fn-wrapper-of-a-precompiled-rhs
+  (try
+    (let [rule (eval-plain-rule)
+          wrapped-rhs (atom [])
+          called (atom 0)
+          node-fn-wrapper (fn [{:keys [expr-kind compilation-ctx]} node-fn]
+                            (if (and (= :action-expr expr-kind) (:handler compilation-ctx))
+                              (do (swap! wrapped-rhs conj [node-fn (:handler compilation-ctx)])
+                                  (fn counted-rhs [& args]
+                                    (swap! called inc)
+                                    (apply node-fn args)))
+                              node-fn))
+          {:keys [session]} (build-session-recording-exprs [rule out-query]
+                                                           {:node-fn-wrapper node-fn-wrapper})]
+      (is (= [[(ns-resolve 'clara.test-codegen 'plain-rule) 'clara.test-codegen/plain-rule]]
+             @wrapped-rhs)
+          "the node fn is the rule's var, and the compilation-ctx holds its handler")
+      (is (= #{{:type :out :v 1}}
+             (fire-out-query session {:type :in/a :v 1})))
+      (is (= 1 @called)))
+    (finally
+      (ns-unmap 'clara.test-codegen 'plain-rule))))
 
 (def ^:private string-length-rule
   (dsl/parse-rule [[:in/a [{:keys [s]}] (= ?n (.length ^String s))]]
@@ -467,3 +602,18 @@
         "the transformed rule is the other rule, so they are one production")
     (is (= [{:type :out :v 1 :marker :after}]
            (fire-out-query-results session {:type :in/a :v 1})))))
+
+(deftest test-type-hints-in-a-parsed-rule
+  ;; Eval'd, so that a parse that throws fails this test rather than the loading of this namespace.
+  (let [rule (binding [*ns* (the-ns 'clara.test-codegen)]
+               (eval '(clara.rules.dsl/parse-rule [[:in/a [{:keys [v s]}]
+                                                    (= ?v (inc ^long v))
+                                                    (= ?n (.length ^String s))]]
+                                                  (clara.rules/insert! {:type :out :v ?v :n ?n}))))
+        tags (into #{}
+                   (keep (comp :tag meta))
+                   (tree-seq coll? seq (-> rule :lhs first :constraints)))]
+    (is (= '#{long java.lang.String} tags)
+        "a primitive hint is kept as it is, and a class hint is qualified")
+    (is (= #{{:type :out :v 2 :n 3}}
+           (fire-out-query (build-session [rule out-query]) {:type :in/a :v 1 :s "abc"})))))

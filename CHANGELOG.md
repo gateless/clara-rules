@@ -14,6 +14,8 @@ This is a history of changes to gateless/clara-rules.
 * Add a `:node-fn-wrapper` option to `clara.rules/mk-session` and rulebase deserialization, a function that returns the fn a node uses in place of its compiled fn, e.g. to instrument the nodes. The expression cache holds the fns before they are wrapped, and wrapped fns are not serialized.
 * `clara.tools.testing-utils/opts-fixture` runs RHSs as async actions without redefining `clara.rules.compiler/compile-action`, so a `defrule` rule's RHS runs async in it too. `clara.tools.testing-utils/test-compile-async-action` is removed.
 * Requires Clojure 1.12 or later.
+* Deprecate `clara.rules.dsl/build-rule`, `clara.rules.dsl/build-rule-action` and `clara.rules.dsl/parse-rule-action*`. Use `clara.rules/defrule`, `clara.rules.dsl/parse-rule` or `clara.rules.dsl/parse-rule*`.
+* A primitive type hint, e.g. `^long`, in a `defrule` or `parse-rule` condition no longer throws.
 * Every expression without a namespace is eval'd in a fixed namespace that refers only `clojure.core`, rather than in the compiling thread's `*ns*`: every LHS expression, and the RHS of a production without an `:ns-name`. A production defined as data must qualify every other var its conditions reference, as `clara.rules/defrule` does, and in its RHS too unless it has an `:ns-name`. Before, these resolved in whatever namespace the compiling thread was in.
 
 # 1.7.3

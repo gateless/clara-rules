@@ -877,7 +877,6 @@
     (is (= #{{:?l "ORD" :?t 10}}
            (set (query session "cold-query" :?l "ORD"))))))
 
-#_{:clj-kondo/ignore [:unresolved-symbol]}
 (defsession my-session 'clara.sample-ruleset)
 
 (deftest test-defsession
@@ -933,7 +932,6 @@
     ;; There shouldn't be anything that matches our typical ancestor here.
     (is (empty? (query session type-ancestor-query)))))
 
-#_{:clj-kondo/ignore [:unresolved-symbol]}
 (defhierarchy test-hierarchy
   Temperature :my/parent
   :my/parent :my/ancestor)

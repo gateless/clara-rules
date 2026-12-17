@@ -229,12 +229,14 @@
   * :expr-sharing-key-fn - optional, a function of a map of :expr-kind (eg. :alpha-expr), :expr (the
   form), and :ns-name for an RHS with one given, that returns the key compiled expressions are
   shared by, within a compile and through :compiler-cache. Give equal keys only to expressions whose
-  evaluated behavior is equivalent. A nil key compiles the expression unshared. When not given,
-  :hash-expr-fn keys expressions.
+  evaluated behavior is equivalent. A nil or false key compiles the expression unshared and
+  uncached. When not given, :hash-expr-fn keys expressions. The precompiled RHS of a rule defined by
+  defrule is used as it is, with no key.
 
   * :hash-expr-fn - a function used to hash the productions and options into the session cache key
   (see :cache), and, without :expr-sharing-key-fn, each expression and its compilation context into
-  its expression cache key. Defaults to hash.
+  its expression cache key. Defaults to hash, which equates some forms that compile differently, see
+  clara.rules.compiler.eval/->cache-key-fn.
 
   * :expr-strict-equiv-fn - a function of a node description, or of a production, that returns the
   value compared, by = and hash, to decide which network nodes share and which productions given are
@@ -278,18 +280,22 @@
   * :unroll-fact-destructuring - When true, a condition's fact destructuring of only {:keys [...]},
   optionally with :as, is compiled to keyword lookups on the fact, with no let to macroexpand, which
   compiles faster. It assumes the fact is a map: a fact that is a seq is not converted to a map, as
-  Clojure's map destructuring would. When false, every fact destructuring is compiled through
-  regular clojure.core/let. Defaults to true. It changes only how expressions are built, so a
+  Clojure's map destructuring would. When false, every map or vector fact destructuring is compiled
+  through regular clojure.core/let. Defaults to true. It changes only how expressions are built, so a
   restored session is as it was built.
 
   * :node-fn-wrapper - optional, a function called as (node-fn-wrapper wrapper-args node-fn) for each
   compiled node fn, which returns the fn the node uses instead, e.g. to instrument the nodes.
   wrapper-args is a map of :node-id, :expr-kind (eg. :alpha-expr or :action-expr), and
-  :compilation-ctx, which holds the generated form under the :expr-kind key, and, when the session
-  is built from rules, the :compile-ctx of the node's condition or production. The expression cache
-  (see :compiler-cache) holds the fns before they are wrapped, and the wrapped fns are not
-  serialized: pass the option to clara.rules.durability deserialization too, to wrap the fns of a
-  restored session.
+  :compilation-ctx, which holds the generated form under the :expr-kind key, and the :compile-ctx
+  of the node's condition or production when the session is built from rules, or restored from a
+  rulebase built with :omit-compile-ctx false. For the precompiled RHS of a rule defined by defrule,
+  node-fn is the rule's var and :compilation-ctx holds its :handler. An :accum-expr node-fn is
+  called once per node, with the env, when the session is built or restored, and returns the node's
+  clara.rules.engine/Accumulator, as the wrapped fn must. The expression cache (see
+  :compiler-cache) holds the fns before they are wrapped, and the wrapped fns are not serialized:
+  pass the option to clara.rules.durability deserialization too, to wrap the fns of a restored
+  session.
 
   This is not supported in ClojureScript, since it requires eval to dynamically build a session.
   ClojureScript users must use pre-defined rule sessions using defsession."

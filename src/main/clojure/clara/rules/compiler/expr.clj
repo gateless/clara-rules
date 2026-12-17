@@ -127,6 +127,9 @@
              (seq? a) (and (seq? b)
                            (same-items? ignored-meta-keys a b))
              (vector? a) (and (vector? b)
+                              ;; A map entry is a vector that behaves unlike one, e.g. as an `:env`
+                              ;; value passed to `key`, see `same-sort?`.
+                              (identical? (map-entry? a) (map-entry? b))
                               (= (count a) (count b))
                               (same-items? ignored-meta-keys a b))
              (map? a) (and (map? b)
@@ -136,6 +139,10 @@
              (set? a) (and (set? b)
                            (same-sort? a b)
                            (same-members? ignored-meta-keys a b))
+             ;; Any other sequential collection, e.g. a `PersistentQueue`, whose `equals` would equate
+             ;; it with a vector or a list, and skip the metadata of its items.
+             (sequential? a) (and (identical? (class a) (class b))
+                                  (same-items? ignored-meta-keys a b))
              :else (and (some? a)
                         (some? b)
                         (identical? (class a) (class b))
@@ -166,14 +173,14 @@
    Clojure's `=` equates expressions that compile differently: `1` and `1N`, `[a b]` and `(a b)`,
    `0.0` and `-0.0`, or a symbol with a type hint and one without. Two values are strictly
    equivalent when, at every nested level, they are the same kind of value (any seq, a vector, a
-   plain map or a record of one class, a set, else one class), with the same metadata apart from the
-   ignored keys, and equal contents. A sorted map or set is strictly equivalent only to one sorted by
-   an `=` comparator: unlike the other rules, this is for how a value behaves rather than how it
-   compiles, as a node description's `:env` values are passed to its fns as they are. Any other
-   value compares by its own `equals`, so a number
-   compares with its class and a regex `Pattern` is strictly equivalent only to itself. Strictly
-   equivalent values always hash alike; values that only `=` equates may share a hash, and are told
-   apart when compared.
+   plain map or a record of one class, a set, any other sequential collection of one class, else one
+   class), with the same metadata apart from the ignored keys, and equal contents. A sorted map or
+   set is strictly equivalent only to one sorted by an `=` comparator, and a map entry only to a map
+   entry: unlike the other rules, these are for how a value behaves rather than how it compiles, as
+   a node description's `:env` values are passed to its fns as they are. Any other value compares
+   by its own `equals`, so a number compares with its class and a regex `Pattern` is strictly
+   equivalent only to itself. Strictly equivalent values always hash alike; values that only `=`
+   equates may share a hash, and are told apart when compared.
 
    Wrapping computes the hash once, and Clojure collections cache theirs, so wrapping a value again
    costs little. Wrappers from builders with different ignored keys are never equal.

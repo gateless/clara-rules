@@ -11,8 +11,9 @@
      else is done with them. This covers rules defined before the transform was set, and rules not
      defined by `clara.rules/defrule`, e.g. rules held as data.
 
-   Since a rule defined by `clara.rules/defrule` is transformed again by `mk-session`, the transform
-   must be idempotent: a rule whose RHS it leaves strictly equivalent keeps its precompiled RHS."
+   Since a rule defined by `clara.rules/defrule` is transformed again by
+   `clara.rules.compiler/mk-session`, the transform must be idempotent: a rule whose RHS it leaves
+   strictly equivalent keeps its precompiled RHS."
   (:require [clara.rules.compiler.expr :as expr]))
 
 (defonce ^:private global-transform-opts
@@ -26,9 +27,11 @@
 
    * `:transform-rhs-fn` - optional, a fn called as `(transform-rhs-fn rhs production)` with the RHS
      form of a rule and the rule, see `clara.rules.schema/Production`, that returns the RHS form to
-     compile instead. It must be deterministic and idempotent. Returning `rhs` itself when it changes
-     nothing is not required, but is cheaper. At definition time, the values of the rule's `:env`
-     are the symbols of the locals, not their values."
+     compile instead. It must be deterministic and idempotent, and return a form, not nil or false,
+     which throws. Returning `rhs` itself when it changes nothing is not required, but is cheaper.
+     At definition time, the rule's `:env` and `:props` values are unevaluated forms, e.g. the
+     symbols of the locals, and it has no `:handler`. The `:default-rule-props` of
+     `clara.rules.compiler/mk-session` are never merged into the rule it is given."
   [transform-opts]
   (reset! global-transform-opts (or transform-opts {}))
   nil)
@@ -51,11 +54,18 @@
 (defn- transform-rhs-with
   "Returns `production` with its `:rhs` replaced by what `transform-rhs-fn` returns for it, or
    `production` itself when it is a query, or the RHS returned is strictly equivalent to its own,
-   see `rhs-changed?`."
+   see `rhs-changed?`. Throws when the RHS returned is nil or false, which would make the rule a
+   query."
   [transform-rhs-fn production]
   (if (contains? production :rhs)
     (let [rhs (:rhs production)
           transformed-rhs (transform-rhs-fn rhs production)]
+      (when-not transformed-rhs
+        (throw (ex-info (format "The :transform-rhs-fn returned %s for the RHS of the rule %s; it must return a form."
+                                (pr-str transformed-rhs)
+                                (pr-str (:name production)))
+                        {:production production
+                         :transformed-rhs transformed-rhs})))
       (if (rhs-changed? rhs transformed-rhs)
         (assoc production :rhs transformed-rhs)
         production))

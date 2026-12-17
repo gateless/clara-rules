@@ -81,7 +81,22 @@
 
   (testing "nil compares as a value"
     (is (strict-equiv? '(f nil) '(f nil)))
-    (is (not (strict-equiv? '(f nil) '(f false))))))
+    (is (not (strict-equiv? '(f nil) '(f false)))))
+
+  (testing "A map entry is equal only to a map entry"
+    (is (strict-equiv? (first {:a 1}) (first {:a 1})))
+    (is (not (strict-equiv? (first {:a 1}) [:a 1])))
+    (is (not (strict-equiv? [:a 1] (first {:a 1}))))
+    (is (not (strict-equiv? {:pair (first {:a 1})} {:pair [:a 1]}))))
+
+  (testing "Any other sequential collection is equal only to one of its class, compared strictly"
+    (let [->queue (fn [& xs] (into clojure.lang.PersistentQueue/EMPTY xs))]
+      (is (strict-equiv? (->queue 'a 'b) (->queue 'a 'b)))
+      (is (not (strict-equiv? (->queue 'a 'b) '[a b])))
+      (is (not (strict-equiv? '[a b] (->queue 'a 'b))))
+      (is (not (strict-equiv? (->queue '[a b]) (->queue '(a b)))))
+      (is (not (strict-equiv? (->queue 1) (->queue 1N))))
+      (is (not (strict-equiv? (->queue (with-meta 'x {:tag 'String})) (->queue 'x)))))))
 
 (defn- unwrapped-strict-equiv?
   "Returns `clara.rules.compiler.expr/strict-equiv?` of `a` and `b` with the default ignored keys,
@@ -201,6 +216,18 @@
     (is (= #{"descending"} (fire productions)))
     (is (= {:alpha 2 :beta 4}
            (count-nodes productions)))))
+
+(deftest test-node-sharing-tells-apart-map-entry-envs
+  ;; The same condition with a vector :env value and a map entry :env value of the same items.
+  (let [->env-rule (fn [rule-name pair]
+                     (assoc (->order-rule rule-name '(map-entry? pair))
+                            :env {:pair pair}))]
+    (doseq [productions [[(->env-rule "vector" [:a 1]) (->env-rule "map-entry" (first {:a 1}))]
+                         [(->env-rule "map-entry" (first {:a 1})) (->env-rule "vector" [:a 1])]]]
+      (is (= #{"map-entry"} (fire productions))
+          "Each rule keeps its own env, whichever rule is first.")
+      (is (= {:alpha 2 :beta 4}
+             (count-nodes productions))))))
 
 (deftest test-node-sharing-of-strictly-equivalent-exprs
   (let [constraint '(= "2" (pr-str (+ amount 1)))
