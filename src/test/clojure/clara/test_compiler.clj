@@ -142,6 +142,43 @@
                         (-> node-fn str m/demunge (str/split #"/") last)))
           (str "For node: " node " and node-fn: " node-fn)))))
 
+(tu/def-rules-test test-join-filter-nodes-hold-split-constraints
+  {:rules [expression-join-rule [[[::a [{:keys [x]}] (= ?x x)]
+                                  [::b [{:keys [y]}] (pos? y) (< y ?x)]]
+                                 (r/insert! {:fact-type ::c})]
+           negation-join-rule [[[::a [{:keys [x]}] (= ?x x)]
+                                [:not [::b [{:keys [y]}] (pos? y) (< y ?x)]]]
+                               (r/insert! {:fact-type ::c})]
+           accum-join-rule [[[::a [{:keys [x]}] (= ?x x)]
+                             [?bs <- (acc/all) :from [::b [{:keys [y]}] (pos? y) (< y ?x)]]]
+                            (r/insert! {:fact-type ::c})]]
+   :queries []
+   :sessions [base-session [expression-join-rule
+                            negation-join-rule
+                            accum-join-rule] {:fact-type-fn :fact-type}]}
+  (let [join-filter-node? (fn [node]
+                            (some #(instance? % node)
+                                  [ExpressionJoinNode
+                                   NegationWithJoinFilterNode
+                                   AccumulateWithJoinFilterNode]))
+        get-condition (fn [node]
+                        (or (-> node :accum-condition :from)
+                            (:condition node)))]
+    (is (= {ExpressionJoinNode '{:constraints [(pos? y)]
+                                 :original-constraints [(pos? y) (< y ?x)]}
+            NegationWithJoinFilterNode '{:constraints [(pos? y)]
+                                         :original-constraints [(pos? y) (< y ?x)]}
+            AccumulateWithJoinFilterNode '{:constraints [(pos? y)]
+                                           :original-constraints [(pos? y) (< y ?x)]}}
+           (into {}
+                 (comp (filter join-filter-node?)
+                       (map (juxt class
+                                  #(-> %
+                                       get-condition
+                                       (select-keys [:constraints :original-constraints])))))
+                 (-> base-session eng/components :rulebase :id-to-node vals)))
+        "each join filter node's condition holds its alpha node's constraints as :constraints, and all of its constraints as :original-constraints")))
+
 ;; See https://github.com/cerner/clara-rules/issues/454 for more info
 (deftest test-query-node-requires-bindings-exist
   (let [;; (defquery a-query

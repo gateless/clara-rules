@@ -1401,9 +1401,9 @@
            ;; it produces.
            {:accumulator (:accumulator beta-node)
             :env env
-            ;; Include the original filter expressions in the constraints for inspection tooling.
-            :from (update-in condition [:constraints]
-                             into (-> beta-node :join-filter-expressions :constraints))}
+            ;; As on the other join filter nodes, the condition's :constraints are those of its
+            ;; alpha node, and its :original-constraints are all of them, join filter included.
+            :from condition}
            compiled-accum
            (compiled-expr-fn id :join-filter-expr)
            (:result-binding beta-node)
