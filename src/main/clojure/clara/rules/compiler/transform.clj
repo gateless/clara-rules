@@ -43,13 +43,13 @@
 
 (defn- rhs-changed?
   "Returns true when `transformed-rhs` is not strictly equivalent to `rhs`, as the default
-   `:expr-strict-equiv-fn` of `clara.rules/mk-session` compares them, so their compiled code can
+   `:compile-equiv-fn` of `clara.rules/mk-session` compares them, so their compiled code can
    differ."
   [rhs transformed-rhs]
   (and (not (identical? rhs transformed-rhs))
-       (let [->expr-strict-equiv (expr/get-expr-strict-equiv-fn {})]
-         (not= (->expr-strict-equiv rhs)
-               (->expr-strict-equiv transformed-rhs)))))
+       (let [compile-equiv-fn (expr/get-compile-equiv-fn {})]
+         (not= (expr/->sharing-key compile-equiv-fn rhs)
+               (expr/->sharing-key compile-equiv-fn transformed-rhs)))))
 
 (defn- transform-rhs-with
   "Returns `production` with its `:rhs` replaced by what `transform-rhs-fn` returns for it, or

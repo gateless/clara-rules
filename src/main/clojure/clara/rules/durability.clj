@@ -545,6 +545,48 @@
          :activation-group-fn (eng/options->activation-group-fn opts)
          :get-alphas-fn (opts->get-alphas-fn without-opts-rulebase opts)))
 
+(def ^:private fn-form-heads
+  "The heads of a fn form. `fn*` is never qualified: syntax-quote leaves it as is, and the compiler
+   rejects `clojure.core/fn*`."
+  #{'fn `fn 'fn*})
+
+(defn- legacy-node-fn-form?
+  "Returns true when `expr`, the node expression of `node-expr-key` `[node-id expr-kind]`, is a fn
+   form whose name has `node-id` as its `:node-id` metadata, as Clara 1.2.0 through 1.7.x generated
+   it, e.g. `(clojure.core/fn AN-AE [...] ...)` with `{:node-id 12}` on `AN-AE`."
+  [[node-id _ :as _node-expr-key] expr]
+  (and (seq? expr)
+       (contains? fn-form-heads (first expr))
+       (let [fn-name (second expr)]
+         (and (symbol? fn-name)
+              (= node-id (:node-id (meta fn-name)))))))
+
+(defn- strip-legacy-node-id
+  "Returns `expr`, the node expression of `node-expr-key`, without the `:node-id` metadata of its fn
+   name when it is a `legacy-node-fn-form?`, else `expr` itself. The id differs between nodes, and
+   the expression cache key counts metadata, so forms that compile the same would not share a fn.
+   The compiler does not read `:node-id`, so removing it changes no compiled behavior; other
+   metadata of the name is kept."
+  [node-expr-key expr]
+  (if (legacy-node-fn-form? node-expr-key expr)
+    (let [fn-name (second expr)]
+      (-> (apply list
+                 (first expr)
+                 (with-meta fn-name (not-empty (dissoc (meta fn-name) :node-id)))
+                 (nnext expr))
+          (with-meta (meta expr))))
+    expr))
+
+(defn- ->restored-node-expr
+  "Returns `[expr compilation-ctx]` for the restored node expression of `node-expr-key`
+   `[node-id expr-kind]`: its form, stored in `compilation-ctx` under `expr-kind`, with
+   `strip-legacy-node-id` applied, there too."
+  [[_ expr-kind :as node-expr-key] compilation-ctx]
+  (let [stored-expr (get compilation-ctx expr-kind)
+        expr (strip-legacy-node-id node-expr-key stored-expr)]
+    [expr (cond-> compilation-ctx
+            (not (identical? expr stored-expr)) (assoc expr-kind expr))]))
+
 (defn reconstruct-node-expr-fn-lookup
   "Rebuilds the expr-lookup map from the serialized map to NodeExprFnLookup:
   {[Int Keyword] {Keyword Any}} -> {[Int Keyword] [ExprFn {Keyword Any}]}
@@ -552,7 +594,9 @@
   Options:
   - :read-only? (boolean) or :query-only? (boolean)
     - true: the expressions are not compiled, and instead com/read-only-expr is used for all expressions.
-    - false: the expressions are compiled via com/compile-exprs.
+    - false: the expressions are compiled via com/compile-exprs. A fn form whose name has its node's
+      id as `:node-id` metadata, as Clara 1.2.0 through 1.7.x generated it, first has that entry
+      removed, so equal forms on different nodes share one compiled fn.
 
   This is left public to assist in ISessionSerializer durability implementations."
   [expr-lookup {:keys [read-only? query-only?] :as opts}]
@@ -560,11 +604,10 @@
   ;; {[Int Keyword] {Keyword Any}} -> {[Int Keyword] [SExpr {Keyword Any}]}
   (let [read-only (or read-only? query-only?)
         node-expr-lookup (into {}
-                               (for [[node-key compilation-ctx] expr-lookup
-                                     :let [expr (if read-only
-                                                  com/read-only-expr
-                                                  (-> compilation-ctx (get (nth node-key 1))))]]
-                                 [node-key [expr compilation-ctx]]))]
+                               (for [[node-key compilation-ctx] expr-lookup]
+                                 [node-key (if read-only
+                                             [com/read-only-expr compilation-ctx]
+                                             (->restored-node-expr node-key compilation-ctx))]))]
     (cond-> node-expr-lookup
       (not read-only)
       (com/compile-exprs opts))))
@@ -613,7 +656,8 @@
    * :compiler-cache, indicating wether the expression compilation can be cached, effectively memoizing eval expr,
      valid values are true, false, or a wrapped CacheProtocol.
 
-   * :expr-sharing-key-fn - as documented at clara.rules/mk-session.
+   * :compile-equiv-fn - as documented at clara.rules/mk-session. A restore keeps the nodes it reads,
+     so this decides only which restored expressions share a compiled fn.
 
    * :node-fn-wrapper - as documented at clara.rules/mk-session. Wrapped node fns are not serialized, so this
      wraps the node fns of the restored rulebase. It is not called for a :read-only? or :query-only? session.
@@ -621,7 +665,6 @@
    Options for the rulebase semantics that are documented at clara.rules/mk-session include:
 
    * :fact-type-fn
-   * :hash-expr-fn
    * :ancestors-fn
    * :hierarchy
    * :activation-group-sort-fn

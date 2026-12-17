@@ -50,7 +50,14 @@
                      :compiler-cache false
                      :hash-expr-fn counting-hash])
     (is (= 2 @hashed)
-        "a session cache keys the session by a hash of the productions and one of the options")))
+        "a session cache keys the session by a hash of the productions and one of the options")
+    (reset! hashed 0)
+    (com/mk-session [[query]
+                     :cache false
+                     :compiler-cache (cache/basic-cache-factory {})
+                     :hash-expr-fn counting-hash])
+    (is (zero? @hashed)
+        "an expression cache is keyed by strict equivalence, not by :hash-expr-fn")))
 
 (defrecord WalkedFact [a b c])
 

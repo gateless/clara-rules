@@ -35,26 +35,31 @@
                    (r/insert! {:type :out :v ?v :w ?w :n ?n :offset offset}))
    out-query])
 
+(defn- get-generated-exprs
+  "The `[expr-kind expr]` pair of every expression the rulebase of `session` compiled from a
+   generated form, which is every one but a precompiled RHS. A compilation-ctx holds its form under
+   its expression kind, and a precompiled RHS's holds the `:handler` it was taken from."
+  [session]
+  (into []
+        (keep (fn [[[_ expr-kind] [_ compilation-ctx]]]
+                (when-not (:handler compilation-ctx)
+                  [expr-kind (get compilation-ctx expr-kind)])))
+        (-> session eng/components :rulebase :node-expr-fn-lookup)))
+
 (defn- build-session-recording-exprs
-  "Builds a session of `productions` from an empty expression cache, recording every generated
-   expression the expression sharing key fn is given, which is every one but a precompiled RHS.
-   `options` are more options of `com/mk-session`. Returns the session and the `[expr-kind expr]`
-   pairs recorded."
+  "Builds a session of `productions` from an empty expression cache. `options` are more options of
+   `com/mk-session`. Returns the session and its `get-generated-exprs`."
   ([productions]
    (build-session-recording-exprs productions {}))
   ([productions options]
-   (let [recorded (atom [])
-         session (com/mk-session (into [productions
+   (let [session (com/mk-session (into [productions
                                         :fact-type-fn :type
                                         :cache false
-                                        :compiler-cache (cache/basic-cache-factory {})
-                                        :expr-sharing-key-fn (fn record-expr [{:keys [expr-kind expr ns-name]}]
-                                                               (swap! recorded conj [expr-kind expr])
-                                                               [expr-kind expr ns-name])]
+                                        :compiler-cache (cache/basic-cache-factory {})]
                                        cat
                                        options))]
      {:session session
-      :exprs @recorded})))
+      :exprs (get-generated-exprs session)})))
 
 (defn- get-subforms
   "Every seq within `form`, `form` included."
@@ -564,9 +569,9 @@
       (is (= 3 (get-production-count session)))
       (is (= [{:type :out :n 3} {:type :out :n 3}]
              (fire-out-query-results session {:type :in/a :s "abc"})))))
-  (testing "`:expr-strict-equiv-fn` `identity` dedupes by `=`, as earlier versions did"
+  (testing "`:compile-equiv-fn` `identity` dedupes by `=`, as earlier versions did"
     (let [session (build-session [string-length-rule char-sequence-length-rule out-query]
-                                 :expr-strict-equiv-fn identity)]
+                                 :compile-equiv-fn identity)]
       (is (= 2 (get-production-count session)))))
   (testing "named productions that only `=` equates have non-unique names"
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Non-unique production names"

@@ -3,7 +3,7 @@
    and the node expression forms the compiler generates from them.
 
    `->expr-strict-equiv-builder`, the `ExprStrictEquiv` it wraps values in, and
-   `default-ignored-meta-keys` are public: they make the values the `:expr-strict-equiv-fn` option
+   `default-ignored-meta-keys` are public: they make the values the `:compile-equiv-fn` option
    of `clara.rules/mk-session` takes. Every other var is marked `^:internal`: it is for internal use
    and may change without notice."
   (:require [clara.rules.engine :as eng]
@@ -14,7 +14,8 @@
 (def default-ignored-meta-keys
   "The metadata keys a comparison skips by default: the source position that the reader and
    `clara.rules/defrule` put on forms and conditions, which differs between otherwise identical
-   expressions. `:end-line` and `:end-column` are from readers such as `clojure.tools.reader`."
+   expressions. `:end-line` and `:end-column` are from readers such as `clojure.tools.reader`. See
+   `->expr-strict-equiv-builder` for how the rest of the metadata is compared."
   #{:line :column :end-line :end-column :file})
 
 (declare strict-equiv?)
@@ -165,10 +166,21 @@
   (hasheq [_] hash-code))
 
 (defn ->expr-strict-equiv-builder
-  "Returns a fn that wraps a value, an expression or data holding expressions such as a network node
-   description, in an `ExprStrictEquiv`. Java `equals` and Clojure `=` compare such wrappers by
-   strict equivalence of what they wrap, and they hash by its `hash`. The fn is a value for the
-   `:expr-strict-equiv-fn` option of `clara.rules/mk-session`.
+  "Returns a `:compile-equiv-fn` for `clara.rules/mk-session` that keys by strict equivalence, the
+   default.
+
+   A `:compile-equiv-fn` is called with a map describing what is compared, and may use any of its
+   keys; its `:form` is a network node description, a production, or an expression form. It returns
+   a key: things whose keys are equal, by `=` and `hash`, share one node, are deduped as one
+   production, or share one compiled fn. Return equal keys only for forms whose evaluated behavior is
+   equivalent, and nil for a form that shares with nothing. An expression's key is combined with its
+   kind and the namespace of an RHS, so equal forms of different kinds or namespaces share no fn. A
+   precompiled RHS, as from `clara.rules/defrule`, is used as it is and never keyed. `identity` keys
+   by `=`, which equates some forms that compile differently.
+
+   The returned fn wraps the map's `:form` in an `ExprStrictEquiv`, ignoring the map's other keys.
+   Java `equals` and Clojure `=` compare such wrappers by strict equivalence of what they wrap, and
+   they hash by its `hash`.
 
    Clojure's `=` equates expressions that compile differently: `1` and `1N`, `[a b]` and `(a b)`,
    `0.0` and `-0.0`, or a symbol with a type hint and one without. Two values are strictly
@@ -182,6 +194,17 @@
    equivalent only to itself. Strictly equivalent values always hash alike; values that only `=`
    equates may share a hash, and are told apart when compared.
 
+   Metadata is compared as the compiler uses it, not as Clojure `=` does, which skips it entirely.
+   After the ignored keys are removed, an empty metadata map counts as no metadata: the compiler reads
+   keys such as `:tag` from metadata, and an empty map and nil give it the same answer. Within the
+   metadata, as everywhere, an entry with a nil value is not an absent entry, so `^{:tag nil} x` is
+   not strictly equivalent to `x`, though both compile alike; telling apart forms that compile alike
+   only loses sharing. The one place metadata the comparison skips reaches what a form does is an
+   evaluated collection literal: `^{} [a b]` and `^{:line 1} [a b]` evaluate to a vector with that
+   metadata, `[a b]` to one with none. Such literals may share one compiled fn, so code that calls
+   `meta` on the value can see metadata from another, equivalent form. Nothing else can tell them
+   apart, as `=` ignores metadata.
+
    Wrapping computes the hash once, and Clojure collections cache theirs, so wrapping a value again
    costs little. Wrappers from builders with different ignored keys are never equal.
 
@@ -193,23 +216,29 @@
   ([{:keys [ignored-meta-keys]
      :or {ignored-meta-keys default-ignored-meta-keys}}]
    (let [ignored-meta-keys (set ignored-meta-keys)]
-     (fn ->expr-strict-equiv [expr]
-       (ExprStrictEquiv. expr ignored-meta-keys (hash expr))))))
+     (fn ->expr-strict-equiv [{:keys [form]}]
+       (ExprStrictEquiv. form ignored-meta-keys (hash form))))))
 
 (defn ^:internal unwrap-expr-strict-equiv
   "Returns the expression, or data holding expressions, that `expr-strict-equiv` wraps."
   [^ExprStrictEquiv expr-strict-equiv]
   (.-expr expr-strict-equiv))
 
-(def ^:private default-expr-strict-equiv-fn
-  "The `:expr-strict-equiv-fn` when none is given: wraps a value in an `ExprStrictEquiv` with the
+(def ^:private default-compile-equiv-fn
+  "The `:compile-equiv-fn` when none is given: wraps a `:form` in an `ExprStrictEquiv` with the
    default ignored metadata keys."
   (->expr-strict-equiv-builder))
 
-(defn ^:internal get-expr-strict-equiv-fn
-  "Returns the `:expr-strict-equiv-fn` of `opts`, or `default-expr-strict-equiv-fn`."
+(defn ^:internal get-compile-equiv-fn
+  "Returns the `:compile-equiv-fn` of `opts`, or `default-compile-equiv-fn`."
   [opts]
-  (:expr-strict-equiv-fn opts default-expr-strict-equiv-fn))
+  (:compile-equiv-fn opts default-compile-equiv-fn))
+
+(defn ^:internal ->sharing-key
+  "Returns what `compile-equiv-fn`, a `:compile-equiv-fn`, returns for `form`: the value
+   compared to decide what `form` shares with, or nil when it shares with nothing."
+  [compile-equiv-fn form]
+  (compile-equiv-fn {:form form}))
 
 (defn ^:internal ->keyword-lookup-bindings
   "Returns `let*` bindings, a flat vector, that bind a local for each key of `ks` to its value in

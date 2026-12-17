@@ -226,23 +226,13 @@
   memoizing eval expr, valid values are true, false, or a wrapped CacheProtocol. Defaults to true.
   Callers may wish to set this to false when needing to dynamically reload rules.
 
-  * :expr-sharing-key-fn - optional, a function of a map of :expr-kind (eg. :alpha-expr), :expr (the
-  form), and :ns-name for an RHS with one given, that returns the key compiled expressions are
-  shared by, within a compile and through :compiler-cache. Give equal keys only to expressions whose
-  evaluated behavior is equivalent. A nil or false key compiles the expression unshared and
-  uncached. When not given, :hash-expr-fn keys expressions. The precompiled RHS of a rule defined by
-  defrule is used as it is, with no key.
-
   * :hash-expr-fn - a function used to hash the productions and options into the session cache key
-  (see :cache), and, without :expr-sharing-key-fn, each expression and its compilation context into
-  its expression cache key. Defaults to hash, which equates some forms that compile differently, see
-  clara.rules.compiler.expr/->expr-strict-equiv-builder.
+  (see :cache). Defaults to hash. It does not key compiled expressions, see :compile-equiv-fn.
 
-  * :expr-strict-equiv-fn - a function of a node description, or of a production, that returns the
-  value compared, by = and hash, to decide which network nodes share and which productions given are
-  one. Return equal values only for descriptions whose evaluated behavior is equivalent. Defaults to
-  strict equivalence, see clara.rules.compiler.expr/->expr-strict-equiv-builder; identity compares
-  by =.
+  * :compile-equiv-fn - a function that returns a key for compile equivalence: network nodes,
+  productions and expressions with equal keys share one compiled result, within a compile and
+  through :compiler-cache. Defaults to strict equivalence, see
+  clara.rules.compiler.expr/->expr-strict-equiv-builder.
 
   * :ancestors-fn - a function that returns a collection of ancestors for a given type. Defaults to
   Clojure's ancestors function. A fact of a given type will match any rule that uses one of that type's

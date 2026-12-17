@@ -8,8 +8,16 @@
             [ham-fisted.api :as hf]
             [ham-fisted.mut-map :as hm]))
 
-(def ^:private ->expr-strict-equiv
+(def ^:private default-compile-equiv-fn
   (expr/->expr-strict-equiv-builder))
+
+(defn- ->expr-strict-equiv
+  "Wraps `form` as `compile-equiv-fn`, the default when not given, wraps the `:form` it is
+   given."
+  ([form]
+   (->expr-strict-equiv default-compile-equiv-fn form))
+  ([compile-equiv-fn form]
+   (compile-equiv-fn {:form form})))
 
 (defn- strict-equiv?
   "Returns true when `a` and `b` are equal as wrapped by `->expr-strict-equiv`, after checking that
@@ -124,13 +132,16 @@
         plain (list '.length 's)
         ignore-tags (expr/->expr-strict-equiv-builder {:ignored-meta-keys #{:tag :line}})
         only-tags (expr/->expr-strict-equiv-builder {:ignored-meta-keys #{:tag}})]
-    (is (= (ignore-tags hinted) (ignore-tags plain))
+    (is (= (->expr-strict-equiv ignore-tags hinted) (->expr-strict-equiv ignore-tags plain))
         "Keys passed as :ignored-meta-keys do not count.")
-    (is (not= (only-tags hinted) (only-tags plain))
+    (is (not= (->expr-strict-equiv only-tags hinted) (->expr-strict-equiv only-tags plain))
         "Keys missing from :ignored-meta-keys count, including the default ones.")
-    (is (not= (ignore-tags plain) (->expr-strict-equiv plain))
+    (is (not= (->expr-strict-equiv ignore-tags plain) (->expr-strict-equiv plain))
         "Wrappers from builders with other ignored keys are never equal.")
-    (is (= plain (expr/unwrap-expr-strict-equiv (ignore-tags plain))))))
+    (is (= plain (expr/unwrap-expr-strict-equiv (->expr-strict-equiv ignore-tags plain))))
+    (is (= (->expr-strict-equiv plain)
+           (default-compile-equiv-fn {:form plain :other-key :ignored}))
+        "Keys of the map other than :form are ignored.")))
 
 (deftest test-expr-strict-equivs-as-map-keys
   (let [conditions [{:constraints ['(= x 1)]}
@@ -165,19 +176,13 @@
 (def ^:private order {:type :order :status :open :amount 1})
 (def ^:private customer {:type :customer :id 7})
 
-(defn- ->expr-sharing-key
-  "An `:expr-sharing-key-fn` that tells apart what = equates, as a real key fn must."
-  [{:keys [expr-kind expr ns-name]}]
-  (->expr-strict-equiv [expr-kind expr ns-name]))
-
 (defn- fire
   [productions]
   (reset! fired #{})
   (-> (com/mk-session [productions
                        :fact-type-fn :type
                        :cache false
-                       :compiler-cache (cache/basic-cache-factory {})
-                       :expr-sharing-key-fn ->expr-sharing-key])
+                       :compiler-cache (cache/basic-cache-factory {})])
       (r/insert order customer)
       r/fire-rules)
   @fired)
@@ -242,19 +247,19 @@
       (is (= {:alpha 2 :beta 4}
              (count-nodes [(->order-rule "a" constraint)
                            (->order-rule "b" hinted)]))))
-    (testing "A :expr-strict-equiv-fn from a builder that ignores :tag shares them"
+    (testing "A :compile-equiv-fn from a builder that ignores :tag shares them"
       (is (= {:alpha 1 :beta 3}
              (count-nodes [(->order-rule "a" constraint)
                            (->order-rule "b" hinted)]
-                          :expr-strict-equiv-fn (expr/->expr-strict-equiv-builder
+                          :compile-equiv-fn (expr/->expr-strict-equiv-builder
                                                  {:ignored-meta-keys #{:line :column :file :tag}})))))))
 
-(deftest test-identity-expr-strict-equiv-fn
+(deftest test-identity-compile-equiv-fn
   (let [productions [(->order-rule "long" '(= "2" (pr-str (+ amount 1))))
                      (->order-rule "big" '(= "2" (pr-str (+ amount 1N))))]]
     (testing "identity compares node descriptions by =, as earlier versions did"
       (is (= {:alpha 1 :beta 3}
-             (count-nodes productions :expr-strict-equiv-fn identity))
+             (count-nodes productions :compile-equiv-fn identity))
           "The pair = equates shares one alpha and one join node.")
       (is (= {:alpha 2 :beta 4}
              (count-nodes productions))

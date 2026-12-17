@@ -2,7 +2,8 @@
   "Gets the compiled fn of each node expression: from the precompiled RHS var, the expression
    cache, or a batched eval.
    This namespace is for internal use and may change without notice."
-  (:require [clojure.core.cache.wrapped :as cache]
+  (:require [clara.rules.compiler.expr :as expr]
+            [clojure.core.cache.wrapped :as cache]
             [ham-fisted.api :as hf])
   (:import [clojure.lang Var]))
 
@@ -34,33 +35,15 @@
       (refer 'clojure.core))
     lhs-ns))
 
-(defn- build-sharing-cache-key
-  "Returns an expression's cache key from `expr-sharing-key-fn`, the `:expr-sharing-key-fn` option,
-   given `{:expr-kind :expr :ns-name}`, `:ns-name` for an RHS only."
-  [expr-sharing-key-fn expr-kind expr {:keys [ns]}]
-  (expr-sharing-key-fn (cond-> {:expr-kind expr-kind
-                                :expr expr}
-                         ns (assoc :ns-name ns))))
-
-(defn- build-hash-cache-key
-  "Returns an expression's cache key from the `:hash-expr-fn` option `hash-expr-fn`. See:
-  `->cache-key-fn`."
-  [hash-expr-fn _ expr compilation-ctx]
-  [(hash-expr-fn expr) (hash-expr-fn compilation-ctx)])
-
-(defn- ->cache-key-fn
-  "Returns the fn of an expression's kind, form and compilation-ctx that returns its cache key: from
-  the `:expr-sharing-key-fn` option when given, else from the `:hash-expr-fn` option, `hash` by
-  default.
-
-  NOTE: Using simple `hash` equates forms that eval differently, e.g. `[a b]` and `(a b)`, so such
-  expressions share one fn erroneously. `:expr-sharing-key-fn` is preferred. `hash` as a default
-  fallback is left for backwards compatibility and for basic rulebases that do not hit this nuance."
-  [{:keys [expr-sharing-key-fn hash-expr-fn]
-    :or {hash-expr-fn hash}}]
-  (if expr-sharing-key-fn
-    (partial build-sharing-cache-key expr-sharing-key-fn)
-    (partial build-hash-cache-key hash-expr-fn)))
+(defn- build-cache-key
+  "Returns an expression's cache key: `[expr-kind ns form-key]`, `ns` from `compilation-ctx` the
+   namespace an RHS is eval'd in, nil for every other expression, and `form-key` what
+   `compile-equiv-fn`, the `:compile-equiv-fn` option, returns for the form `expr`. An RHS
+   resolves its symbols in its namespace, so the same form in two namespaces gets two keys. Returns
+   nil, so the expression is neither shared nor cached, when `form-key` is nil."
+  [compile-equiv-fn expr-kind expr {:keys [ns] :as _compilation-ctx}]
+  (when-some [form-key (expr/->sharing-key compile-equiv-fn expr)]
+    [expr-kind ns form-key]))
 
 (defn- get-handler
   "Returns the symbol naming the var that holds an RHS precompiled, or nil. A deserialized
@@ -79,12 +62,12 @@
    * an RHS whose `:handler` var resolves, see `resolve-precompiled` (does not use the `expr-cache`).
      The var is used for normal var semantics, and is not cached since it already exists.
 
-   * one found in `expr-cache` under its key.
+   * one found in `expr-cache` under its key, see `build-cache-key`.
 
    Else returns `[:prepared prepared-expr]`, `prepared-expr` a map of `:node-expr-key`, `:expr`,
    `:compilation-ctx`, `:cache-key` and `:dedupe-key` for `eval-prepared-exprs`. A key is computed
-   only when `keyed?`, and not for an expression of the first two kinds listed above."
-  [{:keys [read-only? read-only-expr expr-cache keyed? cache-key-fn]}
+   for every expression but one of the first two kinds listed above."
+  [{:keys [read-only? read-only-expr expr-cache compile-equiv-fn]}
    [node-expr-key [expr compilation-ctx]]]
   (let [;; Older rulebases may have stored this here. It was stale and unused information that does
         ;; not need preserved (eg. via serialization). Removing it here to ensure the
@@ -94,10 +77,8 @@
         handler (when-not read-only?
                   (get-handler compilation-ctx))
         precompiled (some-> handler resolve-precompiled)
-        cache-key (when (and keyed?
-                             (not read-only?)
-                             (not precompiled))
-                    (cache-key-fn (second node-expr-key) expr compilation-ctx))
+        cache-key (when-not (or read-only? precompiled)
+                    (build-cache-key compile-equiv-fn (second node-expr-key) expr compilation-ctx))
         compilation-ctx (cond-> compilation-ctx
                           precompiled (assoc :handler handler))
         compiled-expr (cond
@@ -111,7 +92,7 @@
                   :compilation-ctx compilation-ctx
                   :cache-key cache-key
                   ;; An expression without a key shares with no other: its node expression key is
-                  ;; unique, and tagged so that it cannot equal a key from `cache-key-fn`.
+                  ;; unique, and tagged so that it cannot equal a key from `build-cache-key`.
                   :dedupe-key (or cache-key [::unshared node-expr-key])}])))
 
 (defn- batch-eval-exprs
@@ -185,11 +166,10 @@
   in batches, and returns a map of each key to `[fn compilation-ctx]`.
 
    Every expression is first looked up, see `prepare-expr`, and only those left are eval'd. An
-  expression found in `expr-cache` under its key is not eval'd again. The key comes from the fn
-  created by `->cache-key-fn`. Expressions with equal keys share one compiled fn: the first of them,
-  in namespace order, is eval'd once. With `:expr-sharing-key-fn`, they share also without an
-  `expr-cache`, and an expression whose key is nil or false is neither looked up, shared nor cached.
-  Without it and without an `expr-cache`, no expression is keyed or shared.
+  expression found in `expr-cache` under its key, see `build-cache-key`, is not eval'd again.
+  Expressions with equal keys share one compiled fn: the first of them, in namespace order, is
+  eval'd once, also without an `expr-cache`. An expression without a key is neither looked up,
+  shared nor cached.
 
    The expressions left are eval'd in full batches, see `eval-prepared-exprs`.
 
@@ -205,17 +185,13 @@
 
   * `:forms-per-eval` - the max number of expressions eval'd together as one batch.
 
-  * `:expr-sharing-key-fn` - optional, see `->cache-key-fn`.
-
-  * `:hash-expr-fn` - optional, see `->cache-key-fn`."
+  * `:compile-equiv-fn` - the fn that keys expressions, see `build-cache-key`."
   [key->expr
-   {:keys [read-only? read-only-expr try-eval-fn expr-cache forms-per-eval expr-sharing-key-fn]
-    :as options}]
+   {:keys [read-only? read-only-expr try-eval-fn expr-cache forms-per-eval compile-equiv-fn]}]
   (let [prepare-opts {:read-only? read-only?
                       :read-only-expr read-only-expr
                       :expr-cache expr-cache
-                      :keyed? (boolean (or expr-cache expr-sharing-key-fn))
-                      :cache-key-fn (->cache-key-fn options)}
+                      :compile-equiv-fn compile-equiv-fn}
         {:keys [compiled prepared]} (->> key->expr
                                          (mapv (partial prepare-expr prepare-opts))
                                          (group-by first))
