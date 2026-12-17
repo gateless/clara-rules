@@ -296,7 +296,7 @@
             (pr-str overrides)))))
   (testing "other metadata of the name is kept"
     (let [restored (restore-test-exprs [[1 (->legacy-test-expr 1 {:fn-name-meta {:node-id 1
-                                                                               :other true}})]])]
+                                                                                 :other true}})]])]
       (is (= {:other true}
              (-> restored (get-restored-test-expr 1) second meta)))))
   (testing "a form that is not a fn, or whose name has another node's id, is kept as it is"
@@ -372,9 +372,9 @@
                                  :cache false
                                  :compiler-cache expr-cache
                                  :compile-equiv-fn (fn [{:keys [form] :as m}]
-                                                         (when (expr-form? form)
-                                                           (swap! expr-forms conj form))
-                                                         (default-compile-equiv-fn m))])]
+                                                     (when (expr-form? form)
+                                                       (swap! expr-forms conj form))
+                                                     (default-compile-equiv-fn m))])]
     (testing "called with a map of the `:form` of each expression, none precompiled here"
       (is (= (count (get-node-expr-fn-lookup session))
              (count @expr-forms))))

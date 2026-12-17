@@ -252,7 +252,7 @@
              (count-nodes [(->order-rule "a" constraint)
                            (->order-rule "b" hinted)]
                           :compile-equiv-fn (expr/->expr-strict-equiv-builder
-                                                 {:ignored-meta-keys #{:line :column :file :tag}})))))))
+                                             {:ignored-meta-keys #{:line :column :file :tag}})))))))
 
 (deftest test-form-compile-equiv-fn
   (let [productions [(->order-rule "long" '(= "2" (pr-str (+ amount 1))))

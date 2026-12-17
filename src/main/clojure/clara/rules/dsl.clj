@@ -5,7 +5,6 @@
             [clara.rules.compiler.expr :as expr]
             [clara.rules.compiler.transform :as transform]
             [clara.rules.platform :as platform])
-  (:refer-clojure :exclude [qualified-keyword?])
   (:import [clojure.lang Namespace]))
 
 ;; Let operators be symbols or keywords.
@@ -256,11 +255,6 @@
     ;;; let binds the symbols of destructure, take the locals without resorting to eval
     ;;; See: https://clojure.org/guides/destructuring#_macros
     (take-nth 2 (destructure [args nil]))))
-
-;;; added to clojure.core in 1.9
-(defn- qualified-keyword?
-  "Return true if x is a keyword with a namespace"
-  [x] (and (keyword? x) (namespace x) true))
 
 (defn- ->production-name
   [prod-name]

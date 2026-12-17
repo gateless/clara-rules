@@ -224,7 +224,10 @@
 
   * :compiler-cache - indicating whether the expression compilation can be cached, effectively
   memoizing eval expr, valid values are true, false, or a wrapped CacheProtocol. Defaults to true.
-  Callers may wish to set this to false when needing to dynamically reload rules.
+  Callers may wish to set this to false when needing to dynamically reload rules. Expressions are
+  keyed by their forms, which name a fact type's class by its type hint rather than holding the
+  class, so after redefining a record or class used as a fact type, e.g. in a REPL, clear the cache
+  with clara.rules.compiler/clear-compiler-cache! or set this to false.
 
   * :hash-expr-fn - a function used to hash the productions and options into the session cache key
   (see :cache). Defaults to hash. It does not key compiled expressions, see :compile-equiv-fn.
