@@ -236,7 +236,7 @@
   * :hash-expr-fn - a function used to hash the productions and options into the session cache key
   (see :cache), and, without :expr-sharing-key-fn, each expression and its compilation context into
   its expression cache key. Defaults to hash, which equates some forms that compile differently, see
-  clara.rules.compiler.eval/->cache-key-fn.
+  clara.rules.compiler.expr/->expr-strict-equiv-builder.
 
   * :expr-strict-equiv-fn - a function of a node description, or of a production, that returns the
   value compared, by = and hash, to decide which network nodes share and which productions given are
