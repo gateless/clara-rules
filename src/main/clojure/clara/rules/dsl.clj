@@ -420,13 +420,14 @@
   `get-ns-props`, and a `:handler` naming its own var. Called with a token, and optionally an env,
   it runs the rule's RHS, precompiled.
 
-   The RHS is transformed by the global RHS transform, see `transform/transform-rhs`, before it is
-  compiled, so the rule returned holds the RHS that is compiled. `env` and `form-meta` are the
-  `&env` and the metadata of the defining form, and `*ns*` is the namespace the rule is defined in."
+  The RHS is transformed by the global RHS transform at the `:definition` compile phase, see
+  `transform/transform-definition-production`, before it is compiled, so the rule returned holds the
+  RHS that is compiled. `env` and `form-meta` are the `&env` and the metadata of the defining form,
+  and `*ns*` is the namespace the rule is defined in."
   [rule-name body env form-meta]
   (let [parsed-rule-map (rule-body->rule-map rule-name body env form-meta (get-ns-props *ns*))
         rule-map (-> parsed-rule-map
-                     transform/transform-rhs
+                     transform/transform-definition-production
                      (add-transformed-rhs-env (:rhs parsed-rule-map) env))
         [handler-args & handler-body] (drop 2 (->rule-handler-form rule-name rule-map))
         name-with-meta (vary-meta rule-name assoc :rule true :doc (:doc rule-map))

@@ -85,7 +85,7 @@
         production))
     production))
 
-(defn ^:internal transform-rhs
+(defn ^:internal transform-definition-production
   "Returns `production` with its RHS transformed by the global `:transform-rhs-fn` at the
    `:definition` compile phase, see `set-global-transform-opts!`, or `production` itself when none
    is set, it is a query, or the transform leaves its RHS strictly equivalent. `clara.rules/defrule`
