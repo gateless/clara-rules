@@ -477,18 +477,21 @@
 (defn ^:internal flatten-expression
   "Returns the leaves of `expression` as a seq, see `reduce-leaves`. Realized."
   [expression]
-  (sequence (persistent! (reduce-leaves conj! (transient []) expression))))
+  (->> expression
+       (reduce-leaves conj! (transient []))
+       persistent!
+       sequence))
 
 (defn ^:internal variables-as-keywords
   "Returns the set of the ?variables in `expression`, as keywords."
   [expression]
-  (persistent!
-   (reduce-leaves (fn add-variable [variables leaf]
-                    (if (is-variable? leaf)
-                      (conj! variables (keyword leaf))
-                      variables))
-                  (transient #{})
-                  expression)))
+  (->> expression
+       (reduce-leaves (fn add-variable [variables leaf]
+                        (if (is-variable? leaf)
+                          (conj! variables (keyword leaf))
+                          variables))
+                      (transient #{}))
+       persistent!))
 
 (defn ^:internal field-name->accessors-used
   "Returns the entries of `get-fields` for `type` whose field names `constraints` use."
@@ -497,13 +500,13 @@
     ;; A type with no fields, such as a keyword type, needs no walk.
     (if (empty? field-name->accessor)
       {}
-      (let [fields-used (persistent!
-                         (reduce-leaves (fn add-field [fields-used leaf]
-                                          (if (contains? field-name->accessor leaf)
-                                            (conj! fields-used leaf)
-                                            fields-used))
-                                        (transient #{})
-                                        constraints))]
+      (let [fields-used (->> constraints
+                             (reduce-leaves (fn add-field [fields-used leaf]
+                                              (if (contains? field-name->accessor leaf)
+                                                (conj! fields-used leaf)
+                                                fields-used))
+                                            (transient #{}))
+                             persistent!)]
         ;; In `field-name->accessor`'s order, which sets the order of the bindings generated forms
         ;; make.
         (into {}
@@ -524,7 +527,9 @@
                         fact-type))
                     fact-type)]
     (if (class? fact-type)
-      (vary-meta fact-symbol assoc :tag (symbol (.getName ^Class fact-type)))
+      (->> (Class/.getName fact-type)
+           symbol
+           (vary-meta fact-symbol assoc :tag))
       fact-symbol)))
 
 (defn ^:internal mk-node-fn-name
@@ -546,10 +551,11 @@
   [{:keys [type destructured-fact constraints]} compile-expr-opts]
   (if destructured-fact
     (->fact-destructuring-bindings destructured-fact compile-expr-opts)
-    (into '[this ?__fact__]
-          (mapcat (fn [[field-name accessor]]
-                    [field-name (list accessor '?__fact__)]))
-          (field-name->accessors-used type constraints))))
+    (->> constraints
+         (field-name->accessors-used type)
+         (into '[this ?__fact__]
+               (mapcat (fn [[field-name accessor]]
+                         [field-name (list accessor '?__fact__)]))))))
 
 (defn ^:internal compile-condition
   "Returns the form of an alpha node's condition fn, of the fact and the env. The fn returns the
