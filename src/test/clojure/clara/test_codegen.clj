@@ -477,6 +477,34 @@
     (finally
       (ns-unmap 'clara.test-codegen 'offset-marker-rule))))
 
+(defn- wrap-rhs-in-do
+  "An RHS transform fn that wraps an RHS in a new `do` form, without metadata, unless it already
+   is one. Idempotent."
+  [rhs _ctx]
+  (if (and (seq? rhs) (= 'do (first rhs)) (= 2 (count rhs)))
+    rhs
+    (list 'do rhs)))
+
+(deftest test-rhs-transform-keeps-source-position
+  (let [position {:file "rules.clj" :line 12 :column 3}
+        rule {:name "position-rule"
+              :lhs [{:type :in/a :constraints []}]
+              :rhs (with-meta '(clara.rules/insert! {:type :out}) position)}
+        transform-rule (fn [f]
+                         (call-with-rhs-transform wrap-rhs-in-do #(f rule)))]
+    (testing "a transformed RHS keeps the source position of the RHS it replaces at each phase"
+      (doseq [transformed-rule [(transform-rule transform/transform-definition-production)
+                                (first (transform-rule #(transform/transform-session-productions [%])))]]
+        (is (= '(do (clara.rules/insert! {:type :out})) (:rhs transformed-rule)))
+        (is (= position (meta (:rhs transformed-rule))))))
+    (testing "source position metadata the transformed RHS holds is kept"
+      (let [transformed-rule (call-with-rhs-transform
+                              (fn [rhs _ctx]
+                                (with-meta (list 'do rhs) {:line 40}))
+                              #(transform/transform-definition-production rule))]
+        (is (= {:file "rules.clj" :line 40 :column 3}
+               (meta (:rhs transformed-rule))))))))
+
 (defn- ->counting-node-fn-wrapper
   "Returns a `:node-fn-wrapper` that records the args of each of its calls in `wrapped`, and wraps
    each node fn to count its calls by expr kind in `called`."

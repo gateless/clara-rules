@@ -63,11 +63,27 @@
          (not= (expr/->sharing-key compile-equiv-fn rhs)
                (expr/->sharing-key compile-equiv-fn transformed-rhs)))))
 
+(def ^:private source-position-meta-keys
+  "The metadata keys of a form that locate it in its source file."
+  [:file :line :column :end-line :end-column])
+
+(defn- preserve-rhs-position-meta
+  "Returns `transformed-rhs` with each source position entry of the metadata of `rhs`, see
+   `source-position-meta-keys`, that its own metadata lacks. A transform that builds a new form
+   drops them, and the compiler reports compile errors of the RHS by them."
+  [rhs transformed-rhs]
+  (let [position-meta (select-keys (meta rhs) source-position-meta-keys)]
+    (if (and (seq position-meta)
+             (instance? clojure.lang.IObj transformed-rhs))
+      (vary-meta transformed-rhs #(merge position-meta %))
+      transformed-rhs)))
+
 (defn- transform-rhs-with
   "Returns `production` with its `:rhs` replaced by what `transform-rhs-fn` returns for it at
    `compile-phase` (`:definition` or `:session`), or `production` itself when it is a query, or the
-   RHS returned is strictly equivalent to its own, see `rhs-changed?`. Throws when the RHS returned
-   is nil or false, which would make the rule a query."
+   RHS returned is strictly equivalent to its own, see `rhs-changed?`. The RHS returned keeps the
+   source position metadata of the RHS it replaces, see `preserve-rhs-position-meta`. Throws when the
+   RHS returned is nil or false, which would make the rule a query."
   [transform-rhs-fn production compile-phase]
   (if (contains? production :rhs)
     (let [rhs (:rhs production)
@@ -81,7 +97,7 @@
                          :compile-phase compile-phase
                          :transformed-rhs transformed-rhs})))
       (if (rhs-changed? rhs transformed-rhs)
-        (assoc production :rhs transformed-rhs)
+        (assoc production :rhs (preserve-rhs-position-meta rhs transformed-rhs))
         production))
     production))
 
@@ -97,10 +113,10 @@
 
 (defn ^:internal transform-session-productions
   "Returns `productions`, each with its RHS transformed by the global `:transform-rhs-fn` at the
-   `:session` compile phase, see `set-global-transform-opts!`, for `clara.rules.compiler/mk-session`.
-   A rule whose RHS changed has no `:handler`, so its precompiled RHS is not used and its RHS is
-   compiled from the transformed form instead. Returns `productions` itself when no
-   `:transform-rhs-fn` is set."
+  `:session` compile phase, see `set-global-transform-opts!`, for `clara.rules.compiler/mk-session`.
+  A rule whose RHS changed has no `:handler`, so its precompiled RHS is not used and its RHS is
+  compiled from the transformed form instead. Returns `productions` itself when no
+  `:transform-rhs-fn` is set."
   [productions]
   (if-let [transform-rhs-fn (:transform-rhs-fn (get-global-transform-opts))]
     (mapv (fn transform-session-production [production]

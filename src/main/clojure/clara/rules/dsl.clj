@@ -391,15 +391,18 @@
   [name body rule-env rule-meta & {:as extra-properties}]
   (rule-map->form (rule-body->rule-map name body rule-env rule-meta extra-properties)))
 
-(defn- add-transformed-rhs-env
-  "Returns `rule-map`, a rule as data whose RHS the global RHS transform returned in place of
-   `rhs`, with each local of `env`, the `&env` of the macro that defines the rule, that the
-   transformed RHS uses added to its `:env`. `rule-map` itself when the RHS is unchanged."
-  [rule-map rhs env]
-  (if (or (empty? env)
-          (identical? rhs (:rhs rule-map)))
-    rule-map
-    (update rule-map :env merge (->referenced-env env (:rhs rule-map)))))
+(defn- transform-definition-rule-map
+  "Returns `rule-map`, a rule as data parsed from a `clara.rules/defrule` form, with its RHS
+  transformed by the global RHS transform at the `:definition` compile phase, see
+  `transform/transform-definition-production`. The transformed RHS can use locals that the rule as
+  written does not, so each local of `env`, the `&env` of the defining form, that the transformed
+  RHS uses is added to its `:env`. Returns `rule-map` itself when the transform leaves it unchanged."
+  [rule-map env]
+  (let [transformed-rule-map (transform/transform-definition-production rule-map)]
+    (if (or (identical? transformed-rule-map rule-map)
+            (empty? env))
+      transformed-rule-map
+      (update transformed-rule-map :env merge (->referenced-env env (:rhs transformed-rule-map))))))
 
 (defn- ->rule-handler-form
   "Returns the `fn` form named `rule-name` of the RHS of `rule-map`, a rule as data, compiled with
@@ -425,10 +428,8 @@
   RHS that is compiled. `env` and `form-meta` are the `&env` and the metadata of the defining form,
   and `*ns*` is the namespace the rule is defined in."
   [rule-name body env form-meta]
-  (let [parsed-rule-map (rule-body->rule-map rule-name body env form-meta (get-ns-props *ns*))
-        rule-map (-> parsed-rule-map
-                     transform/transform-definition-production
-                     (add-transformed-rhs-env (:rhs parsed-rule-map) env))
+  (let [rule-map (-> (rule-body->rule-map rule-name body env form-meta (get-ns-props *ns*))
+                     (transform-definition-rule-map env))
         [handler-args & handler-body] (drop 2 (->rule-handler-form rule-name rule-map))
         name-with-meta (vary-meta rule-name assoc :rule true :doc (:doc rule-map))
         handler-name (symbol (name (ns-name *ns*)) (name rule-name))]
