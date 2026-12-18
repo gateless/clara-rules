@@ -8,17 +8,23 @@
             [ham-fisted.api :as hf])
   (:import [clojure.lang Var]))
 
-(defn- resolve-precompiled
+(defn- get-rhs-handler-sym
+  "Returns the symbol naming the var that holds an RHS precompiled, or nil. A deserialized
+   `compilation-ctx` holds it as `:handler`; in `clara.rules.compiler/mk-session` it comes from the
+   production, e.g. from `clara.rules/defrule`."
+  [compilation-ctx]
+  (or (:handler compilation-ctx)
+      (some-> compilation-ctx :compile-ctx :production :handler)))
+
+(defn- resolve-precompiled-rhs-handler
   "Returns the rule var that holds the precompiled RHS fn, or nil when it is not available or not
    bound, as a var that is only declared is not.
 
-   A handler whose namespace exists resolves by `find-var` alone, so a missing var costs a map
-   lookup, and an alias in the compiling thread's `*ns*` cannot shadow the namespace. Only a
-   namespace that does not exist yet is loaded from the classpath, by `requiring-resolve`, as when
-   a rulebase is restored before its rule namespaces are loaded. A namespace that exists without
-   having been loaded by `require`, such as one built from data or from class bytes, is not on the
-   classpath: requiring it would search the classpath and throw, once for every RHS of every
-   compile."
+   When the handler's namespace exists, the var is found by `find-var`, so a missing var costs a map
+   lookup, and an alias in the compiling thread's `*ns*` cannot shadow the namespace. When it does
+   not exist, e.g. a rulebase is restored before its rule namespaces are loaded, the namespace is
+   loaded by `requiring-resolve`, and nil is returned when that fails. Once the namespace exists,
+   later lookups take the `find-var` path."
   [handler]
   (let [handler-var (if (some-> handler namespace symbol find-ns)
                       (find-var handler)
@@ -46,28 +52,21 @@
   (when-some [form-key (expr/->sharing-key compile-equiv-fn expr)]
     [expr-kind ns form-key]))
 
-(defn- get-handler
-  "Returns the symbol naming the var that holds an RHS precompiled, or nil. A deserialized
-   `compilation-ctx` holds it as `:handler`; in `clara.rules.compiler/mk-session` it comes from the
-   production, e.g. from `clara.rules/defrule`."
-  [compilation-ctx]
-  (or (:handler compilation-ctx)
-      (some-> compilation-ctx :compile-ctx :production :handler)))
-
 (defn- prepare-expr
   "Returns `[:compiled [node-expr-key [fn compilation-ctx]]]` for an expression that needs no eval,
-   checked in this order:
+  checked in this order:
 
-   * a read-only session's, which is replaced by `read-only-expr`;
+  * a read-only session's, which is replaced by `read-only-expr`;
 
-   * an RHS whose `:handler` var resolves, see `resolve-precompiled` (does not use the `expr-cache`).
-     The var is used for normal var semantics, and is not cached since it already exists.
+  * an RHS whose `:handler` var resolves, see `resolve-precompiled-rhs-handler` (does not use the
+  `expr-cache`). The var is used for normal var semantics, and is not cached since it already
+  exists.
 
-   * one found in `expr-cache` under its key, see `build-cache-key`.
+  * one found in `expr-cache` under its key, see `build-cache-key`.
 
-   Else returns `[:prepared prepared-expr]`, `prepared-expr` a map of `:node-expr-key`, `:expr`,
-   `:compilation-ctx`, `:cache-key` and `:dedupe-key` for `eval-prepared-exprs`. A key is computed
-   for every expression but one of the first two kinds listed above."
+  Else returns `[:prepared prepared-expr]`, `prepared-expr` a map of `:node-expr-key`, `:expr`,
+  `:compilation-ctx`, `:cache-key` and `:dedupe-key` for `eval-prepared-exprs`. A key is computed
+  for every expression but one of the first two kinds listed above."
   [{:keys [read-only? read-only-expr expr-cache compile-equiv-fn]}
    [node-expr-key [expr compilation-ctx]]]
   (let [;; Older rulebases may have stored this here. It was stale and unused information that does
@@ -75,16 +74,16 @@
         ;; compilation-ctx does not consider it in any new hashing passes since it is recomputed
         ;; where applicable.
         compilation-ctx (dissoc compilation-ctx :cache-key)
-        handler (when-not read-only?
-                  (get-handler compilation-ctx))
-        precompiled (some-> handler resolve-precompiled)
-        cache-key (when-not (or read-only? precompiled)
+        handler-sym (when-not read-only?
+                      (get-rhs-handler-sym compilation-ctx))
+        precompiled-handler (some-> handler-sym resolve-precompiled-rhs-handler)
+        cache-key (when-not (or read-only? precompiled-handler)
                     (build-cache-key compile-equiv-fn (second node-expr-key) expr compilation-ctx))
         compilation-ctx (cond-> compilation-ctx
-                          precompiled (assoc :handler handler))
+                          precompiled-handler (assoc :handler handler-sym))
         compiled-expr (cond
                         read-only? read-only-expr
-                        precompiled precompiled
+                        precompiled-handler precompiled-handler
                         (and expr-cache cache-key) (cache/lookup expr-cache cache-key))]
     (if compiled-expr
       [:compiled [node-expr-key [compiled-expr compilation-ctx]]]
