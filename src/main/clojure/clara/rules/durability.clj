@@ -569,12 +569,14 @@
    metadata of the name is kept."
   [node-expr-key expr]
   (if (legacy-node-fn-form? node-expr-key expr)
-    (let [fn-name (second expr)]
-      (-> (apply list
-                 (first expr)
-                 (with-meta fn-name (not-empty (dissoc (meta fn-name) :node-id)))
-                 (nnext expr))
-          (with-meta (meta expr))))
+    (let [[fn-sym fn-name] expr
+          stripped-meta (-> fn-name
+                            meta
+                            (dissoc :node-id)
+                            not-empty)
+          stripped-fn-name (with-meta fn-name stripped-meta)
+          stripped-expr (apply list fn-sym stripped-fn-name (nnext expr))]
+      (with-meta stripped-expr (meta expr)))
     expr))
 
 (defn- ->restored-node-expr
