@@ -236,7 +236,6 @@
    element]
   (nth (.get fact->idx-map element) 0))
 
-;;; Similar what is in clara.rules.memory currently, but just copied for now to avoid dependency issues.
 (defn- update-vals [m update-fn]
   (->> m
        (reduce-kv (fn [m k v]
