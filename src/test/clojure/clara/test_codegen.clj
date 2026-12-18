@@ -1,12 +1,9 @@
 (ns clara.test-codegen
-  "The node expressions that the generators of `clara.rules.compiler.expr`, e.g.
-   `expr/compile-condition`, build: `fn*` and `let*` with keys looked up by keyword, and no map
-   destructuring but a condition's `:args` of any shape other than `{:keys [...]}`, optionally with
-   `:as`, which stay in a `let` of their own. Most tests build a session from rules that use the
-   env, `:args`, result bindings, a test, an accumulator, a join filter and an RHS, then check both
-   what the rules do and the forms. Also the ways a caller changes what is compiled: the
-   `:unroll-fact-destructuring` and `:node-fn-wrapper` options of `com/mk-session`, and
-   `transform/set-global-transform-opts!`."
+  "The node expressions that the generators of `clara.rules.compiler.expr`. Most tests build a
+  session from rules that use the env, `:args`, result bindings, a test, an accumulator, a join
+  filter and an RHS, then check both what the rules do and the forms. Also the ways a caller changes
+  what is compiled: the `:unroll-fact-destructuring` and `:node-fn-wrapper` options of
+  `com/mk-session`, and `transform/set-global-transform-opts!`."
   (:require [clara.rules :as r]
             [clara.rules.accumulators :as acc]
             [clara.rules.compiler :as com]
@@ -27,9 +24,8 @@
 
 (defn- ->env-productions
   "A rule, and `out-query`. The rule's expressions capture the locals `limit` and `offset` as their
-   env. It has an alpha condition with `:args`, the env and a result binding; a test on a token binding and the
-   env; a join filter with `:args`, an element binding and a token binding; an accumulator whose
-   condition uses the env and no `:args`; and an RHS that uses some of its bindings and the env."
+  env. It has conditions and a RHS exercising many varieties of node types and env, :args, and/or
+  binding usages."
   [limit offset]
   [(dsl/parse-rule [[?a <- :in/a [{:keys [v]}] (= ?v v) (< v limit)]
                     [:test (pos? (+ ?v offset))]
@@ -40,8 +36,7 @@
 
 (defn- get-generated-exprs
   "The `[expr-kind expr]` pair of every expression the rulebase of `session` compiled from a
-   generated form, which is every one but a precompiled RHS. A compilation-ctx holds its form under
-   its expression kind, and a precompiled RHS's holds the `:handler` it was taken from."
+   generated form, which is every one but a precompiled RHS."
   [session]
   (into []
         (keep (fn [[[_ expr-kind] [_ compilation-ctx]]]
@@ -51,7 +46,7 @@
 
 (defn- build-session-recording-exprs
   "Builds a session of `productions` from an empty expression cache. `options` are more options of
-   `com/mk-session`. Returns the session and its `get-generated-exprs`."
+  `com/mk-session`. Returns the session and its `get-generated-exprs`."
   ([productions]
    (build-session-recording-exprs productions {}))
   ([productions options]
