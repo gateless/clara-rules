@@ -1,9 +1,9 @@
 (ns clara.test-codegen
-  "The node expressions that the generators of `clara.rules.compiler.expr`. Most tests build a
-  session from rules that use the env, `:args`, result bindings, a test, an accumulator, a join
-  filter and an RHS, then check both what the rules do and the forms. Also the ways a caller changes
-  what is compiled: the `:unroll-fact-destructuring` and `:node-fn-wrapper` options of
-  `com/mk-session`, and `transform/set-global-transform-opts!`."
+  "The node expressions that the generators of `clara.rules.compiler.expr` produce. Most tests build
+  a session from rules that use the env, `:args`, result bindings, a test, an accumulator, a join
+  filter, and an RHS. They then check both what the rules do and the forms produced. Also the ways a
+  caller changes what is compiled: the `:unroll-fact-destructuring` and `:node-fn-wrapper` options
+  of `com/mk-session`, and `transform/set-global-transform-opts!`."
   (:require [clara.rules :as r]
             [clara.rules.accumulators :as acc]
             [clara.rules.compiler :as com]

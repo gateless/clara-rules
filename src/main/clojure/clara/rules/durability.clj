@@ -1,14 +1,15 @@
 (ns clara.rules.durability
   "Support for persisting Clara sessions to an external store.
    Provides the ability to store and restore an entire session working memory state.  The restored
-   session is able to have additional insert, retract, query, and fire rule calls performed 
+   session is able to have additional insert, retract, query, and fire rule calls performed
    immediately after.
 
    See https://github.com/cerner/clara-rules/issues/198 for more discussion on this.
 
    Note! This is still an EXPERIMENTAL namespace. This may change non-passively without warning.
-   Any session or rulebase serialized in one version of Clara is not guaranteed to deserialize 
+   Any session or rulebase serialized in one version of Clara is not guaranteed to deserialize
    successfully against another version of Clara."
+  (:refer-clojure :exclude [update-vals])
   (:require [clara.rules.engine :as eng]
             [clara.rules.compiler :as com]
             [clara.rules.memory :as mem]
@@ -143,12 +144,12 @@
 
 (defn sorted-comparator-name
   "Sorted collections are not easily serializable since they have an opaque function object instance
-   associated with them.  To deal with that, the sorted collection can provide a ::comparator-name 
+   associated with them.  To deal with that, the sorted collection can provide a ::comparator-name
    in the metadata that indicates a symbolic name for the function used as the comparator.  With this
    name the function can be looked up and associated to the sorted collection again during
    deserialization time.
-   * If the sorted collection has metadata ::comparator-name, then the value should be a name 
-   symbol and is returned.  
+   * If the sorted collection has metadata ::comparator-name, then the value should be a name
+   symbol and is returned.
    * If the sorted collection has the clojure.lang.RT/DEFAULT_COMPARATOR, returns nil.
    * If neither of the above are true, an exception is thrown indicating that there is no way to provide
    a useful name for this sorted collection, so it won't be able to be serialized."
@@ -292,7 +293,7 @@
   (let [index-update-bindings-fn #(index-bindings seen %)
         index-facts (fn [facts]
                       (mapv #(find-index-or-add! seen %) facts))
-        index-update-accum-reduced (fn [node-id accum-reduced]
+        index-update-accum-reduced (fn [_node-id accum-reduced]
                                      (let [m (meta accum-reduced)]
                                        (if (::eng/accum-node m)
                                          ;; AccumulateNode

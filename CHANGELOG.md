@@ -12,7 +12,7 @@ This is a history of changes to gateless/clara-rules.
   * Destructuring a fact in a condition assumes the fact is a map; facts that are seqs are not supported. Add an `:unroll-fact-destructuring` option to `clara.rules/mk-session`, default `true`; `false` disables unrolling so fact destructuring forms compile through `clojure.core/let` as before, which also supports facts that are seqs.
 * **Breaking:** Remove the node expression generators `compile-condition`, `compile-test-handler`, `compile-test`, `compile-action-handler`, `compile-action`, `compile-accum` and `compile-join-filter` from `clara.rules.compiler`. They are internal to `clara.rules.compiler.expr`.
 * Add a `:node-fn-wrapper` option to `clara.rules/mk-session` and rulebase deserialization, a function that returns the fn a node uses in place of its compiled fn, e.g. to instrument the nodes. The expression cache holds the fns before they are wrapped, and wrapped fns are not serialized.
-* **Breaking:** `clara.tools.testing-utils/opts-fixture` runs RHSs as async actions that includes a `defrule` rule's RHS runs async in it too. `clara.tools.testing-utils/test-compile-async-action` is removed.
+* **Breaking:** `clara.tools.testing-utils/opts-fixture` runs every RHS as an async action, including a `defrule` rule's RHS. `clara.tools.testing-utils/test-compile-async-action` is removed.
 * Requires Clojure 1.12 or later.
 * Deprecate `clara.rules.dsl/build-rule`, `clara.rules.dsl/build-rule-action` and `clara.rules.dsl/parse-rule-action*`. Use `clara.rules/defrule`, `clara.rules.dsl/parse-rule` or `clara.rules.dsl/parse-rule*`.
 * A primitive type hint, e.g. `^long`, in a `defrule` or `parse-rule` condition no longer throws.
