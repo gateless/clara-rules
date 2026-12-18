@@ -144,10 +144,13 @@
              ;; it with a vector or a list, and skip the metadata of its items.
              (sequential? a) (and (identical? (class a) (class b))
                                   (same-items? ignored-meta-keys a b))
+             ;; Any other value, e.g. a number, by its own `equals`, which within one class keeps
+             ;; apart what `=` equates but compiles differently, e.g. `0.0` and `-0.0`, or `1.0M`
+             ;; and `1.00M`.
              :else (and (some? a)
                         (some? b)
                         (identical? (class a) (class b))
-                        (.equals ^Object a b))))))
+                        (Object/.equals a b))))))
 
 (deftype ExprStrictEquiv [expr ignored-meta-keys ^int hash-code]
   Object
@@ -166,51 +169,36 @@
   (hasheq [_] hash-code))
 
 (defn ->expr-strict-equiv-builder
-  "Returns a `:compile-equiv-fn` for `clara.rules/mk-session` that keys by strict equivalence, the
-   default.
+  "Returns a `:compile-equiv-fn` that keys by strict equivalence, the default. See
+  `clara.rules/mk-session` for what a `:compile-equiv-fn` is called with and returns, and
+  `clara.rules.compiler.eval/compile-exprs` for how the keys of expressions are used.
 
-   A `:compile-equiv-fn` is called with a map describing what is compared, and may use any of its
-   keys; its `:form` is a network node description, a production, or an expression form. It returns
-   a key: things whose keys are equal, by `=` and `hash`, share one node, are deduped as one
-   production, or share one compiled fn. Return equal keys only for forms whose evaluated behavior is
-   equivalent, and nil for a form that shares with nothing. An expression's key is combined with its
-   kind and the namespace of an RHS, so equal forms of different kinds or namespaces share no fn. A
-   precompiled RHS, as from `clara.rules/defrule`, is used as it is and never keyed. `:form` keys
-   by `=`, which equates some forms that compile differently.
+  Clojure's `=` equates expressions that compile differently: `1` and `1N`, `[a b]` and `(a b)`,
+  `0.0` and `-0.0`, or a symbol with a type hint and one without. Keying by `=`, e.g. by `:form`
+  itself, would share one compiled result between such forms. The returned fn instead wraps the
+  map's `:form` in an `ExprStrictEquiv`, ignoring the map's other keys. Java `equals` and Clojure
+  `=` compare such wrappers by strict equivalence of what they wrap, and they hash by its `hash`.
 
-   The returned fn wraps the map's `:form` in an `ExprStrictEquiv`, ignoring the map's other keys.
-   Java `equals` and Clojure `=` compare such wrappers by strict equivalence of what they wrap, and
-   they hash by its `hash`.
+  Two values are strictly equivalent when, at every nested level, they are the same kind of value
+  (any seq, a vector, a plain map or a record of one class, a set, any other sequential collection
+  of one class, else one class), with the same metadata apart from the ignored keys, and equal
+  contents. A sorted map or set is strictly equivalent only to one sorted by an `=` comparator, and
+  a map entry only to a map entry: unlike the other rules, these are for how a value behaves rather
+  than how it compiles, as a node description's `:env` values are passed to its fns as they are. Any
+  other value compares by its own `equals`, so a number compares with its class and a regex
+  `Pattern` is strictly equivalent only to itself. Strictly equivalent values always hash alike;
+  values that only `=` equates may share a hash, and are told apart when compared.
 
-   Clojure's `=` equates expressions that compile differently: `1` and `1N`, `[a b]` and `(a b)`,
-   `0.0` and `-0.0`, or a symbol with a type hint and one without. Two values are strictly
-   equivalent when, at every nested level, they are the same kind of value (any seq, a vector, a
-   plain map or a record of one class, a set, any other sequential collection of one class, else one
-   class), with the same metadata apart from the ignored keys, and equal contents. A sorted map or
-   set is strictly equivalent only to one sorted by an `=` comparator, and a map entry only to a map
-   entry: unlike the other rules, these are for how a value behaves rather than how it compiles, as
-   a node description's `:env` values are passed to its fns as they are. Any other value compares
-   by its own `equals`, so a number compares with its class and a regex `Pattern` is strictly
-   equivalent only to itself. Strictly equivalent values always hash alike; values that only `=`
-   equates may share a hash, and are told apart when compared.
+  Metadata is compared as the compiler uses it, not as Clojure `=` does, which skips it entirely.
+  After the ignored keys are removed, an empty metadata map counts as no metadata: the compiler
+  reads keys such as `:tag` from metadata, and an empty map and nil give it the same answer. Telling
+  apart forms that compile alike only loses sharing.
 
-   Metadata is compared as the compiler uses it, not as Clojure `=` does, which skips it entirely.
-   After the ignored keys are removed, an empty metadata map counts as no metadata: the compiler reads
-   keys such as `:tag` from metadata, and an empty map and nil give it the same answer. Within the
-   metadata, as everywhere, an entry with a nil value is not an absent entry, so `^{:tag nil} x` is
-   not strictly equivalent to `x`, though both compile alike; telling apart forms that compile alike
-   only loses sharing. The one place metadata the comparison skips reaches what a form does is an
-   evaluated collection literal: `^{} [a b]` and `^{:line 1} [a b]` evaluate to a vector with that
-   metadata, `[a b]` to one with none. Such literals may share one compiled fn, so code that calls
-   `meta` on the value can see metadata from another, equivalent form. Nothing else can tell them
-   apart, as `=` ignores metadata.
+  Wrapping computes the hash once, and Clojure collections cache theirs, so wrapping a value again
+  costs little. Wrappers from builders with different ignored keys are never equal.
 
-   Wrapping computes the hash once, and Clojure collections cache theirs, so wrapping a value again
-   costs little. Wrappers from builders with different ignored keys are never equal.
-
-   Options:
-   * `:ignored-meta-keys` - the metadata keys a comparison skips, `default-ignored-meta-keys` when
-     not given."
+  Options: * `:ignored-meta-keys` - the metadata keys a comparison skips,
+  `default-ignored-meta-keys` when not given."
   ([]
    (->expr-strict-equiv-builder {}))
   ([{:keys [ignored-meta-keys]

@@ -233,8 +233,11 @@
   (see :cache). Defaults to hash. It does not key compiled expressions, see :compile-equiv-fn.
 
   * :compile-equiv-fn - a function that returns a key for compile equivalence: network nodes,
-  productions and expressions with equal keys share one compiled result, within a compile and
-  through :compiler-cache. Defaults to strict equivalence, see
+  productions, and expressions with equal keys share one compiled result, within a compile and
+  through :compiler-cache. It is called with a map whose :form is a network node description, a
+  production, or an expression form, and returns a key compared by = and hash, or nil for a form
+  that shares with nothing. Return equal keys only for forms whose evaluated behavior is
+  equivalent. Defaults to strict equivalence, see
   clara.rules.compiler.expr/->expr-strict-equiv-builder.
 
   * :ancestors-fn - a function that returns a collection of ancestors for a given type. Defaults to

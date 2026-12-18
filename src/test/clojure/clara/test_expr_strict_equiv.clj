@@ -104,7 +104,29 @@
       (is (not (strict-equiv? '[a b] (->queue 'a 'b))))
       (is (not (strict-equiv? (->queue '[a b]) (->queue '(a b)))))
       (is (not (strict-equiv? (->queue 1) (->queue 1N))))
-      (is (not (strict-equiv? (->queue (with-meta 'x {:tag 'String})) (->queue 'x)))))))
+      (is (not (strict-equiv? (->queue (with-meta 'x {:tag 'String})) (->queue 'x))))))
+
+  (testing "Any other value is equal to one of its class that it `equals`, and they hash alike"
+    ;; Each pair is distinct instances, so the comparison and the hash are not settled by
+    ;; `identical?`. `strict-equiv?` checks the hashes of each equal pair.
+    (let [->nan #(Double/valueOf ##NaN)]
+      (is (strict-equiv? (->nan) (->nan))
+          "NaN is not `=` to itself, but `equals` it")
+      (is (strict-equiv? (->nan) (Double/longBitsToDouble 0x7ff8000000000001))
+          "NaNs of different bits are `equals`, as `Double/hashCode` takes their bits as one")
+      (is (strict-equiv? (Float/valueOf Float/NaN) (Float/valueOf Float/NaN)))
+      (is (strict-equiv? [(->nan)] [(->nan)])
+          "a collection hashes by the hashes of its items, not by `=`")
+      (is (strict-equiv? {:a (->nan)} {:a (->nan)})))
+    (is (strict-equiv? (Float/valueOf -0.0) (Float/valueOf -0.0)))
+    (is (strict-equiv? 1.50M (BigDecimal. "1.50")))
+    (is (strict-equiv? (java.util.ArrayList. [1.0M]) (java.util.ArrayList. [(BigDecimal. "1.0")]))))
+
+  (testing "Values that `=` equates within one class but that `equals` does not are not equal"
+    (is (not (strict-equiv? 1.0M 1.00M))
+        "a BigDecimal's scale is part of the value it evaluates to")
+    (is (not (strict-equiv? 0.0M 0.00M)))
+    (is (not (strict-equiv? (Float/valueOf -0.0) (Float/valueOf 0.0))))))
 
 (defn- unwrapped-strict-equiv?
   "Returns `expr/strict-equiv?` of `a` and `b` with the default ignored keys,
