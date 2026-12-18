@@ -70,29 +70,6 @@
     (nil? option) default
     :else option))
 
-(defn- dedupe-productions
-  "Returns `productions` in order, without each production that is strictly equivalent to an earlier
-   one, compared by `compile-equiv-fn`, the `:compile-equiv-fn` option of `mk-session`, as
-   network nodes are. A production's own metadata is left out of the comparison: it holds what
-   `mk-session` adds, such as the load order, not what the production compiles to. A production
-   that `compile-equiv-fn` returns nil for is always kept.
-
-   Productions that only `=` equates, e.g. two whose conditions differ only by a type hint, are kept
-   apart, since they compile to different code."
-  [productions compile-equiv-fn]
-  (->> productions
-       (reduce (fn add-production [{:keys [production-keys] :as acc} production]
-                 (let [production-key (expr/->sharing-key compile-equiv-fn (with-meta production nil))]
-                   (cond-> acc
-                     (not (contains? production-keys production-key))
-                     (update :productions conj production)
-
-                     (some? production-key)
-                     (update :production-keys conj production-key))))
-               {:production-keys #{}
-                :productions []})
-       :productions))
-
 ;; Protocol for loading a source of rules and fact hierarchies.
 (defprotocol IClaraSource
   (load-source [source]))
@@ -301,28 +278,6 @@
           ;; Merge all child disjunctions into a single disjunction.
           (let [disjunctions (mapcat rest (filter #(#{:or} (expr-type %)) children))]
             (cons :or (concat disjunctions conjunctions))))))))
-
-(defn- non-equality-unification?
-  "Returns true if the given expression does a non-equality unification against a variable that
-   is not in the previously-bound set, indicating it can't be solved by simple unification."
-  [expression previously-bound]
-  ;; True when some form within the expression, the expression included, is a seq that is not an
-  ;; equality expression and holds such a variable at any depth. So one walk down, noting whether a
-  ;; form on the way is such a seq, finds it, stopping at the first.
-  (letfn [(non-equality-form? [form]
-            (and (seq? form)
-                 (not (expr/equality-expression? form))))
-          (unbound-variable? [form]
-            (and (expr/is-variable? form)
-                 (not (previously-bound form))))
-          (find-unification [form within-non-equality?]
-            (if (coll? form)
-              (let [within-non-equality? (or within-non-equality?
-                                             (non-equality-form? form))]
-                (some #(find-unification % within-non-equality?) form))
-              (and within-non-equality?
-                   (unbound-variable? form))))]
-    (boolean (find-unification expression false))))
 
 (defn condition-type
   "Returns the type of a single condition that has been transformed
@@ -562,6 +517,28 @@
   [conditions :- [schema/Condition]]
   (map :condition (analyze-and-sort-conditions conditions)))
 
+(defn- non-equality-unification?
+  "Returns true if the given expression does a non-equality unification against a variable that
+   is not in the previously-bound set, indicating it can't be solved by simple unification."
+  [expression previously-bound]
+  ;; True when some form within the expression, the expression included, is a seq that is not an
+  ;; equality expression and holds such a variable at any depth. So one walk down, noting whether a
+  ;; form on the way is such a seq, finds it, stopping at the first.
+  (letfn [(non-equality-form? [form]
+            (and (seq? form)
+                 (not (expr/equality-expression? form))))
+          (unbound-variable? [form]
+            (and (expr/is-variable? form)
+                 (not (previously-bound form))))
+          (find-unification [form within-non-equality?]
+            (if (coll? form)
+              (let [within-non-equality? (or within-non-equality?
+                                             (non-equality-form? form))]
+                (some #(find-unification % within-non-equality?) form))
+              (and within-non-equality?
+                   (unbound-variable? form))))]
+    (boolean (find-unification expression false))))
+
 (defn- non-equality-unifications
   "Returns a set of unifications that do not use equality-based checks."
   [constraints]
@@ -648,54 +625,6 @@
 
       join-filter-bindings (assoc :join-filter-join-bindings (set/intersection join-filter-bindings parent-bindings)))))
 
-(sc/defn ^:private add-beta-node! :- schema/BetaGraph
-  "Adds `target-node` to `beta-graph` under `target-id`, with edges from each of `source-ids`, by
-   mutating the graph's maps. Returns `beta-graph`.
-
-   `target-id` must be larger than every id in `source-ids`, so that every child in the graph has a
-   larger id than its parents; `beta-graph->engine-nodes` relies on that order. Ids from a
-   `create-id-fn` as `to-beta-graph` describes it always are, since a node is only ever added under
-   parents that already exist."
-  [beta-graph :- schema/BetaGraph
-   source-ids :- [sc/Int]
-   target-id :- sc/Int
-   target-node :- (sc/conditional
-                   (comp #{:production :query} :node-type) schema/ProductionNode
-                   :else schema/ConditionNode)]
-  (when-not (every? #(< % target-id) source-ids)
-    (throw (ex-info (str "Beta node id " target-id " is not larger than the ids of its parents. "
-                         "The create-id-fn must return a larger id on each call.")
-                    {:target-id target-id
-                     :source-ids source-ids})))
-  (hf/assoc! (:id-to-new-bindings beta-graph) target-id
-             ;; A ProductionNode will not have the set of new bindings previously created,
-             ;; so we assign them an empty set here.  A ConditionNode will always have a set of new bindings,
-             ;; even if it is an empty one; this is enforced by the schema.  Having an empty set of new bindings
-             ;; is a valid and meaningful state that just means that all join bindings in that node come from right-activations
-             ;; earlier in the network.
-             (or (:new-bindings target-node)
-                 (hs/set)))
-  (if (#{:production :query} (:node-type target-node))
-    (hf/assoc! (:id-to-production-node beta-graph) target-id target-node)
-    (hf/assoc! (:id-to-condition-node beta-graph) target-id target-node))
-
-  ;; Add the production or condition to the network.
-  ;; Associate the forward and backward edges.
-  (doseq [source-id source-ids]
-    (hm/compute! (:forward-edges beta-graph) source-id
-                 (fn [_ forward-previous]
-                   (if forward-previous
-                     (conj forward-previous target-id)
-                     (sorted-set target-id))))
-    (hm/compute! (:backward-edges beta-graph) target-id
-                 (fn [_ backward-previous]
-                   (if backward-previous
-                     (conj backward-previous source-id)
-                     (sorted-set source-id)))))
-  beta-graph)
-
-(declare add-beta-production!)
-
 (sc/defn ^:private get-complex-negation :- (sc/maybe
                                             {:new-expression schema/Condition
                                              :generated-rule schema/Production})
@@ -760,50 +689,19 @@
       {:new-expression modified-expression
        :generated-rule generated-rule})))
 
-;; A beta graph with no nodes.
-(defn ^:private empty-beta-graph
-  []
-  {:forward-edges (hf/mut-long-map)
-   :backward-edges (hf/mut-long-map)
-   :id-to-condition-node (hf/mut-long-map {0 ::root-condition})
-   :id-to-production-node (hf/mut-long-map)
-   :id-to-new-bindings (hf/mut-long-map)
-   :sharing-key-to-condition-id (hf/mut-map)})
+(defn- dnf->conjunctions
+  "Returns the conjunctions of a DNF expression, each a sequence of leaf conditions."
+  [dnf-expression]
+  (for [expression (if (= :or (first dnf-expression)) ; Ignore top-level or in DNF.
+                     (rest dnf-expression)
+                     [dnf-expression])]
+    (if (= :and (first expression)) ; Ignore nested ands in DNF.
+      (rest expression)
+      [expression])))
 
-(defn- ->condition-sharing-key
-  "Returns the key that decides which condition node a conjunction shares: the set of `parent-ids`
-   and what `compile-equiv-fn` returns for its `node` description, or nil when that is nil, so
-   the conjunction shares no node.
-
-   At most one condition node has each key. A node is created only when no node has its key, and is
-   reused only by a conjunction with exactly its parents, so its parents, and so its key, never
-   change. Equal descriptions under other parents are other nodes: a condition after an `:or` has a
-   parent for each branch, and the same condition after one branch alone has only that parent, so
-   the two cannot share. See https://github.com/oracle-samples/clara-rules/issues/433."
-  [parent-ids node compile-equiv-fn]
-  (when-some [node-key (expr/->sharing-key compile-equiv-fn node)]
-    [(set parent-ids) node-key]))
-
-(defn- get-or-add-beta-condition-id!
-  "Returns the id of the condition node in `beta-graph` that has `parent-ids` and `node` as its node
-   description, compared by `compile-equiv-fn`; see `->condition-sharing-key`. When there is none,
-   or the description shares with nothing, adds `node` under `parent-ids` with an id from
-   `create-id-fn` and returns that id.
-
-   A node that exists is left as it is, keeping the description of the first conjunct that added
-   it, as the alpha merge keeps the first condition. A later description it shares with can differ
-   only in what `compile-equiv-fn` ignores, such as source position metadata. Nothing else needs
-   adding: its parents are part of the key, so its edges are already in the graph."
-  [{:keys [beta-graph parent-ids node compile-equiv-fn create-id-fn]}]
-  (let [add-condition-node (fn add-condition-node [_]
-                             (let [node-id (create-id-fn)]
-                               (add-beta-node! beta-graph parent-ids node-id node)
-                               node-id))]
-    (if-some [sharing-key (->condition-sharing-key parent-ids node compile-equiv-fn)]
-      (hm/compute-if-absent! (:sharing-key-to-condition-id beta-graph)
-                             sharing-key
-                             add-condition-node)
-      (add-condition-node nil))))
+(defn- condition->conjunctions
+  [condition]
+  (dnf->conjunctions (to-dnf condition)))
 
 (defn- conjunction->nodes
   "Returns `:nodes`, the node description of each of `conjuncts` in order, and `:bindings`,
@@ -818,53 +716,6 @@
           {:nodes []
            :bindings ancestor-bindings}
           conjuncts))
-
-(sc/defschema ^:private BetaGraphBuildCtx
-  "What adding productions to a beta graph needs throughout: the graph, the `create-id-fn` of
-   `to-beta-graph`, and the `:compile-equiv-fn` that decides node sharing."
-  {:beta-graph schema/BetaGraph
-   :create-id-fn IFn
-   :compile-equiv-fn IFn})
-
-(sc/defn ^:private add-beta-conjunction! :- {:new-ids [sc/Int]
-                                             :bindings #{sc/Keyword}}
-  "Adds one conjunction to `beta-graph` as a chain of condition nodes: the first of `conjuncts`
-   under `parent-ids`, and each later one under the node of the one before. The conjuncts are the
-   flat leaf conditions of one disjunct of a production's condition. Each conjunct reuses the one
-   node that has its parents and its node description, compared by `compile-equiv-fn`, or else
-   adds it; see `->condition-sharing-key`.
-
-   Returns `:new-ids`, the id of the chain's last node, and `:bindings`, `ancestor-bindings` with the
-   bindings the conjuncts add."
-  [{:keys [conjuncts parent-ids env ancestor-bindings] :as build-ctx}
-   :- (assoc BetaGraphBuildCtx
-             :conjuncts [schema/Condition]
-             :parent-ids [sc/Int]
-             :env (sc/maybe {sc/Keyword sc/Any})
-             :ancestor-bindings #{sc/Keyword})]
-  (let [{:keys [nodes bindings]} (conjunction->nodes conjuncts env ancestor-bindings)
-        condition-ctx (select-keys build-ctx [:beta-graph :create-id-fn :compile-equiv-fn])]
-    {:new-ids (reduce (fn [parent-ids node]
-                        [(get-or-add-beta-condition-id! (assoc condition-ctx
-                                                               :parent-ids parent-ids
-                                                               :node node))])
-                      parent-ids
-                      nodes)
-     :bindings bindings}))
-
-(defn- dnf->conjunctions
-  "Returns the conjunctions of a DNF expression, each a sequence of leaf conditions."
-  [dnf-expression]
-  (for [expression (if (= :or (first dnf-expression)) ; Ignore top-level or in DNF.
-                     (rest dnf-expression)
-                     [dnf-expression])]
-    (if (= :and (first expression)) ; Ignore nested ands in DNF.
-      (rest expression)
-      [expression])))
-
-(defn- condition->conjunctions
-  [condition]
-  (dnf->conjunctions (to-dnf condition)))
 
 (defn- fold-production-conditions
   "Folds `seed-build-state` over the conjunctions of `production`'s sorted conditions, with each
@@ -935,6 +786,130 @@
         {:node-type :production
          :production production
          :bindings bindings}))))
+
+;; A beta graph with no nodes.
+(defn ^:private empty-beta-graph
+  []
+  {:forward-edges (hf/mut-long-map)
+   :backward-edges (hf/mut-long-map)
+   :id-to-condition-node (hf/mut-long-map {0 ::root-condition})
+   :id-to-production-node (hf/mut-long-map)
+   :id-to-new-bindings (hf/mut-long-map)
+   :sharing-key-to-condition-id (hf/mut-map)})
+
+(sc/defschema ^:private BetaGraphBuildCtx
+  "What adding productions to a beta graph needs throughout: the graph, the `create-id-fn` of
+   `to-beta-graph`, and the `:compile-equiv-fn` that decides node sharing."
+  {:beta-graph schema/BetaGraph
+   :create-id-fn IFn
+   :compile-equiv-fn IFn})
+
+(sc/defn ^:private add-beta-node! :- schema/BetaGraph
+  "Adds `target-node` to `beta-graph` under `target-id`, with edges from each of `source-ids`, by
+   mutating the graph's maps. Returns `beta-graph`.
+
+   `target-id` must be larger than every id in `source-ids`, so that every child in the graph has a
+   larger id than its parents; `beta-graph->engine-nodes` relies on that order. Ids from a
+   `create-id-fn` as `to-beta-graph` describes it always are, since a node is only ever added under
+   parents that already exist."
+  [beta-graph :- schema/BetaGraph
+   source-ids :- [sc/Int]
+   target-id :- sc/Int
+   target-node :- (sc/conditional
+                   (comp #{:production :query} :node-type) schema/ProductionNode
+                   :else schema/ConditionNode)]
+  (when-not (every? #(< % target-id) source-ids)
+    (throw (ex-info (str "Beta node id " target-id " is not larger than the ids of its parents. "
+                         "The create-id-fn must return a larger id on each call.")
+                    {:target-id target-id
+                     :source-ids source-ids})))
+  (hf/assoc! (:id-to-new-bindings beta-graph) target-id
+             ;; A ProductionNode will not have the set of new bindings previously created,
+             ;; so we assign them an empty set here.  A ConditionNode will always have a set of new bindings,
+             ;; even if it is an empty one; this is enforced by the schema.  Having an empty set of new bindings
+             ;; is a valid and meaningful state that just means that all join bindings in that node come from right-activations
+             ;; earlier in the network.
+             (or (:new-bindings target-node)
+                 (hs/set)))
+  (if (#{:production :query} (:node-type target-node))
+    (hf/assoc! (:id-to-production-node beta-graph) target-id target-node)
+    (hf/assoc! (:id-to-condition-node beta-graph) target-id target-node))
+
+  ;; Add the production or condition to the network.
+  ;; Associate the forward and backward edges.
+  (doseq [source-id source-ids]
+    (hm/compute! (:forward-edges beta-graph) source-id
+                 (fn [_ forward-previous]
+                   (if forward-previous
+                     (conj forward-previous target-id)
+                     (sorted-set target-id))))
+    (hm/compute! (:backward-edges beta-graph) target-id
+                 (fn [_ backward-previous]
+                   (if backward-previous
+                     (conj backward-previous source-id)
+                     (sorted-set source-id)))))
+  beta-graph)
+
+(defn- ->condition-sharing-key
+  "Returns the key that decides which condition node a conjunction shares: the set of `parent-ids`
+   and what `compile-equiv-fn` returns for its `node` description, or nil when that is nil, so
+   the conjunction shares no node.
+
+   At most one condition node has each key. A node is created only when no node has its key, and is
+   reused only by a conjunction with exactly its parents, so its parents, and so its key, never
+   change. Equal descriptions under other parents are other nodes: a condition after an `:or` has a
+   parent for each branch, and the same condition after one branch alone has only that parent, so
+   the two cannot share. See https://github.com/oracle-samples/clara-rules/issues/433."
+  [parent-ids node compile-equiv-fn]
+  (when-some [node-key (expr/->sharing-key compile-equiv-fn node)]
+    [(set parent-ids) node-key]))
+
+(defn- get-or-add-beta-condition-id!
+  "Returns the id of the condition node in `beta-graph` that has `parent-ids` and `node` as its node
+   description, compared by `compile-equiv-fn`; see `->condition-sharing-key`. When there is none,
+   or the description shares with nothing, adds `node` under `parent-ids` with an id from
+   `create-id-fn` and returns that id.
+
+   A node that exists is left as it is, keeping the description of the first conjunct that added
+   it, as the alpha merge keeps the first condition. A later description it shares with can differ
+   only in what `compile-equiv-fn` ignores, such as source position metadata. Nothing else needs
+   adding: its parents are part of the key, so its edges are already in the graph."
+  [{:keys [beta-graph parent-ids node compile-equiv-fn create-id-fn]}]
+  (let [add-condition-node (fn add-condition-node [_]
+                             (let [node-id (create-id-fn)]
+                               (add-beta-node! beta-graph parent-ids node-id node)
+                               node-id))]
+    (if-some [sharing-key (->condition-sharing-key parent-ids node compile-equiv-fn)]
+      (hm/compute-if-absent! (:sharing-key-to-condition-id beta-graph)
+                             sharing-key
+                             add-condition-node)
+      (add-condition-node nil))))
+
+(sc/defn ^:private add-beta-conjunction! :- {:new-ids [sc/Int]
+                                             :bindings #{sc/Keyword}}
+  "Adds one conjunction to `beta-graph` as a chain of condition nodes: the first of `conjuncts`
+   under `parent-ids`, and each later one under the node of the one before. The conjuncts are the
+   flat leaf conditions of one disjunct of a production's condition. Each conjunct reuses the one
+   node that has its parents and its node description, compared by `compile-equiv-fn`, or else
+   adds it; see `->condition-sharing-key`.
+
+   Returns `:new-ids`, the id of the chain's last node, and `:bindings`, `ancestor-bindings` with the
+   bindings the conjuncts add."
+  [{:keys [conjuncts parent-ids env ancestor-bindings] :as build-ctx}
+   :- (assoc BetaGraphBuildCtx
+             :conjuncts [schema/Condition]
+             :parent-ids [sc/Int]
+             :env (sc/maybe {sc/Keyword sc/Any})
+             :ancestor-bindings #{sc/Keyword})]
+  (let [{:keys [nodes bindings]} (conjunction->nodes conjuncts env ancestor-bindings)
+        condition-ctx (select-keys build-ctx [:beta-graph :create-id-fn :compile-equiv-fn])]
+    {:new-ids (reduce (fn [parent-ids node]
+                        [(get-or-add-beta-condition-id! (assoc condition-ctx
+                                                               :parent-ids parent-ids
+                                                               :node node))])
+                      parent-ids
+                      nodes)
+     :bindings bindings}))
 
 (sc/defn ^:private add-beta-production! :- schema/BetaGraph
   "Adds `production` to `beta-graph`: its conditions, sharing nodes as `add-beta-conjunction!`
@@ -1017,6 +992,63 @@
                                 :compile-equiv-fn compile-equiv-fn})))
      ;; The sharing keys only decide reuse while productions are added.
      (dissoc beta-graph :sharing-key-to-condition-id))))
+
+(sc/defn to-alpha-graph :- [schema/AlphaNode]
+  "Returns the alpha nodes for the condition nodes of `beta-graph`: one for each distinct fact
+   condition and env, with an id from `create-id-fn`, and the ids of the beta nodes it activates as
+   `:beta-children`. Test conditions get no alpha node. Beta nodes share one alpha node when the
+   `:compile-equiv-fn` of `opts` returns equal values for their `[condition env]` pairs, and a
+   beta node it returns nil for gets an alpha node of its own; see the option of
+   `clara.rules/mk-session`.
+
+   `create-id-fn` is a fn of no arguments that returns a new node id on each call. Alpha and beta
+   nodes share one id space in the network, so its ids must differ from every id in `beta-graph`;
+   continuing the `create-id-fn` given to `to-beta-graph` does that."
+  ([beta-graph :- schema/BetaGraph
+    create-id-fn :- IFn]
+   (to-alpha-graph beta-graph create-id-fn {}))
+  ([beta-graph :- schema/BetaGraph
+    create-id-fn :- IFn
+    opts :- {sc/Keyword sc/Any}]
+   (let [compile-equiv-fn (expr/get-compile-equiv-fn opts)
+         condition-to-node-map (hf/mut-map)]
+
+     ;; Group the beta node ids by condition and env, keyed by what compile-equiv-fn returns for
+     ;; them. Each entry keeps the first condition and env, since the key may be any value. Test
+     ;; conditions have no fact type and no alpha node.
+     (doseq [[node-id {:keys [condition env]}] (:id-to-condition-node beta-graph)
+             :when (:type condition)]
+       (hm/compute! condition-to-node-map
+                    ;; A condition that shares with nothing gets a key of its own.
+                    (if-some [sharing-key (expr/->sharing-key compile-equiv-fn [condition env])]
+                      sharing-key
+                      [::unshared-alpha node-id])
+                    (fn add-beta-node-id
+                      [_ entry]
+                      (if entry
+                        (update entry :node-ids conj node-id)
+                        {:condition condition
+                         :env env
+                         :node-ids [node-id]}))))
+
+     ;; Order the alpha nodes by the sorted ids of their beta nodes, so the order of the alpha nodes
+     ;; for any type is consistent. Each sort key is computed once, ahead of the sort, as a vector
+     ;; so that keys compare.
+     (->> (vals condition-to-node-map)
+          (map (fn ->sortable-entry
+                 [entry]
+                 [(-> entry :node-ids sort vec) entry]))
+          (sort-by first)
+          (into []
+                (comp (map second)
+                      (map (fn ->alpha-node
+                             [{:keys [condition env node-ids]}]
+                             ;; The node ids are distinct already, each from one key of
+                             ;; `:id-to-condition-node`.
+                             (cond-> {:id (create-id-fn)
+                                      :condition condition
+                                      :beta-children node-ids}
+                               (seq env) (assoc :env env))))))))))
 
 (sc/defn ^:private root-node? :- sc/Bool
   "A helper function to determine if the node-id provided is a root node. A given node would be considered a root-node,
@@ -1490,63 +1522,6 @@
                                              expr-fn-lookup)))))
     id-to-compiled-nodes))
 
-(sc/defn to-alpha-graph :- [schema/AlphaNode]
-  "Returns the alpha nodes for the condition nodes of `beta-graph`: one for each distinct fact
-   condition and env, with an id from `create-id-fn`, and the ids of the beta nodes it activates as
-   `:beta-children`. Test conditions get no alpha node. Beta nodes share one alpha node when the
-   `:compile-equiv-fn` of `opts` returns equal values for their `[condition env]` pairs, and a
-   beta node it returns nil for gets an alpha node of its own; see the option of
-   `clara.rules/mk-session`.
-
-   `create-id-fn` is a fn of no arguments that returns a new node id on each call. Alpha and beta
-   nodes share one id space in the network, so its ids must differ from every id in `beta-graph`;
-   continuing the `create-id-fn` given to `to-beta-graph` does that."
-  ([beta-graph :- schema/BetaGraph
-    create-id-fn :- IFn]
-   (to-alpha-graph beta-graph create-id-fn {}))
-  ([beta-graph :- schema/BetaGraph
-    create-id-fn :- IFn
-    opts :- {sc/Keyword sc/Any}]
-   (let [compile-equiv-fn (expr/get-compile-equiv-fn opts)
-         condition-to-node-map (hf/mut-map)]
-
-     ;; Group the beta node ids by condition and env, keyed by what compile-equiv-fn returns for
-     ;; them. Each entry keeps the first condition and env, since the key may be any value. Test
-     ;; conditions have no fact type and no alpha node.
-     (doseq [[node-id {:keys [condition env]}] (:id-to-condition-node beta-graph)
-             :when (:type condition)]
-       (hm/compute! condition-to-node-map
-                    ;; A condition that shares with nothing gets a key of its own.
-                    (if-some [sharing-key (expr/->sharing-key compile-equiv-fn [condition env])]
-                      sharing-key
-                      [::unshared-alpha node-id])
-                    (fn add-beta-node-id
-                      [_ entry]
-                      (if entry
-                        (update entry :node-ids conj node-id)
-                        {:condition condition
-                         :env env
-                         :node-ids [node-id]}))))
-
-     ;; Order the alpha nodes by the sorted ids of their beta nodes, so the order of the alpha nodes
-     ;; for any type is consistent. Each sort key is computed once, ahead of the sort, as a vector
-     ;; so that keys compare.
-     (->> (vals condition-to-node-map)
-          (map (fn ->sortable-entry
-                 [entry]
-                 [(-> entry :node-ids sort vec) entry]))
-          (sort-by first)
-          (into []
-                (comp (map second)
-                      (map (fn ->alpha-node
-                             [{:keys [condition env node-ids]}]
-                             ;; The node ids are distinct already, each from one key of
-                             ;; `:id-to-condition-node`.
-                             (cond-> {:id (create-id-fn)
-                                      :condition condition
-                                      :beta-children node-ids}
-                               (seq env) (assoc :env env))))))))))
-
 (sc/defn compile-alpha-nodes :- [{:id sc/Int
                                   :type sc/Any
                                   :alpha-fn schema/Function
@@ -1870,6 +1845,29 @@
              (:rhs production)
              maybe-merge-default-rule-props))
          (range) productions)))
+
+(defn- dedupe-productions
+  "Returns `productions` in order, without each production that is strictly equivalent to an earlier
+   one, compared by `compile-equiv-fn`, the `:compile-equiv-fn` option of `mk-session`, as
+   network nodes are. A production's own metadata is left out of the comparison: it holds what
+   `mk-session` adds, such as the load order, not what the production compiles to. A production
+   that `compile-equiv-fn` returns nil for is always kept.
+
+   Productions that only `=` equates, e.g. two whose conditions differ only by a type hint, are kept
+   apart, since they compile to different code."
+  [productions compile-equiv-fn]
+  (->> productions
+       (reduce (fn add-production [{:keys [production-keys] :as acc} production]
+                 (let [production-key (expr/->sharing-key compile-equiv-fn (with-meta production nil))]
+                   (cond-> acc
+                     (not (contains? production-keys production-key))
+                     (update :productions conj production)
+
+                     (some? production-key)
+                     (update :production-keys conj production-key))))
+               {:production-keys #{}
+                :productions []})
+       :productions))
 
 (defn- classify-load-type
   [source]

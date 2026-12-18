@@ -307,7 +307,7 @@
 (defn- replace-before-marker-in-rhs
   "An RHS transform fn, see `transform/set-global-transform-opts!`, that replaces `:before` with
    `:after` in an RHS. Idempotent."
-  [rhs _production]
+  [rhs _ctx]
   (replace-before-marker rhs))
 
 (defn- call-with-rhs-transform
@@ -360,16 +360,60 @@
     (testing "an RHS transformed to a strictly equivalent copy is not changed, so its handler is kept"
       (let [rule (eval-marker-rule)
             given (atom [])
-            copy-rhs (fn [rhs production]
-                       (swap! given conj production)
+            copy-rhs (fn [rhs ctx]
+                       (swap! given conj ctx)
                        (walk/postwalk identity rhs))
             {:keys [session exprs]} (call-with-rhs-transform
                                      copy-rhs
                                      #(build-session-recording-exprs [rule out-query]))]
-        (is (= [rule] @given)
-            "the transform is given the rule, and not the query")
+        (is (= [{:production rule :compile-phase :session}] @given)
+            "the transform is given the rule and :session phase, and not the query")
         (is (empty? (get-rule-rhs-exprs exprs)))
         (is (= #{{:type :out :v 1 :marker :before}}
+               (fire-out-query session {:type :in/a :v 1})))))
+    (testing "`:compile-phase` reports `:definition` in `defrule` and `:session` in `mk-session`"
+      (let [phases (atom [])
+            record-phase (fn [rhs {:keys [compile-phase]}]
+                           (swap! phases conj compile-phase)
+                           (replace-before-marker rhs))
+            rule (call-with-rhs-transform record-phase eval-marker-rule)
+            {:keys [session exprs]} (call-with-rhs-transform
+                                     record-phase
+                                     #(build-session-recording-exprs [rule out-query]))]
+        (is (= [:definition :session] @phases))
+        (is (empty? (get-rule-rhs-exprs exprs)))
+        (is (= #{{:type :out :v 1 :marker :after}}
+               (fire-out-query session {:type :in/a :v 1})))))
+    (testing "a transform may skip `:definition` and rewrite only at `:session`"
+      (let [session-only (fn [rhs {:keys [compile-phase]}]
+                           (if (= :session compile-phase)
+                             (replace-before-marker rhs)
+                             rhs))
+            rule (call-with-rhs-transform session-only eval-marker-rule)
+            {:keys [session exprs]} (call-with-rhs-transform
+                                     session-only
+                                     #(build-session-recording-exprs [rule out-query]))]
+        (is (= '(do (clara.rules/insert! {:type :out :v ?v :marker :before})) (:rhs rule))
+            "the rule is unchanged at definition time")
+        (is (= 1 (count (get-rule-rhs-exprs exprs)))
+            "the handler is dropped at session time so the rewritten RHS is compiled")
+        (is (= #{{:type :out :v 1 :marker :after}}
+               (fire-out-query session {:type :in/a :v 1})))))
+    (testing "a transform may rewrite only at `:definition` and leave `:session` unchanged"
+      (let [definition-only (fn [rhs {:keys [compile-phase]}]
+                              (if (= :definition compile-phase)
+                                (replace-before-marker rhs)
+                                rhs))
+            defrule-rule (call-with-rhs-transform definition-only eval-marker-rule)
+            parsed-rule (dsl/parse-rule [[:in/a [{:keys [v]}] (= ?v v)]]
+                                        (r/insert! {:type :out :v ?v :marker :before}))
+            {:keys [session exprs]} (call-with-rhs-transform
+                                     definition-only
+                                     #(build-session-recording-exprs [defrule-rule parsed-rule out-query]))]
+        (is (= 1 (count (get-rule-rhs-exprs exprs)))
+            "defrule keeps its precompiled handler while parsed-rule compiles its own RHS")
+        (is (= #{{:type :out :v 1 :marker :after}
+                 {:type :out :v 1 :marker :before}}
                (fire-out-query session {:type :in/a :v 1})))))
     (finally
       (ns-unmap 'clara.test-codegen 'marker-rule))))
@@ -402,7 +446,7 @@
 (defn- replace-before-marker-with-offset
   "An RHS transform fn that replaces `:before` with the symbol `offset`, a local where the rule is
    defined. Idempotent."
-  [rhs _production]
+  [rhs _ctx]
   (if (some #{:before} (tree-seq coll? seq rhs))
     (walk/postwalk-replace {:before 'offset} rhs)
     rhs))
@@ -703,7 +747,7 @@
   ;; A pre-existing `:transform-rhs-fn` that rebuilds forms without preserving metadata
   ;; (such as `walk/postwalk`) must not cause `tu/call-with-async-actions` to wrap an
   ;; already-async RHS a second time when `mk-session` transforms a `defrule` rule again.
-  (let [strip-meta-and-replace (fn [rhs _production]
+  (let [strip-meta-and-replace (fn [rhs _ctx]
                                  (walk/postwalk #(if (= :before %) :after %) rhs))]
     (try
       (call-with-rhs-transform

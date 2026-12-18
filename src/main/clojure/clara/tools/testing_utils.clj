@@ -72,7 +72,7 @@
    already is. An RHS transform fn, see `transform/set-global-transform-opts!`, so it is idempotent:
    it checks the form's head rather than metadata, so another transform that drops metadata cannot
    cause it to wrap twice."
-  [rhs _production]
+  [rhs _ctx]
   (if (and (seq? rhs) (= `async (first rhs)))
     rhs
     (with-meta `(async ~rhs)
@@ -85,10 +85,10 @@
   [f]
   (let [previous-opts (transform/get-global-transform-opts)
         transform-rhs-fn (if-let [previous-transform-rhs-fn (:transform-rhs-fn previous-opts)]
-                           (fn transform-rhs-to-async [rhs production]
+                           (fn transform-rhs-to-async [rhs ctx]
                              (-> rhs
-                                 (previous-transform-rhs-fn production)
-                                 (->async-rhs production)))
+                                 (previous-transform-rhs-fn ctx)
+                                 (->async-rhs ctx)))
                            ->async-rhs)]
     (transform/set-global-transform-opts! (assoc previous-opts :transform-rhs-fn transform-rhs-fn))
     (try
