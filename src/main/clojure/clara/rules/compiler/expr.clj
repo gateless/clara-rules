@@ -361,28 +361,28 @@
           [(symbol (string/replace (.getName property) #"_" "-")) ; Replace underscore with idiomatic dash.
            (symbol (str "." (.getName read-method)))])))
 
-(defn- resolve-effective-type
+(defn- effective-type*
   [type]
   (if (symbol? type)
     (clojure.lang.RT/classForName ^String (name type))
     type))
 
-(def ^:internal effective-type*
+(def ^:internal effective-type
   "Returns the class a fact type symbol names, else the type. Memoized."
-  (memoize resolve-effective-type))
+  (memoize effective-type*))
 
-(defn- resolve-fields
+(defn- get-fields*
   "Returns a map of field name to a symbol representing the function used to access it."
   [type]
-  (let [type (effective-type* type)]
+  (let [type (effective-type type)]
     (cond
       (isa? type clojure.lang.IRecord) (get-field-accessors type)
       (class? type) (get-bean-accessors type) ; Treat unrecognized classes as beans.
       :else [])))
 
-(def ^:internal get-fields*
+(def ^:internal get-fields
   "Returns a map of a fact type's field names to their accessor symbols. Memoized."
-  (memoize resolve-fields))
+  (memoize get-fields*))
 
 (defn ^:internal equality-expression? [expression]
   (let [qualify-when-sym #(when-let [resolved (and (symbol? %)
@@ -486,12 +486,12 @@
             (seq form))
     (f init form)))
 
-(defn ^:internal flatten-expression*
+(defn ^:internal flatten-expression
   "Returns the leaves of `expression` as a seq, see `reduce-leaves`. Realized."
   [expression]
   (sequence (persistent! (reduce-leaves conj! (transient []) expression))))
 
-(defn ^:internal variables-as-keywords*
+(defn ^:internal variables-as-keywords
   "Returns the set of the ?variables in `expression`, as keywords."
   [expression]
   (persistent!
@@ -502,10 +502,10 @@
                   (transient #{})
                   expression)))
 
-(defn ^:internal field-name->accessors-used*
-  "Returns the entries of `get-fields*` for `type` whose field names `constraints` use."
+(defn ^:internal field-name->accessors-used
+  "Returns the entries of `get-fields` for `type` whose field names `constraints` use."
   [type constraints]
-  (let [field-name->accessor (get-fields* type)]
+  (let [field-name->accessor (get-fields type)]
     ;; A type with no fields, such as a keyword type, needs no walk.
     (if (empty? field-name->accessor)
       {}
@@ -539,7 +539,7 @@
       (vary-meta fact-symbol assoc :tag (symbol (.getName ^Class fact-type)))
       fact-symbol)))
 
-(defn ^:internal mk-node-fn-name*
+(defn ^:internal mk-node-fn-name
   "Returns the name of a generated node fn: the abbreviation of `node-type` and `fn-type`, e.g.
    `AN-AE`. Throws for an unknown `node-type`."
   [node-type node-id fn-type]
@@ -561,7 +561,7 @@
     (into '[this ?__fact__]
           (mapcat (fn [[field-name accessor]]
                     [field-name (list accessor '?__fact__)]))
-          (field-name->accessors-used* type constraints))))
+          (field-name->accessors-used type constraints))))
 
 (defn ^:internal compile-condition
   "Returns the form of an alpha node's condition fn, of the fact and the env. The fn returns the
@@ -584,7 +584,7 @@
   (let [fact-assignments (->fact-assignments condition-args compile-expr-opts)
         ;; Initial bindings used in the return of the compiled condition expresion.
         initial-bindings (if result-binding {result-binding '?__fact__} {})
-        fn-name (mk-node-fn-name* "AlphaNode" node-id "AE")]
+        fn-name (mk-node-fn-name "AlphaNode" node-id "AE")]
     `(fn* ~fn-name [~(add-meta '?__fact__ type)
                     ~'?__env__]
           ~(->nested-let-forms (-> (->keyword-lookup-bindings '?__env__ (keys env))
@@ -603,8 +603,8 @@
 
    `compile-expr-opts` is described at `compile-condition`."
   [{:keys [node-id constraints env]} _compile-expr-opts]
-  (let [binding-keys (variables-as-keywords* constraints)
-        fn-name (mk-node-fn-name* "TestNode" node-id "TE")]
+  (let [binding-keys (variables-as-keywords constraints)
+        fn-name (mk-node-fn-name "TestNode" node-id "TE")]
     ;; exceedingly unlikely that we'd have a test node without bound variables to be tested,
     ;; however since the contract is that of arbitrary clojure there is nothing preventing users
     ;; from defining tests that look outside the Session here. In such event, those without bound variables,
@@ -636,7 +636,7 @@
         ;; Note that some strategies with macros could introduce bindings, but these aren't something
         ;; we're trying to support.  If necessary a user could macroexpand their RHS code manually before
         ;; providing it to Clara.
-        rhs-bindings-used (variables-as-keywords* rhs)
+        rhs-bindings-used (variables-as-keywords rhs)
         token-binding-keys (sequence
                             (filter rhs-bindings-used)
                             binding-keys)]
@@ -661,7 +661,7 @@
    `compile-expr-opts` is described at `compile-condition`."
   [{:keys [node-id node-type accum env]} _compile-expr-opts]
   (let [;; AccE will stand for AccumExpr
-        fn-name (mk-node-fn-name* node-type node-id "AccE")]
+        fn-name (mk-node-fn-name node-type node-id "AccE")]
     `(fn* ~fn-name [~'?__env__]
           ~(->nested-let-forms (->keyword-lookup-bindings '?__env__ (keys env))
                                accum))))
@@ -691,13 +691,13 @@
         ;; Get the bindings used in the join filter expression that are pulled from
         ;; the token. This is simply the bindings in the constraints with the newly
         ;; created element bindings for this condition removed.
-        token-binding-keys (remove element-bindings (variables-as-keywords* constraints))
+        token-binding-keys (remove element-bindings (variables-as-keywords constraints))
 
         equality-only-variables (into #{} (for [binding ancestor-bindings]
                                             (symbol (name (keyword binding)))))
 
         ;; JFE will stand for JoinFilterExpr
-        fn-name (mk-node-fn-name* node-type node-id "JFE")]
+        fn-name (mk-node-fn-name node-type node-id "JFE")]
     ;; We should always have some form of bound variables here, however in the event that we ever didn't
     ;; there would be no need to generate non-existent bindings.
     `(fn* ~fn-name

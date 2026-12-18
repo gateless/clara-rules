@@ -141,31 +141,31 @@
 
 (def effective-type
   "Returns the class the fact type `type` names when it is a symbol, else `type` itself. Memoized."
-  expr/effective-type*)
+  expr/effective-type)
 
 (def get-fields
   "Returns a map of each field name of the fact type `type` to the symbol of its accessor: a record's
    fields, by `.-field`, or a Java bean's properties, by their read method, with underscores in the
    name replaced by dashes. Empty for any other type. Memoized."
-  expr/get-fields*)
+  expr/get-fields)
 
 (defn flatten-expression
   "Flattens `expression` as `clojure.core/flatten` does, except that it flattens any collection,
    not only sequential ones."
   [expression]
-  (expr/flatten-expression* expression))
+  (expr/flatten-expression expression))
 
 (defn variables-as-keywords
   "Returns the set of variables in the s-expression `expression`, the symbols that start with `?`,
    as keywords."
   [expression]
-  (expr/variables-as-keywords* expression))
+  (expr/variables-as-keywords expression))
 
 (defn field-name->accessors-used
   "Returns a map of the field names of the fact type `type` that `constraints` use to the symbols
    of their accessors, see `get-fields`."
   [type constraints]
-  (expr/field-name->accessors-used* type constraints))
+  (expr/field-name->accessors-used type constraints))
 
 (defn mk-node-fn-name
   "Returns the name of a generated node fn, for a consistent naming pattern across the rulebase.
@@ -176,7 +176,7 @@
    * `fn-type` - what the fn is for the node, since a node can have more than one fn, e.g. an
      accumulate node with a join filter."
   [node-type node-id fn-type]
-  (expr/mk-node-fn-name* node-type node-id fn-type))
+  (expr/mk-node-fn-name node-type node-id fn-type))
 
 (defn- expr-type [expression]
   (if (map? expression)
