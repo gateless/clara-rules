@@ -267,8 +267,10 @@
   :rhs); queries are unaffected. The defaults sit beneath each rule's own props, so precedence is
   session-default < namespace-level < rule-level; a rule can override or opt out of a default (eg. a
   rule with {:cache false} stays false even when :default-rule-props is {:cache true}). For example,
-  :default-rule-props {:cache true} enables activation caching (see the :cache prop) for all rules
-  by default. This option also applies to defsession, which delegates to the same session creation.
+  :default-rule-props {:cache true} enables activation caching for all rules by default (see
+  :activation-cache in fire-rules and clara.rules.activation-cache.core; this rule property is
+  separate from the :cache session-caching option above). This option also applies to defsession,
+  which delegates to the same session creation.
 
   * :unroll-fact-destructuring - When true, a condition's fact destructuring of only {:keys [...]},
   optionally with :as, is compiled to keyword lookups on the fact, with no let to macroexpand, which
@@ -288,10 +290,7 @@
   clara.rules.engine/Accumulator, as the wrapped fn must. The expression cache (see
   :compiler-cache) holds the fns before they are wrapped, and the wrapped fns are not serialized:
   pass the option to clara.rules.durability deserialization too, to wrap the fns of a restored
-  session.
-
-  This is not supported in ClojureScript, since it requires eval to dynamically build a session.
-  ClojureScript users must use pre-defined rule sessions using defsession."
+  session."
   [& args]
   (if (and (seq args) (not (keyword? (first args))))
     `(com/mk-session ~(vec args)) ; At least one namespace given, so use it.

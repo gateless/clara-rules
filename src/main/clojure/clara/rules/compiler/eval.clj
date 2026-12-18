@@ -1,6 +1,7 @@
 (ns clara.rules.compiler.eval
-  "Gets the compiled fn of each node expression: from the precompiled RHS var, the expression
-   cache, or a batched eval.
+  "Gets the compiled fn of each node expression: from the precompiled RHS var, the expression cache,
+  or a batched eval.
+
    This namespace is for internal use and may change without notice."
   (:require [clara.rules.compiler.expr :as expr]
             [clojure.core.cache.wrapped :as cache]

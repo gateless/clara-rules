@@ -1,19 +1,8 @@
 (ns clara.rules.compiler.transform
-  "The global RHS transform: a fn a caller sets to rewrite the RHS of every rule that clara compiles,
-   e.g. to replace a form in it. For internal use, it may change without notice.
+  "Offers options to transform productions while compiling the network or parsing and building the
+  production structures.
 
-   The transform applies at two points, so that it covers every RHS compiled:
-
-   * `clara.rules/defrule` transforms the RHS of the rule it defines before it compiles the RHS into
-     the rule's var. So the var's precompiled RHS, and the production it returns, hold the
-     transformed RHS.
-   * `clara.rules.compiler/mk-session` transforms the RHS of every rule it is given, before anything
-     else is done with them. This covers rules defined before the transform was set, and rules not
-     defined by `clara.rules/defrule`, e.g. rules held as data.
-
-   Since a rule defined by `clara.rules/defrule` is transformed again by
-   `clara.rules.compiler/mk-session`, the transform must be idempotent: a rule whose RHS it leaves
-   strictly equivalent keeps its precompiled RHS."
+  This namespace is for internal use and may change without notice"
   (:require [clara.rules.compiler.expr :as expr]))
 
 (defonce ^:private global-transform-opts
