@@ -151,16 +151,16 @@
 (defn- ->production-map
   "Returns a map of the production of each of `production-nodes` to `(node->value node)`.
 
-   Productions that `=` equates but that compile differently, e.g. two unnamed rules that differ
-   only by a type hint, have nodes of their own but are one key here. The values of such nodes are
-   concatenated, so that neither replaces the other."
+  Productions that `=` equates but that compile differently, e.g. two unnamed rules that differ only
+  by a type hint, have nodes of their own but are one key here (this is likely a rare situation in
+  practice). The values of such nodes are concatenated, so that neither replaces the other."
   [production-nodes node->value]
-  (reduce (fn add-node-value [acc node]
-            (let [production (:production node)
-                  value (node->value node)]
-              (assoc acc production (if-let [[_ existing] (find acc production)]
-                                      (concat existing value)
-                                      value))))
+  (reduce (fn add-node-value [acc {:keys [production] :as node}]
+            (let [value (node->value node)]
+              (assoc acc production
+                     (if-let [[_ existing] (find acc production)]
+                       (concat existing value)
+                       value))))
           {}
           production-nodes))
 
@@ -179,8 +179,7 @@
   (let [{:keys [memory rulebase]} (eng/components session)
         {:keys [production-nodes]} rulebase]
     (apply merge-with into
-           (for [rule-node production-nodes
-                 :let [rule (:production rule-node)]
+           (for [{rule :production :as rule-node} production-nodes
                  token (keys (mem/get-insertions-all memory rule-node))
                  insertion-group (mem/get-insertions memory rule-node token)
                  insertion insertion-group]
