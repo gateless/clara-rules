@@ -2,10 +2,13 @@
   "Schema definition of Clara data structures using Prismatic's Schema library. This includes structures for rules and queries, as well as the schema
    for the underlying Rete network itself. This can be used by tools or other libraries working with rules."
   (:require [schema.core :as s])
-  (:import [ham_fisted UnsharedLongHashMap]))
+  (:import [ham_fisted UnsharedHashMap UnsharedLongHashMap]))
 
 (def MutableLongHashMap
   UnsharedLongHashMap)
+
+(def MutableHashMap
+  UnsharedHashMap)
 
 (def Function
   (s/pred ifn? "ifn?"))
@@ -65,7 +68,8 @@
 (def Rule
   {;; :ns-name is currently used to eval the :rhs form of a rule in the same
    ;; context that it was originally defined in.  It is optional and only used
-   ;; when given.  It may be used for other purposes in the future.
+   ;; when given.  Without it, the :rhs is eval'd in a namespace that refers only
+   ;; clojure.core, as every :lhs expression is.  It may be used for other purposes in the future.
    (s/optional-key :ns-name) s/Symbol
    (s/optional-key :name) (s/cond-pre s/Str s/Keyword)
    (s/optional-key :doc) s/Str
@@ -158,7 +162,13 @@
    :id-to-production-node MutableLongHashMap
 
    ;; Map of identifier to new bindings created by the corresponding node.
-   :id-to-new-bindings MutableLongHashMap})
+   :id-to-new-bindings MutableLongHashMap
+
+   ;; Map of sharing key to the identifier of the one condition node with that key. A sharing key is a
+   ;; condition node's set of parent ids and its compared node description; see
+   ;; clara.rules.compiler/to-beta-graph. Present only while the graph is built; the graph that
+   ;; clara.rules.compiler/to-beta-graph returns omits it.
+   (s/optional-key :sharing-key-to-condition-id) MutableHashMap})
 
 (defn tuple
   "Given `items`, a list of schemas, will generate a schema to validate that a vector contains and is in the order provided

@@ -1,5 +1,23 @@
 This is a history of changes to gateless/clara-rules.
 
+# 1.8.0
+* Add a `:compile-equiv-fn` option to `clara.rules/mk-session` and rulebase deserialization. It decides how network nodes and productions are shared/deduped and which expressions can share one compiled result. By default they share only when strictly equivalent rather than `=`, so forms that compile differently, e.g. `[a b]` and `(a b)`, no longer share. See `clara.rules.compiler.expr/->expr-strict-equiv-builder`.
+  * Productions given to `mk-session` are deduped by it, after the `:default-rule-props` are merged, rather than by `=`. Two such unnamed queries throw when the session is made, since a query by the map cannot tell them apart.
+  * Expressions are no longer keyed by their compilation context, and share within a compile also when `:compiler-cache` is `false`.
+  * `:hash-expr-fn` now keys only the session cache (the `:cache` option), not compiled expressions.
+  * A rulebase serialized by 1.2.0 through 1.7.x stored each node's id as `:node-id` metadata on its fn name, so equal expressions on different nodes had different forms. Deserializing such a rulebase without `:read-only?` or `:query-only?` now removes that metadata before compiling, so its equal expressions share one compiled fn. See `clara.rules.durability/reconstruct-node-expr-fn-lookup`.
+* Compilation contexts no longer hold a `:cache-key`. The key is computed again on every compile, so a stored copy was never read, only serialized with each rulebase. One that a rulebase from an earlier version holds is dropped when it is deserialized.
+* Productions with the same condition under the same parents, e.g. after the same `:or`, now share one condition node. 1.7.x added a node for each production whenever the condition had more than one parent. A condition after one branch of an `:or` alone still shares no node with it, as in 1.7.x, see https://github.com/oracle-samples/clara-rules/issues/433. Node ids and node counts can differ from those of 1.7.x for the same productions.
+* Rule analysis and generated node expressions are cheaper to compile. Generated expressions bind locals by `let*` and keyword lookups rather than map destructuring, so their forms differ from those of 1.7.x, and an expression cache shared with 1.7.x compiles does not hit for them.
+  * Destructuring a fact in a condition assumes the fact is a map; facts that are seqs are not supported. Add an `:unroll-fact-destructuring` option to `clara.rules/mk-session`, default `true`; `false` disables unrolling so fact destructuring forms compile through `clojure.core/let` as before, which also supports facts that are seqs.
+* **Breaking:** Remove the node expression generators `compile-condition`, `compile-test-handler`, `compile-test`, `compile-action-handler`, `compile-action`, `compile-accum` and `compile-join-filter` from `clara.rules.compiler`. They are internal to `clara.rules.compiler.expr`.
+* Add a `:node-fn-wrapper` option to `clara.rules/mk-session` and rulebase deserialization, a function that returns the fn a node uses in place of its compiled fn, e.g. to instrument the nodes. The expression cache holds the fns before they are wrapped, and wrapped fns are not serialized.
+* **Breaking:** `clara.tools.testing-utils/opts-fixture` runs every RHS as an async action, including a `defrule` rule's RHS. `clara.tools.testing-utils/test-compile-async-action` is removed.
+* Requires Clojure 1.12 or later.
+* Deprecate `clara.rules.dsl/build-rule`, `clara.rules.dsl/build-rule-action` and `clara.rules.dsl/parse-rule-action*`. Use `clara.rules/defrule`, `clara.rules.dsl/parse-rule` or `clara.rules.dsl/parse-rule*`.
+* A primitive type hint, e.g. `^long`, in a `defrule` or `parse-rule` condition no longer throws.
+* Every expression without a namespace is eval'd in a fixed namespace that refers only `clojure.core`, rather than in the compiling thread's `*ns*`: every LHS expression, and the RHS of a production without an `:ns-name`.
+
 # 1.7.3
 * `clara.rules.compiler/to-dnf` and `clara.rules.accumulators/accum` validate their argument against its schema only when Schema's fn validation is on, e.g. within `schema.core/with-fn-validation`, as every other schema in Clara is checked. They validated on every call before, a cost every session compile paid for each condition and accumulator.
 * A session serialized while it held a pending activation, e.g. from a rule whose first condition is an accumulator before `fire-rules`, can now be deserialized, with or without its rulebase in the same stream. It failed with a `NullPointerException`. The activation refers to the rulebase's own node.

@@ -1,1 +1,4 @@
-{:config-paths ["../clj-kondo/clj-kondo.exports/clara/rules"]}
+;; clj-kondo config for linting this project only. It is outside the `:paths` of deps.edn, so it is
+;; not in the jar; users of clara-rules import `clj-kondo/clj-kondo.exports/clara/rules` instead.
+{:config-paths ["../clj-kondo/clj-kondo.exports/clara/rules"]
+ :hooks {:analyze-call {schema.core/defrecord hooks.schema/analyze-defrecord}}}

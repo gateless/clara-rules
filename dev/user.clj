@@ -1,4 +1,5 @@
 (ns user
+  {:clj-kondo/ignore [:unused-namespace :unused-referred-var]}
   (:require [criterium.core :refer [report-result
                                     quick-benchmark
                                     with-progress-reporting] :as crit]

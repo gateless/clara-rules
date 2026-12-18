@@ -84,14 +84,16 @@
   (testing ":cache is an allowed namespace property"
     (is (contains? dsl/allowed-ns-props-set :cache)))
   (testing "rule props override namespace props, and disjoint ns props are kept"
-    ;; Mirrors how the defrule macro invokes build-rule, passing the namespace
-    ;; properties as a trailing map (see clara.rules/defrule).
-    (let [rule (dsl/build-rule 'r
-                               '[{:salience 10 :cache true}
-                                 [:number (= value ?value)]
-                                 => (do nil)]
-                               {} nil
-                               {:salience 999 :author "ns" :cache false})]
+    ;; The deprecated `dsl/build-rule` still merges extra properties, e.g. the namespace
+    ;; properties, beneath the rule's own.
+    (let [rule
+          #_{:clj-kondo/ignore [:deprecated-var]}
+          (dsl/build-rule 'r
+                          '[{:salience 10 :cache true}
+                            [:number (= value ?value)]
+                            => (do nil)]
+                          {} nil
+                          {:salience 999 :author "ns" :cache false})]
       (is (= {:salience 10 :author "ns" :cache true}
              (:props rule))))))
 

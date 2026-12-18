@@ -148,25 +148,38 @@
         ;; Remove generated bindings from user-facing explanation.
        (dissoc-gen-bindings bindings)))))
 
+(defn- ->production-map
+  "Returns a map of the production of each of `production-nodes` to `(node->value node)`.
+
+  Productions that `=` equates but that compile differently, e.g. two unnamed rules that differ only
+  by a type hint, have nodes of their own but are one key here (this is likely a rare situation in
+  practice). The values of such nodes are concatenated, so that neither replaces the other."
+  [production-nodes node->value]
+  (reduce (fn add-node-value [acc {:keys [production] :as node}]
+            (let [value (node->value node)]
+              (assoc acc production
+                     (if-let [[_ existing] (find acc production)]
+                       (concat existing value)
+                       value))))
+          {}
+          production-nodes))
+
 (defn gen-all-rule-matches
   [session]
   (when-let [activation-info (i/get-activation-info session)]
     (let [grouped-info (group-by #(-> % :activation :node) activation-info)]
-      (into {}
-            (map (fn [[k v]]
-                   [(:production k)
-                    (to-explanations session (map #(-> % :activation :token) v))]))
-            grouped-info))))
+      (->production-map (keys grouped-info)
+                        (fn ->node-explanations [node]
+                          (to-explanations session
+                                           (map #(-> % :activation :token) (get grouped-info node))))))))
 
 (defn gen-fact->explanations
   [session]
 
   (let [{:keys [memory rulebase]} (eng/components session)
-        {:keys [production-nodes]} rulebase
-        rule-to-rule-node (into {} (for [rule-node production-nodes]
-                                     [(:production rule-node) rule-node]))]
+        {:keys [production-nodes]} rulebase]
     (apply merge-with into
-           (for [[rule rule-node] rule-to-rule-node
+           (for [{rule :production :as rule-node} production-nodes
                  token (keys (mem/get-insertions-all memory rule-node))
                  insertion-group (mem/get-insertions memory rule-node token)
                  insertion insertion-group]
@@ -275,23 +288,18 @@
                              [query (to-explanations session
                                                      (mem/get-tokens-all memory query-node))])
                            (into {}))
-        ;; Map of rules to their nodes in the network.
-        rule-to-nodes (->> (for [rule-node production-nodes]
-                             [(:production rule-node) rule-node])
-                           (into {}))
-        rule-matches (->> (for [[rule rule-node] rule-to-nodes]
-                            [rule (to-explanations session
-                                                   (keys (mem/get-insertions-all memory rule-node)))])
-                          (into {}))
+        rule-matches (->production-map production-nodes
+                                       (fn ->rule-matches [rule-node]
+                                         (to-explanations session
+                                                          (keys (mem/get-insertions-all memory rule-node)))))
         condition-matches (get-condition-matches (vals id-to-node) memory)
         root-facts (get-root-facts session)
-        insertions (->> (for [[rule rule-node] rule-to-nodes]
-                          [rule
-                           (for [token (keys (mem/get-insertions-all memory rule-node))
-                                 insertion-group (get (mem/get-insertions-all memory rule-node) token)
-                                 insertion insertion-group]
-                             {:explanation (first (to-explanations session [token])) :fact insertion})])
-                        (into {}))
+        insertions (->production-map production-nodes
+                                     (fn ->rule-insertions [rule-node]
+                                       (for [token (keys (mem/get-insertions-all memory rule-node))
+                                             insertion-group (get (mem/get-insertions-all memory rule-node) token)
+                                             insertion insertion-group]
+                                         {:explanation (first (to-explanations session [token])) :fact insertion})))
         fact-explanations (into {} (gen-fact->explanations session))
         base-info {:rule-matches rule-matches
                    :query-matches query-matches
@@ -329,7 +337,7 @@
   (clara.tools.inspect/explain-activations session
                                            :rule-filter-fn (fn [rule] (re-find my-rule-regex (:name rule))))"
 
-  [session & {:keys [rule-filter-fn] :as options}]
+  [session & {:keys [rule-filter-fn]}]
   (let [filter-fn (or rule-filter-fn (constantly true))]
 
     (doseq [[rule explanations] (:rule-matches (inspect session))

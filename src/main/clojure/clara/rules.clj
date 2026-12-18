@@ -205,51 +205,95 @@
            (mapcat com/load-source*)))))
 
 (defmacro mk-session
-  "Creates a new session using the given rule sources. The resulting session
-  is immutable, and can be used with insert, retract, fire-rules, and query functions.
+  "Creates a new session using the given rule sources. The resulting session is immutable, and can
+  be used with insert, retract, fire-rules, and query functions.
 
-  If no sources are provided, it will attempt to load rules from the caller's namespace,
-  which is determined by reading Clojure's *ns* var.
+  If no sources are provided, it will attempt to load rules from the caller's namespace, which is
+  determined by reading Clojure's *ns* var.
 
-  This will use rules defined with defrule, queries defined with defquery, and sequences
-  of rule and/or query structures in vars that are annotated with the metadata ^:production-seq.
+  This will use rules defined with defrule, queries defined with defquery, and sequences of rule
+  and/or query structures in vars that are annotated with the metadata ^:production-seq.
 
-  The caller may also specify keyword-style options at the end of the parameters. Currently five
-  options are supported, although most users will either not need these or just the first two:
+  The caller may also specify keyword-style options at the end of the parameters:
 
-  * :fact-type-fn, which must have a value of a function used to determine the logical type of a given
-  fact. Defaults to Clojure's type function.
-  * :cache, indicating whether the session creation can be cached, effectively memoizing mk-session,
-  valid values are true, false, or a wrapped CacheProtocol.
-  * :compiler-cache, indicating wether the expression compilation can be cached, effectively memoizing eval expr,
-  valid values are true, false, or a wrapped CacheProtocol.
-  Defaults to true. Callers may wish to set this to false when needing to dynamically reload rules.
-  * :ancestors-fn, which returns a collection of ancestors for a given type. Defaults to Clojure's ancestors function. A
-  fact of a given type will match any rule that uses one of that type's ancestors.  Note that if the collection is ordered
-  this ordering will be maintained by Clara; ordering the ancestors consistently will increase the consistency of overall performance.
-  * :hierarchy, can be used to get ancestors using Clojure's ancestors function. This an alternative or compliment to
-  providing a custom :ancestors-fn function.
-  * :activation-group-fn, a function applied to production structures and returns the group they should be activated with.
-  It defaults to checking the :salience property, or 0 if none exists.
-  * :activation-group-sort-fn, a comparator function used to sort the values returned by the above :activation-group-fn.
-  Defaults to >, so rules with a higher salience are executed first.
+  * :fact-type-fn - a function used to determine the logical type of a given fact. Defaults to
+  Clojure's type function.
+
+  * :cache - indicating whether the session creation can be cached, effectively memoizing
+  mk-session, valid values are true, false, or a wrapped CacheProtocol. Defaults to true.
+
+  * :compiler-cache - indicating whether the expression compilation can be cached, effectively
+  memoizing eval expr, valid values are true, false, or a wrapped CacheProtocol. Defaults to true.
+  Callers may wish to set this to false when needing to dynamically reload rules. Expressions are
+  keyed by their forms, which name a fact type's class by its type hint rather than holding the
+  class, so after redefining a record or class used as a fact type, e.g. in a REPL, clear the cache
+  with clara.rules.compiler/clear-compiler-cache! or set this to false.
+
+  * :hash-expr-fn - a function used to hash the productions and options into the session cache key
+  (see :cache). Defaults to hash. It does not key compiled expressions, see :compile-equiv-fn.
+
+  * :compile-equiv-fn - a function that returns a key for compile equivalence: network nodes,
+  productions, and expressions with equal keys share one compiled result, within a compile and
+  through :compiler-cache. It is called with a map whose :form is a network node description, a
+  production, or an expression form, and returns a key compared by = and hash, or nil for a form
+  that shares with nothing. Return equal keys only for forms whose evaluated behavior is
+  equivalent. Defaults to strict equivalence, see
+  clara.rules.compiler.expr/->expr-strict-equiv-builder.
+
+  * :ancestors-fn - a function that returns a collection of ancestors for a given type. Defaults to
+  Clojure's ancestors function. A fact of a given type will match any rule that uses one of that type's
+  ancestors. Note that if the collection is ordered this ordering will be maintained by Clara;
+  ordering the ancestors consistently will increase the consistency of overall performance.
+
+  * :hierarchy - a hierarchy to get ancestors from with Clojure's ancestors function. This is an
+  alternative or complement to providing a custom :ancestors-fn function.
+
+  * :activation-group-fn - a function applied to production structures that returns the group they
+  should be activated with. It defaults to checking the :salience property, or 0 if none exists.
+
+  * :activation-group-sort-fn - a comparator function used to sort the values returned by the above
+  :activation-group-fn. Defaults to >, so rules with a higher salience are executed first.
+
   * :forms-per-eval - The maximum number of expressions that will be evaluated per call to eval.
-  Larger batch sizes should see better performance compared to smaller batch sizes. (Only applicable to Clojure)
-  Defaults to 5000, see clara.rules.compiler/forms-per-eval-default for more information.
-  * :omit-compile-ctx - When false Clara, in Clojure, retains additional information to improve error messages during
-  session deserialization at the cost of additional memory use.
-  By default this information is retained until the session is initially compiled and then will be discarded. This
-  information might prove useful for debugging compilation errors within the rulebase, eg. rulebase serialization
-  (ie. via Clara's durability support).
-  Defaults to true, see clara.rules.compiler/omit-compile-ctx-default for more information.
-  * :default-rule-props - A map of rule properties merged into every rule (productions with an :rhs); queries are unaffected.
-  The defaults sit beneath each rule's own props, so precedence is session-default < namespace-level < rule-level; a rule
-  can override or opt out of a default (eg. a rule with {:cache false} stays false even when :default-rule-props is {:cache true}).
-  For example, :default-rule-props {:cache true} enables activation caching (see the :cache prop) for all rules by default.
-  This option also applies to defsession, which delegates to the same session creation.
+  Larger batch sizes should see better performance compared to smaller batch sizes. (Only applicable
+  to Clojure) Defaults to 5000, see clara.rules.compiler/forms-per-eval-default for more
+  information.
 
-  This is not supported in ClojureScript, since it requires eval to dynamically build a session. ClojureScript
-  users must use pre-defined rule sessions using defsession."
+  * :omit-compile-ctx - When false Clara, in Clojure, retains additional information to improve
+  error messages during session deserialization at the cost of additional memory use. By default
+  this information is retained until the session is initially compiled and then will be discarded.
+  This information might prove useful for debugging compilation errors within the rulebase, eg.
+  rulebase serialization (ie. via Clara's durability support). Defaults to true, see
+  clara.rules.compiler/omit-compile-ctx-default for more information.
+
+  * :default-rule-props - A map of rule properties merged into every rule (productions with an
+  :rhs); queries are unaffected. The defaults sit beneath each rule's own props, so precedence is
+  session-default < namespace-level < rule-level; a rule can override or opt out of a default (eg. a
+  rule with {:cache false} stays false even when :default-rule-props is {:cache true}). For example,
+  :default-rule-props {:cache true} enables activation caching for all rules by default (see
+  :activation-cache in fire-rules and clara.rules.activation-cache.core; this rule property is
+  separate from the :cache session-caching option above). This option also applies to defsession,
+  which delegates to the same session creation.
+
+  * :unroll-fact-destructuring - When true, a condition's fact destructuring of only {:keys [...]},
+  optionally with :as, is compiled to keyword lookups on the fact, with no let to macroexpand, which
+  compiles faster. It assumes the fact is a map: a fact that is a seq is not converted to a map, as
+  Clojure's map destructuring would. When false, fact destructuring forms are not unrolled and
+  compile through clojure.core/let as before. Defaults to true. It changes only how expressions are
+  built, so a restored session is as it was built.
+
+  * :node-fn-wrapper - optional, a function called as (node-fn-wrapper wrapper-args node-fn) for each
+  compiled node fn, which returns the fn the node uses instead, e.g. to instrument the nodes.
+  wrapper-args is a map of :node-id, :expr-kind (eg. :alpha-expr or :action-expr), and
+  :compilation-ctx, which holds the generated form under the :expr-kind key, and the :compile-ctx
+  of the node's condition or production when the session is built from rules, or restored from a
+  rulebase built with :omit-compile-ctx false. For the precompiled RHS of a rule defined by defrule,
+  node-fn is the rule's var and :compilation-ctx holds its :handler. An :accum-expr node-fn is
+  called once per node, with the env, when the session is built or restored, and returns the node's
+  clara.rules.engine/Accumulator, as the wrapped fn must. The expression cache (see
+  :compiler-cache) holds the fns before they are wrapped, and the wrapped fns are not serialized:
+  pass the option to clara.rules.durability deserialization too, to wrap the fns of a restored
+  session."
   [& args]
   (if (and (seq args) (not (keyword? (first args))))
     `(com/mk-session ~(vec args)) ; At least one namespace given, so use it.
@@ -288,25 +332,7 @@
 
   See the [rule authoring documentation](http://www.clara-rules.org/docs/rules/) for details."
   [rule-name & body]
-  (let [doc (if (string? (first body)) (first body) nil)
-        ns-props (dsl/get-ns-props *ns*)
-        rule (dsl/build-rule rule-name body &env (meta &form) ns-props) ;;; Full rule LHS + RHS
-        rule-action (dsl/build-rule-action rule-name body &env (meta &form)) ;;; Only the RHS
-        rule-node (com/build-rule-node rule-action) ;;; The Node of the RHS
-        {:keys [bindings production]} rule-node
-        rule-handler (com/compile-action-handler rule-name bindings
-                                                 (:rhs production)
-                                                 &env)
-        [rule-args & rule-body] (drop 2 rule-handler)
-        name-with-meta (vary-meta rule-name assoc :rule true :doc doc)
-        handler-name (symbol (name (ns-name *ns*)) (name rule-name))] ;;; The compiled RHS
-    `(defn ~name-with-meta
-       ([]
-        (assoc ~rule :handler '~handler-name))
-       ([~'?__token__]
-        (~rule-name ~'?__token__ {}))
-       ([~@rule-args]
-        ~@rule-body))))
+  (dsl/rule-body->rule-def-form rule-name body &env (meta &form)))
 
 (defmacro defquery
   "Defines a query and stores it in the given var. For instance, a simple query that accepts no
