@@ -2134,7 +2134,9 @@
 
 (defn- query*
   [rulebase memory query params]
-  (let [query-node (get-in rulebase [:query-nodes query])]
+  (let [;; A defquery var holds a fn, and its 0-arity returns the query data.
+        query (if (fn? query) (query) query)
+        query-node (get-in rulebase [:query-nodes query])]
     (when (= nil query-node)
       (platform/throw-error (str "The query " query " is invalid or not included in the rule base.")))
     (when-not (= (into #{} (keys params)) ;; nil params should be equivalent to #{}

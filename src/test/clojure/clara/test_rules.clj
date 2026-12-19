@@ -1377,7 +1377,7 @@
            (:env test-capture-env-rule1)
            (:env (test-capture-env-rule2))
            (:env test-capture-env-query1)
-           (:env test-capture-env-query2)))))
+           (:env (test-capture-env-query2))))))
 
 ;; Test for: https://github.com/cerner/clara-rules/issues/96
 (deftest test-destructured-binding

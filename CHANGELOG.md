@@ -1,5 +1,11 @@
 This is a history of changes to gateless/clara-rules.
 
+# 1.8.0
+* `defrule` and `defquery` compile the left-hand-side (LHS) fns when the namespace loads. `mk-session` and deserialization use these fns and do not `eval` them. The fns and their keys live in the rule or query fn class, not in the var metadata. So they do not add to the namespace `__init` class.
+* Breaking: the 1-arity of a `defrule` fn takes an expr-key and returns its LHS fn, or nil. The `:all` key returns the map of every expr-key to its LHS fn. Before, the 1-arity ran the RHS with a token.
+* Breaking: a `defquery` var holds a fn, not the query map. Call the fn to get the map. `query` accepts the fn, the map or the query name.
+* Recompile rule namespaces that were AOT-compiled with 1.7.x. `mk-session` calls the 1-arity of each rule fn with `:all`, and the 1.7.x 1-arity runs the RHS.
+
 # 1.7.2
 * Deserialization of a rulebase uses the precompiled RHS fns when the rule namespaces are on the classpath. It loads those namespaces when needed. Otherwise it uses `eval`, as before.
 * The serialized expression data now holds the `:handler` var symbol of each precompiled RHS. A rulebase serialized by an earlier version still deserializes with `eval`.

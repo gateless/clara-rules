@@ -273,6 +273,17 @@
   [name & sources-and-options]
   `(def ~name (com/mk-session ~(vec sources-and-options))))
 
+(defn- lhs-fns-arity
+  "Returns the 1-arity form of a rule or query fn.
+   It takes an expr-key and returns its LHS fn, or nil. The :all key returns the map of every expr-key to its LHS fn."
+  [lhs-exprs]
+  (let [lhs-fns (into {} (map (fn [[expr-key form]] [(list 'quote expr-key) form])) lhs-exprs)]
+    `([~'?__expr-key__]
+      (let [lhs-fns# ~lhs-fns]
+        (if (= :all ~'?__expr-key__)
+          lhs-fns#
+          (get lhs-fns# ~'?__expr-key__))))))
+
 (defmacro defrule
   "Defines a rule and stores it in the given var. For instance, a simple rule would look like this:
 
@@ -286,6 +297,10 @@
                :approval
                \"HVAC repairs must include a 27B-6 form.\")))
 
+  The var holds a fn. Its 0-arity returns the rule data. Its 2-arity runs the RHS.
+  Its 1-arity takes an expr-key and returns the precompiled LHS fn, or nil.
+  The :all key returns the map of every expr-key to its LHS fn.
+
   See the [rule authoring documentation](http://www.clara-rules.org/docs/rules/) for details."
   [rule-name & body]
   (let [doc (if (string? (first body)) (first body) nil)
@@ -298,13 +313,15 @@
                                                  (:rhs production)
                                                  &env)
         [rule-args & rule-body] (drop 2 rule-handler)
+        lhs-exprs (com/build-lhs-exprs rule-action) ;;; The compiled LHS, by expr-key
         name-with-meta (vary-meta rule-name assoc :rule true :doc doc)
         handler-name (symbol (name (ns-name *ns*)) (name rule-name))] ;;; The compiled RHS
+    ;; The LHS fns and their expr-keys live in the fn body, not in the var meta.
+    ;; AOT compiles var meta into the namespace __init class, which has a size limit.
     `(defn ~name-with-meta
        ([]
         (assoc ~rule :handler '~handler-name))
-       ([~'?__token__]
-        (~rule-name ~'?__token__ {}))
+       ~(lhs-fns-arity lhs-exprs)
        ([~@rule-args]
         ~@rule-body))))
 
@@ -317,11 +334,20 @@
     []
     [?issue <- ValidationError])
 
+  The var holds a fn. Its 0-arity returns the query data.
+  Its 1-arity takes an expr-key and returns the precompiled LHS fn, or nil.
+  The :all key returns the map of every expr-key to its LHS fn.
+
   See the [query authoring documentation](http://www.clara-rules.org/docs/queries/) for details."
-  [name & body]
-  (let [doc (if (string? (first body)) (first body) nil)]
-    `(def ~(vary-meta name assoc :query true :doc doc)
-       ~(dsl/build-query name body &env (meta &form)))))
+  [query-name & body]
+  (let [doc (if (string? (first body)) (first body) nil)
+        query (dsl/build-query query-name body &env (meta &form))
+        lhs-exprs (com/build-lhs-exprs (update query :lhs second)) ;;; The compiled LHS, by expr-key
+        handler-name (symbol (name (ns-name *ns*)) (name query-name))]
+    `(defn ~(vary-meta query-name assoc :query true :doc doc)
+       ([]
+        (assoc ~query :handler '~handler-name))
+       ~(lhs-fns-arity lhs-exprs))))
 
 (defmacro defhierarchy
   "Defines a hierarchy and stores it in the given var. For instance, a simple hierarchy that adds
