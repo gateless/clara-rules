@@ -1,0 +1,559 @@
+(ns clara.rules.compiler.analysis-test
+  "Deterministic unit tests for `clara.rules.compiler.analysis` and calibration checks for
+  `clara.rules.compiler.analysis-interpreter`."
+  (:require [clara.rules.accumulators :as acc]
+            [clara.rules.compiler.analysis :as analysis]
+            [clara.rules.compiler.analysis-interpreter :as interp]
+            [clojure.test :refer [deftest is testing use-fixtures]]
+            [schema.test :as st]))
+
+(use-fixtures :once st/validate-schemas)
+
+(def ^:private compound-negation? "Exposed for testing." #'analysis/compound-negation?)
+(def ^:private ->dnf-clauses "Exposed for testing." #'analysis/->dnf-clauses)
+(def ^:private ->dnf-clauses-with-origins "Exposed for testing." #'analysis/->dnf-clauses-with-origins)
+(def ^:private flatten-top-level-and "Exposed for testing." #'analysis/flatten-top-level-and)
+
+;;; ---------------------------------------------------------------------------
+;;; Test helpers
+;;; ---------------------------------------------------------------------------
+
+(def ^:private args-f1-f2 '[{:keys [f1 f2]}])
+
+(defn- ->fact
+  ([fact-type constraints]
+   {:type fact-type
+    :args args-f1-f2
+    :constraints (vec constraints)})
+  ([fact-type constraints fact-binding]
+   {:type fact-type
+    :args args-f1-f2
+    :constraints (vec constraints)
+    :fact-binding fact-binding}))
+
+(defn- ->test
+  [constraints]
+  {:constraints (vec constraints)})
+
+(defn- ->count-acc
+  ([from-cond]
+   {:accumulator `(acc/count)
+    :from from-cond})
+  ([from-cond res-binding]
+   {:accumulator `(acc/count)
+    :from from-cond
+    :result-binding res-binding}))
+
+(defn- ->max-acc
+  [from-cond res-binding]
+  {:accumulator `(acc/max :f1)
+   :from (update from-cond :constraints #(into ['(number? f1)] %))
+   :result-binding res-binding})
+
+(defn- assert-error-reason
+  [expected-reason thunk]
+  (let [caught (try
+                 (thunk)
+                 ::no-throw
+                 (catch clojure.lang.ExceptionInfo e
+                   e))]
+    (is (instance? clojure.lang.ExceptionInfo caught)
+        (format "Expected ex-info with :reason %s, but nothing was thrown." expected-reason))
+    (when (instance? clojure.lang.ExceptionInfo caught)
+      (is (= expected-reason (:reason (ex-data caught)))
+          (format "Expected :reason %s, got %s (message: %s)"
+                  expected-reason
+                  (pr-str (:reason (ex-data caught)))
+                  (ex-message caught))))))
+
+(defn- analyze-and-eval
+  ([lhs wm]
+   (analyze-and-eval lhs #{} wm))
+  ([lhs params wm]
+   (let [plan (analysis/analyze-lhs {:name "test-prod"
+                                     :lhs lhs
+                                     :params (set params)})
+         {:keys [tokens]} (interp/eval-analyzed-lhs plan wm)]
+     {:plan plan
+      :tokens tokens
+      :projected (interp/project-rhs tokens (:rhs-bindings plan))})))
+
+;;; ---------------------------------------------------------------------------
+;;; Interpreter calibration against real `clara.rules/mk-session`
+;;; ---------------------------------------------------------------------------
+
+(deftest test-interpreter-calibration
+  (let [cases
+        [["plain fact with duplicate bag multiplicity"
+          [(->fact :A ['(= ?x f1)])]
+          [{:type :A :f1 1 :f2 0}
+           {:type :A :f1 1 :f2 0}
+           {:type :A :f1 nil :f2 2}]]
+
+         ["equality join with non-equality join filter and nil values"
+          [(->fact :A ['(= ?x f1) '(= ?y f2)])
+           (->fact :B ['(= ?x f1) '(not= f2 ?y)])]
+          [{:type :A :f1 1 :f2 0}
+           {:type :A :f1 nil :f2 1}
+           {:type :B :f1 1 :f2 0}
+           {:type :B :f1 1 :f2 2}
+           {:type :B :f1 nil :f2 2}]]
+
+         ["positive and negated test conditions"
+          [(->fact :A ['(= ?x f1)])
+           (->test ['(some? ?x)])
+           [:not (->test ['(= ?x 0)])]]
+          [{:type :A :f1 nil :f2 0}
+           {:type :A :f1 0 :f2 0}
+           {:type :A :f1 2 :f2 0}]]
+
+         ["negation written before its binder sorts after and joins"
+          [[:not (->fact :B ['(= ?x f1) '(not= f2 0)])]
+           (->fact :A ['(= ?x f1)])]
+          [{:type :A :f1 1 :f2 0}
+           {:type :A :f1 2 :f2 0}
+           {:type :B :f1 1 :f2 0}
+           {:type :B :f1 2 :f2 1}]]
+
+         ["exists deduplication including nil group keys"
+          [[:exists (->fact :A ['(= ?x f1)])]]
+          [{:type :A :f1 nil :f2 0}
+           {:type :A :f1 nil :f2 1}
+           {:type :A :f1 1 :f2 0}
+           {:type :A :f1 1 :f2 2}]]
+
+         ["count accumulator deferred after binder emits initial value 0 for unmatched tokens"
+          [(->count-acc (->fact :B ['(= ?x f1)]) :?n)
+           (->fact :A ['(= ?x f1)])]
+          [{:type :A :f1 1 :f2 0}
+           {:type :A :f1 2 :f2 0}
+           {:type :B :f1 1 :f2 0}
+           {:type :B :f1 1 :f2 2}]]
+
+         ["count accumulator unifying against an already-bound result-binding"
+          [(->fact :A ['(= ?n f1)])
+           (->count-acc (->fact :B []) :?n)]
+          [{:type :A :f1 0 :f2 0}
+           {:type :A :f1 2 :f2 0}]]
+
+         ["max accumulator with nil-guarded :f1 across empty and non-empty groups"
+          [(->fact :A ['(= ?x f1)])
+           (->max-acc (->fact :B ['(= ?x f2)]) :?m)]
+          [{:type :A :f1 1 :f2 0}
+           {:type :A :f1 2 :f2 0}
+           {:type :B :f1 nil :f2 1}
+           {:type :B :f1 2 :f2 1}
+           {:type :B :f1 nil :f2 2}]]
+
+         ["fact-binding join across positive and negated facts"
+          [(->fact :A [] :?f)
+           [:not (->fact :A ['(= f1 1)] :?f)]]
+          [{:type :A :f1 1 :f2 0}
+           {:type :A :f1 2 :f2 0}]]]]
+    (doseq [[label lhs wm] cases]
+      (testing label
+        (is (= (interp/run-lhs-in-mk-session lhs wm)
+               (frequencies (interp/eval-expanded-paths lhs wm))))))))
+
+;;; ---------------------------------------------------------------------------
+;;; DNF clauses, top-level `:and` flattening, and origin paths
+;;; ---------------------------------------------------------------------------
+
+(deftest test-dnf-clauses-and-origins
+  (let [a (->fact :A ['(= ?x f1)])
+        b (->fact :B ['(= ?x f1)])
+        c (->fact :C ['(= ?y f1)])
+        d (->fact :D ['(= ?z f1)])]
+    (testing "preserves written order across AND-over-OR distribution"
+      (is (= [[a b] [a c]]
+             (->dnf-clauses [:and a [:or b c]])))
+      (is (= [[a c] [b c]]
+             (->dnf-clauses [:and [:or a b] c])))
+      (is (= [[a c] [a d] [b c] [b d]]
+             (->dnf-clauses [:and [:or a b] [:or c d]]))))
+
+    (testing "keeps compound negations opaque without applying DeMorgan"
+      (doseq [cn [[:not [:and a b]]
+                  [:not [:or a b]]
+                  [:not [:not a]]
+                  [:not [:exists a]]
+                  [:not (->count-acc a :?n)]]]
+        (is (true? (compound-negation? cn)))
+        (is (= [[cn]] (->dnf-clauses cn)))))
+
+    (testing "plain fact and test negations are not compound negations"
+      (is (false? (compound-negation? [:not a])))
+      (is (false? (compound-negation? [:not (->test ['(= ?x 1)])]))))
+
+    (testing "origin paths stay identical across copies created by distribution"
+      (is (= [[{:condition a :origin-path [1 0 0]}
+               {:condition c :origin-path [1 1]}]
+              [{:condition b :origin-path [1 0 1]}
+               {:condition c :origin-path [1 1]}]]
+             (->dnf-clauses-with-origins [:and [:or a b] c] [1]))))
+
+    (testing "empty boolean conditions and invalid :not arities throw"
+      (assert-error-reason :empty-boolean-condition #(->dnf-clauses [:and]))
+      (assert-error-reason :empty-boolean-condition #(->dnf-clauses [:or]))
+      (assert-error-reason :illegal-negation #(->dnf-clauses [:not]))
+      (assert-error-reason :illegal-negation #(->dnf-clauses [:not a b])))
+
+    (testing "recursive top-level :and flattening and empty top-level :and"
+      (is (= [{:condition a :origin-path [0 0 0]}
+              {:condition b :origin-path [0 0 1]}
+              {:condition c :origin-path [0 1]}
+              {:condition d :origin-path [1]}]
+             (flatten-top-level-and [[:and [:and a b] c] d])))
+      (assert-error-reason :empty-boolean-condition
+                           #(flatten-top-level-and [[:and]]))
+      (assert-error-reason :empty-boolean-condition
+                           #(flatten-top-level-and [[:and a [:and]]])))))
+
+;;; ---------------------------------------------------------------------------
+;;; Disjunction multiplicity and intra-clause sorting
+;;; ---------------------------------------------------------------------------
+
+(deftest test-disjunction-bag-and-clause-sorting
+  (testing "disjunction uses bag union multiplicity"
+    (let [{:keys [projected]} (analyze-and-eval [[:or (->fact :A []) (->fact :B [])]]
+                                                [{:type :A :f1 0 :f2 0}
+                                                 {:type :B :f1 0 :f2 0}])]
+      (is (= {{} 2} projected))))
+
+  (testing "test written before its binder inside a branch is sorted after it"
+    (let [lhs [[:or
+                [:and (->test ['(> ?x 100)]) (->fact :A ['(= ?x f1)])]
+                (->fact :B [])]]
+          {:keys [projected]} (analyze-and-eval lhs [{:type :A :f1 150 :f2 0}])]
+      (is (= {{:?x 150} 1} projected))))
+
+  (testing "nested :or of tests after a binder inside :and keeps the binder first"
+    (let [lhs [[:or
+                (->fact :B [])
+                [:and
+                 (->fact :A ['(= ?x f1)])
+                 [:or (->test ['(> ?x 100)]) (->test ['(< ?x 0)])]]]]
+          {:keys [projected]} (analyze-and-eval lhs [{:type :A :f1 150 :f2 0}])]
+      (is (= {{:?x 150} 1} projected))))
+
+  (testing "negation written before its binder inside a clause sorts after it and joins"
+    (let [lhs [[:or
+                [:and
+                 [:not (->fact :B ['(= ?t f1)])]
+                 (->fact :A ['(= ?t f1)])]
+                (->fact :C [])]]
+          {:keys [projected]} (analyze-and-eval lhs [{:type :A :f1 10 :f2 0}
+                                                     {:type :B :f1 20 :f2 0}])]
+      (is (= {{:?t 10} 1} projected))))
+
+  (testing "accumulator written before its binder inside a clause defers and joins"
+    (let [lhs [[:or
+                [:and
+                 (->count-acc (->fact :B ['(= ?t f1)]) :?n)
+                 (->fact :A ['(= ?t f1)])]
+                (->fact :C [])]]
+          {:keys [projected]} (analyze-and-eval lhs [{:type :A :f1 10 :f2 0}
+                                                     {:type :B :f1 20 :f2 0}])]
+      (is (= {{:?t 10 :?n 0} 1} projected)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Path-dependent bindings and waits
+;;; ---------------------------------------------------------------------------
+
+(deftest test-path-dependent-bindings-and-waits
+  (testing "partially-bound :or variable referenced by a test is rejected"
+    (assert-error-reason
+     :path-dependent-variable
+     #(analysis/analyze-lhs
+       {:name "partial-or-test"
+        :params #{}
+        :lhs [[:or (->fact :A ['(= ?x f1)]) (->fact :B [])]
+              (->test ['(nil? ?x)])]})))
+
+  (testing "partially-bound :or variable referenced by a later negation is rejected"
+    (assert-error-reason
+     :path-dependent-variable
+     #(analysis/analyze-lhs
+       {:name "partial-or-later-neg"
+        :params #{}
+        :lhs [[:or (->fact :A ['(= ?x f1)]) (->fact :B [])]
+              [:not (->fact :B ['(= ?x f1)])]]})))
+
+  (testing "partially-bound :or variable referenced by an earlier negation is rejected"
+    (assert-error-reason
+     :path-dependent-variable
+     #(analysis/analyze-lhs
+       {:name "partial-or-earlier-neg"
+        :params #{}
+        :lhs [[:not (->fact :C ['(= ?x f1) '(> ?x 100)])]
+              [:or (->fact :A ['(= ?x f1)]) (->fact :B [])]]})))
+
+  (testing "partially-bound :or does not wait for an accumulator and rejects the reference"
+    (assert-error-reason
+     :path-dependent-variable
+     #(analysis/analyze-lhs
+       {:name "partial-or-acc"
+        :params #{}
+        :lhs [[:or (->fact :A ['(= ?x f1)]) (->fact :B [])]
+              (->count-acc (->fact :C ['(= ?x f1)]) :?n)]})))
+
+  (testing "query :params referencing a path-dependent variable is rejected"
+    (assert-error-reason
+     :path-dependent-variable
+     #(analysis/analyze-lhs
+       {:name "partial-or-query-param"
+        :params #{:?x}
+        :lhs [[:or (->fact :A ['(= ?x f1)]) (->fact :B [])]]})))
+
+  (testing "partially-bound :or waits for a non-accumulator every-path binder"
+    (let [lhs [[:or (->fact :B ['(= ?t f1)]) (->fact :C [])]
+               (->fact :A ['(= ?t f1)])]
+          {:keys [projected plan]} (analyze-and-eval lhs [{:type :A :f1 10 :f2 0}
+                                                          {:type :C :f1 0 :f2 0}])]
+      (is (= #{:?t} (:ancestor-bindings plan)))
+      (is (= {{:?t 10} 1} projected))))
+
+  (testing ":or containing a negation local waits for an outer binder"
+    (let [lhs [[:or [:not (->fact :B ['(= ?t f1)])] (->fact :C [])]
+               (->fact :A ['(= ?t f1)])]
+          {:keys [projected]} (analyze-and-eval lhs [{:type :A :f1 10 :f2 0}
+                                                     {:type :B :f1 20 :f2 0}])]
+      (is (= {{:?t 10} 1} projected))))
+
+  (testing ":or containing an accumulator waits for an outer binder"
+    (let [lhs [[:or (->count-acc (->fact :B ['(= ?t f1)]) :?n) (->fact :C [])]
+               (->fact :A ['(= ?t f1)])]
+          {:keys [projected]} (analyze-and-eval lhs [{:type :A :f1 10 :f2 0}
+                                                     {:type :B :f1 20 :f2 0}])]
+      (is (= {{:?t 10 :?n 0} 1} projected))))
+
+  (testing "path-dependent variable read only by the RHS is allowed"
+    (let [lhs [[:or (->fact :A [] :?c) [:not (->fact :A [])]]]
+          {:keys [plan projected]} (analyze-and-eval lhs [])]
+      (is (= #{} (:ancestor-bindings plan)))
+      (is (= #{:?c} (:rhs-bindings plan)))
+      (is (= {{:?c nil} 1} projected)))))
+
+;;; ---------------------------------------------------------------------------
+;;; Negation scope and compound negations
+;;; ---------------------------------------------------------------------------
+
+(deftest test-negation-scope-and-compound-negations
+  (testing "negation-local equality variable is valid at top level and not exported"
+    (let [lhs [(->fact :B [])
+               [:not (->fact :A ['(= ?y f1) '(> ?y 100)])]]
+          {:keys [projected plan]} (analyze-and-eval lhs [{:type :B :f1 0 :f2 0}
+                                                          {:type :A :f1 50 :f2 0}])]
+      (is (= #{} (:ancestor-bindings plan)))
+      (is (= #{} (:rhs-bindings plan)))
+      (is (= {{} 1} projected))))
+
+  (testing "negation-local variable in one :or branch alongside binder in sibling branch"
+    (let [lhs [(->fact :B [])
+               [:or
+                (->fact :A ['(= ?y f1) '(> ?y 100)])
+                [:not (->fact :A ['(= ?y f1) '(> ?y 100)])]]]
+          {:keys [projected plan]} (analyze-and-eval lhs [{:type :B :f1 0 :f2 0}
+                                                          {:type :A :f1 50 :f2 0}])]
+      (is (= #{} (:ancestor-bindings plan)))
+      (is (= #{:?y} (:rhs-bindings plan)))
+      (is (= {{:?y nil} 1} projected))))
+
+  (testing "negation :fact-binding is local and not exported to later conditions"
+    (assert-error-reason
+     :unbound-variable
+     #(analysis/analyze-lhs
+       {:name "negation-fact-binding-local"
+        :params #{}
+        :lhs [[:not (->fact :A [] :?t)]
+              (->fact :B ['(= f1 (:f1 ?t))])]})))
+
+  (testing "reusing a negation-local variable name across two negations does not leak"
+    (let [lhs [[:or
+                (->fact :A ['(= ?y f1) '(= ?y -999)])
+                [:and
+                 [:not (->fact :A ['(= ?y f1) '(> ?y 100)])]
+                 [:not (->fact :C ['(= ?y f1) '(> ?y 50)])]]]]
+          {:keys [projected]} (analyze-and-eval lhs [{:type :A :f1 50 :f2 0}
+                                                     {:type :C :f1 80 :f2 0}])]
+      (is (= {} projected))))
+
+  (testing "negated :exists and negated accumulators behave as compound negations"
+    (is (= {} (:projected (analyze-and-eval [[:not [:exists (->fact :A [])]]]
+                                            [{:type :A :f1 10 :f2 0}]))))
+    (is (= {{} 1} (:projected (analyze-and-eval [[:not [:exists (->fact :A [])]]] []))))
+    (is (= {} (:projected (analyze-and-eval [[:not (->count-acc (->fact :A []) :?n)]]
+                                            [{:type :A :f1 10 :f2 0}]))))
+    (is (= {} (:projected (analyze-and-eval [[:not (->count-acc (->fact :A []) :?n)]]
+                                            [])))
+        "count emits initial value 0 on empty WM, blocking [:not count]")
+    (is (= {{} 1} (:projected (analyze-and-eval [[:not (->max-acc (->fact :A []) :?m)]]
+                                                [])))
+        "max emits nothing on empty WM, allowing [:not max]"))
+
+  (testing "nested negated conjunction with shared local variable preserves existential scope"
+    (let [lhs [[:or
+                [:not [:and (->fact :A ['(= ?l f1)]) (->fact :B ['(= ?l f1)])]]
+                (->fact :B ['(= ?l f1) '(= 99 ?l)])]]
+          {:keys [projected]} (analyze-and-eval lhs [{:type :A :f1 10 :f2 0}
+                                                     {:type :B :f1 20 :f2 0}])]
+      (is (= {{:?l nil} 1} projected))))
+
+  (testing "top-level negated conjunction with shared local variable matches"
+    (let [lhs [[:not [:and (->fact :A ['(= ?l f1)]) (->fact :B ['(= ?l f1)])]]]
+          {:keys [projected]} (analyze-and-eval lhs [{:type :A :f1 10 :f2 0}
+                                                     {:type :B :f1 20 :f2 0}])]
+      (is (= {{} 1} projected))))
+
+  (testing "nested double negation under :or has existence semantics rather than join"
+    (let [lhs [[:or [:not [:not (->fact :A [])]] (->fact :B [])]]
+          {:keys [projected]} (analyze-and-eval lhs [{:type :A :f1 1 :f2 0}
+                                                     {:type :A :f1 2 :f2 0}])]
+      (is (= {{} 1} projected))))
+
+  (testing "compound negation unbound needs are computed recursively per clause"
+    (assert-error-reason
+     :unbound-variable
+     #(analysis/analyze-lhs
+       {:name "compound-neg-or-unbound"
+        :params #{}
+        :lhs [[:not [:or (->fact :A ['(= ?x f1)]) (->fact :B ['(> f2 ?x)])]]]}))
+    (assert-error-reason
+     :unbound-variable
+     #(analysis/analyze-lhs
+       {:name "compound-neg-test-and-not-unbound"
+        :params #{}
+        :lhs [[:not [:and (->test ['(> ?x 5)]) [:not (->fact :B ['(= ?x f1)])]]]]}))
+    (let [lhs [[:not [:or (->fact :A ['(= ?x f1)]) (->fact :B ['(> f2 ?x)])]]
+               (->fact :C ['(= ?x f1)])]
+          {:keys [projected]} (analyze-and-eval lhs [{:type :C :f1 10 :f2 0}
+                                                     {:type :B :f1 0 :f2 5}])]
+      (is (= {{:?x 10} 1} projected))))
+
+  (testing "nested compound negations can be disallowed via option"
+    (assert-error-reason
+     :nested-compound-negation
+     #(analysis/analyze-lhs
+       {:name "disallow-nested-cn"
+        :params #{}
+        :lhs [[:or
+               [:not [:and (->fact :A ['(= ?l f1)]) (->fact :B ['(= ?l f1)])]]
+               (->fact :C [])]]}
+       {:allow-nested-compound-negations? false}))))
+
+;;; ---------------------------------------------------------------------------
+;;; Wait cycles, accumulator roles, and condition validation
+;;; ---------------------------------------------------------------------------
+
+(deftest test-wait-cycles-and-accumulator-roles
+  (testing "wait cycles report :wait-cycle rather than :unbound-variable"
+    (assert-error-reason
+     :wait-cycle
+     #(analysis/analyze-lhs
+       {:name "wait-cycle-with-binder"
+        :params #{}
+        :lhs [[:or (->fact :A ['(= ?x f1) '(= ?k f2)]) (->fact :B ['(= ?k f2)])]
+              (->fact :C ['(= ?x f1) '(> f2 ?k)])]}))
+    (assert-error-reason
+     :wait-cycle
+     #(analysis/analyze-lhs
+       {:name "wait-cycle-mutual-or"
+        :params #{}
+        :lhs [[:or (->fact :A ['(= ?x f1) '(= ?y f2)]) (->fact :B ['(= ?y f2)])]
+              [:or (->fact :C ['(= ?y f1) '(= ?x f2)]) (->fact :D ['(= ?x f2)])]]})))
+
+  (testing "mixed-accumulator :or sharing a variable with another accumulator"
+    (assert-error-reason
+     :path-dependent-accumulator
+     #(analysis/analyze-lhs
+       {:name "mixed-acc-rejected"
+        :params #{}
+        :lhs [(->count-acc (->fact :D ['(= ?x f1)]) :?m)
+              [:or (->count-acc (->fact :C ['(= ?x f1)]) :?n)
+               (->fact :B ['(= ?x f1)])]]}))
+
+    (let [lhs [(->fact :A ['(= ?x f1)])
+               (->count-acc (->fact :D ['(= ?x f1)]) :?m)
+               [:or (->count-acc (->fact :C ['(= ?x f1)]) :?n)
+                (->fact :B ['(= ?x f1)])]]
+          {:keys [projected]} (analyze-and-eval lhs [{:type :A :f1 1 :f2 0}
+                                                     {:type :B :f1 1 :f2 0}])]
+      (is (= {{:?x 1 :?m 0 :?n 0} 1
+              {:?x 1 :?m 0 :?n nil} 1}
+             projected)
+          "accepted when an outer non-accumulator binds ?x on every path")))
+
+  (testing "intra-clause cyclic dependency is rejected without an outer binder and resolved with one"
+    (assert-error-reason
+     :unbound-variable
+     #(analysis/analyze-lhs
+       {:name "intra-clause-cycle"
+        :params #{}
+        :lhs [[:or
+               [:and
+                (->fact :A ['(= ?x f1) '(> f2 ?y)])
+                (->fact :B ['(= ?y f1) '(> f2 ?x)])]
+               (->fact :C ['(= ?x f1) '(= ?y f2)])]]}))
+    (let [lhs [[:or
+                [:and
+                 (->fact :A ['(= ?x f1) '(> f2 ?y)])
+                 (->fact :B ['(= ?y f1) '(> f2 ?x)])]
+                (->fact :C ['(= ?x f1) '(= ?y f2)])]
+               (->fact :D ['(= ?x f1)])]
+          {:keys [projected]} (analyze-and-eval lhs [{:type :D :f1 1 :f2 0}
+                                                     {:type :A :f1 1 :f2 5}
+                                                     {:type :B :f1 2 :f2 3}])]
+      (is (= {{:?x 1 :?y 2} 1} projected)))))
+
+(deftest test-binding-and-condition-validation
+  (testing ":fact-binding referenced inside its own condition constraints is rejected"
+    (assert-error-reason
+     :self-fact-binding
+     #(analysis/analyze-lhs
+       {:name "self-fact-binding-fact"
+        :params #{}
+        :lhs [(->fact :A ['(> (:f1 ?t) 100)] :?t)]}))
+    (assert-error-reason
+     :self-fact-binding
+     #(analysis/analyze-lhs
+       {:name "self-fact-binding-neg"
+        :params #{}
+        :lhs [[:not (->fact :A ['(> (:f1 ?t) 100)] :?t)]]}))
+    (assert-error-reason
+     :self-fact-binding
+     #(analysis/analyze-lhs
+       {:name "self-fact-binding-acc-from"
+        :params #{}
+        :lhs [(->count-acc (->fact :A ['(> (:f1 ?t) 100)] :?t) :?n)]})))
+
+  (testing "accumulator :result-binding referenced inside its own :from is rejected"
+    (assert-error-reason
+     :self-result-binding
+     #(analysis/analyze-lhs
+       {:name "self-result-binding"
+        :params #{}
+        :lhs [(->count-acc (->fact :A ['(not= f1 ?n)]) :?n)]})))
+
+  (testing ":fact-binding on :exists is rejected"
+    (assert-error-reason
+     :exists-fact-binding
+     #(analysis/analyze-lhs
+       {:name "exists-fact-binding"
+        :params #{}
+        :lhs [[:exists (->fact :A ['(= ?l f1)] :?t)]]})))
+
+  (testing "negated test with an unbound variable is rejected"
+    (assert-error-reason
+     :unbound-variable
+     #(analysis/analyze-lhs
+       {:name "not-test-unbound"
+        :params #{}
+        :lhs [[:not (->test ['(= ?x 1)])]]})))
+
+  (testing ":exists exports its equality group bindings to later tests"
+    (let [lhs [(->test ['(= ?x 1)])
+               [:exists (->fact :A ['(= ?x f1)])]]
+          {:keys [projected]} (analyze-and-eval lhs [{:type :A :f1 1 :f2 0}
+                                                     {:type :A :f1 1 :f2 2}
+                                                     {:type :A :f1 2 :f2 0}])]
+      (is (= {{:?x 1} 1} projected)))))
