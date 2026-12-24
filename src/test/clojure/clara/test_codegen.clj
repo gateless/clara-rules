@@ -181,20 +181,27 @@
              (get-rule-rhs-exprs exprs))
           "the RHS takes its bindings from the token by keyword"))))
 
-(deftest test-keyword-lookup-bindings
-  (is (= '[limit (:limit ?__env__) offset (:offset ?__env__)]
-         (expr/->keyword-lookup-bindings '?__env__ [:limit :offset]))
-      "a simple keyword is its own lookup")
-  (is (= '[limit (:limit ?__env__) ns-key (:ns-key ?__env__)]
-         (expr/->keyword-lookup-bindings '?__env__ ['limit :a/ns-key]))
-      "a symbol or namespaced key is looked up by its name alone, as `{:keys [...]}` did")
-  (is (= [] (expr/->keyword-lookup-bindings '?__env__ nil))))
-
-(deftest test-token-binding-lookups
-  (is (= '[?__token-bindings__ (:bindings ?__token__) ?v (:?v ?__token-bindings__)]
-         (expr/->token-binding-lookups [:?v])))
-  (is (= [] (expr/->token-binding-lookups []))
-      "no bindings, no lookup of the token's `:bindings`"))
+(deftest test-env-and-token-binding-locals
+  (is (= '(fn* PN-AE [?__token__ ?__env__]
+               (let* [limit (:limit ?__env__)
+                      ns-key (:ns-key ?__env__)
+                      ?__token-bindings__ (:bindings ?__token__)
+                      ?v (:?v ?__token-bindings__)]
+                 [?v limit ns-key]))
+         (expr/->action-expr-form {:action-name 'PN-AE
+                                   :binding-keys [:?v :?unused]
+                                   :rhs '[?v limit ns-key]
+                                   :env {:limit 1 :a/ns-key 2}}
+                                  {}))
+      (str "an env key is looked up by its name alone, as `{:keys [...]}` did, and the token's"
+           " bindings come last"))
+  (is (= '(fn* PN-AE [?__token__ ?__env__] [limit])
+         (expr/->action-expr-form {:action-name 'PN-AE
+                                   :binding-keys [:?v]
+                                   :rhs '[limit]
+                                   :env {}}
+                                  {}))
+      "no env and no bindings used, no let and no lookup of the token's `:bindings`"))
 
 (deftest test-nested-let-forms
   (is (= 'body (expr/->nested-let-forms [] 'body))
@@ -233,44 +240,48 @@
   "The `compile-expr-opts` that unroll fact destructuring."
   {:unroll-fact-destructuring true})
 
-(defn- get-fact-scope-assignments
-  "The `:fact-scope-assignments` of the analysis of an alpha expr input with `destructured-fact`."
+(defn- get-fact-locals
+  "The `:scope` of the analysis of an alpha expr input with `destructured-fact` and no env, which is
+  the fact's locals alone."
   [destructured-fact compile-expr-opts]
   (->> compile-expr-opts
        (->alpha-expr-analysis {:destructured-fact destructured-fact})
-       :fact-scope-assignments))
+       :scope))
 
-(deftest test-fact-destructuring-assignments
-  (is (= '[{:target a :kind :key-lookup :fact-key :a}
-           {:target b :kind :key-lookup :fact-key :b}]
-         (get-fact-scope-assignments '{:keys [a b]} unrolled))
+(def ^:private fact-source
+  {:kind :fact-path :fact-path []})
+
+(deftest test-destructured-fact-locals
+  (is (= '[{:local a :source {:kind :fact-path :fact-path [:a]}}
+           {:local b :source {:kind :fact-path :fact-path [:b]}}]
+         (get-fact-locals '{:keys [a b]} unrolled))
       "each key is looked up on the fact by keyword")
-  (is (= '[{:target f :kind :fact}
-           {:target a :kind :key-lookup :fact-key :a}]
-         (get-fact-scope-assignments '{:keys [a] :as f} unrolled))
-      "the `:as` local is assigned the fact first")
-  (is (= '[{:target type :kind :key-lookup :fact-key :fact/type}]
-         (get-fact-scope-assignments '{:keys [fact/type]} unrolled))
-      "a namespaced key assigns its name and looks up the namespaced keyword")
+  (is (= [{:local 'f :source fact-source}
+          {:local 'a :source {:kind :fact-path :fact-path [:a]}}]
+         (get-fact-locals '{:keys [a] :as f} unrolled))
+      "the `:as` local is bound to the fact first")
+  (is (= '[{:local type :source {:kind :fact-path :fact-path [:fact/type]}}]
+         (get-fact-locals '{:keys [fact/type]} unrolled))
+      "a namespaced key binds its name and looks up the namespaced keyword")
   (is (= 'String
-         (-> (get-fact-scope-assignments '{:keys [^String s]} unrolled) first :target meta :tag)
-         (-> (get-fact-scope-assignments '{:keys [^String x/s]} unrolled) first :target meta :tag))
+         (-> (get-fact-locals '{:keys [^String s]} unrolled) first :local meta :tag)
+         (-> (get-fact-locals '{:keys [^String x/s]} unrolled) first :local meta :tag))
       "a local keeps its type hint")
-  (is (= '[{:target f :kind :fact}]
-         (get-fact-scope-assignments 'f unrolled))
-      "a symbol is assigned the fact")
-  (testing "any other destructuring is assigned as it is, for a `let` of its own"
+  (is (= [{:local 'f :source fact-source}]
+         (get-fact-locals 'f unrolled))
+      "a symbol is bound to the fact")
+  (testing "any other destructuring is a pattern bound to the fact, for a `let` of its own"
     (doseq [destructured-fact '[[a b]
                                 {v :v}
                                 {:keys [v] :or {v 0}}
                                 {:keys [v] :strs [w]}
                                 {:keys [:v]}
                                 {:keys [v] :as [a]}]]
-      (is (= [{:target destructured-fact :kind :destructuring}]
-             (get-fact-scope-assignments destructured-fact unrolled))
+      (is (= [{:pattern destructured-fact :source fact-source}]
+             (get-fact-locals destructured-fact unrolled))
           (pr-str destructured-fact))))
-  (is (= '[{:target {:keys [a] :as f} :kind :destructuring}]
-         (get-fact-scope-assignments '{:keys [a] :as f} {:unroll-fact-destructuring false}))
+  (is (= [{:pattern '{:keys [a] :as f} :source fact-source}]
+         (get-fact-locals '{:keys [a] :as f} {:unroll-fact-destructuring false}))
       "nothing is unrolled when `:unroll-fact-destructuring` is false"))
 
 (deftest test-keys-only-args-are-unrolled
@@ -792,8 +803,7 @@
   ;; Locks down the shadowing precedences that the unrolled `let*` bindings preserve:
   ;; * `:keys` shadows `:as` in fact destructuring
   ;; * fact destructuring shadows `:env`
-  ;; * token bindings shadow `:env` in `:test`
-  ;; * `:env` shadows token bindings in an RHS
+  ;; * token bindings shadow `:env` in `:test` and in an RHS
   (let [rule {:name "shadowing-rule"
               :ns-name (ns-name *ns*)
               :env {:shared :from-env
@@ -807,7 +817,7 @@
                     {:constraints '[(= ?v 42)]}]
               :rhs '(clara.rules/insert! {:type :out :rhs-v ?v :shared ?shared})}
         {:keys [session]} (build-session-recording-exprs [rule out-query])]
-    (is (= #{{:type :out :rhs-v :from-env :shared :from-fact}}
+    (is (= #{{:type :out :rhs-v 42 :shared :from-fact}}
            (fire-out-query session
                            {:type :in/a :v 42}
                            {:type :in/b :shared :from-fact})))))
@@ -834,72 +844,91 @@
       (finally
         (ns-unmap 'clara.test-codegen 'marker-rule)))))
 
+(defn- ->spec
+  "A fact lookup bindings expr spec of `bindings`, a map of variable key to fact path."
+  [bindings]
+  {:clara.rules.compiler/expr-spec 'clara.rules.compiler.expr-spec-kind/fact-lookup-bindings
+   :bindings bindings})
+
 (deftest test-fact-lookup-bindings-spec
-  (is (= {:clara.rules.compiler/expr-spec 'clara.rules.compiler.expr-spec-kind/fact-lookup-bindings
-          :fact-bindings [:?f :?a]
-          :lookup-bindings [[:?v :v] [:?kind :fact/kind]]}
+  (is (= (->spec {:?f [] :?a [] :?v [:v] :?kind [:fact/kind]})
          (expr/->alpha-node-expr {:destructured-fact '{:keys [v fact/kind] :as a}
                                   :constraints '[(= ?v v) (= kind ?kind) (== ?a a)]
                                   :result-binding :?f}
                                  unrolled))
       "a key's value, a namespaced key's, the `:as` local and the fact binding, in either order")
-  (is (= {:clara.rules.compiler/expr-spec 'clara.rules.compiler.expr-spec-kind/fact-lookup-bindings
-          :fact-bindings []
-          :lookup-bindings [[:?a :a]]}
+  (is (= (->spec {:?a [:a]})
          (expr/->alpha-node-expr {:destructured-fact '{:keys [a] :as a}
                                   :constraints '[(= ?a a)]}
                                  unrolled))
       "a key's local shadows the `:as` local of its name")
-  (is (= {:clara.rules.compiler/expr-spec 'clara.rules.compiler.expr-spec-kind/fact-lookup-bindings
-          :fact-bindings [:?f]
-          :lookup-bindings []}
+  (is (= (->spec {:?f []})
          (expr/->alpha-node-expr {:destructured-fact 'f
                                   :constraints '[(= ?f f)]}
                                  unrolled))
       "a symbol `:args` is bound to the fact")
-  (is (= {:clara.rules.compiler/expr-spec 'clara.rules.compiler.expr-spec-kind/fact-lookup-bindings
-          :fact-bindings [:?t]
-          :lookup-bindings []}
+  (is (= (->spec {:?t []})
          (expr/->alpha-node-expr {:constraints '[(= ?t this)]}
                                  unrolled))
       "with no `:args`, `this` is bound to the fact")
+  (is (= (->spec {:?v [:v] :?w [:v]})
+         (expr/->alpha-node-expr {:destructured-fact '{:keys [v]}
+                                  :constraints '[(= ?v v) (= ?w ?v)]}
+                                 unrolled))
+      "a variable bound to another takes that one's fact path")
+  (is (= (->spec {:?a [:v] :?b [:v]})
+         (expr/->alpha-node-expr {:destructured-fact '{:keys [v]}
+                                  :constraints '[(= ?a ?b v)]}
+                                 unrolled))
+      "two variables bound to one value")
+  (is (= (->spec {:?f [:v]})
+         (expr/->alpha-node-expr {:destructured-fact '{:keys [v]}
+                                  :constraints '[(= ?f v)]
+                                  :result-binding :?f}
+                                 unrolled))
+      "a constraint that binds the fact binding's variable binds it in place of the fact")
+  (is (= (->spec {:?v [:v]})
+         (expr/->alpha-node-expr {:destructured-fact '{:keys [v]}
+                                  :constraints '[(= ?v v)]
+                                  :env {:v 0 :w 1}}
+                                 unrolled))
+      "a fact local shadows an env key of its name")
+  (is (= (->spec {:?v [:v] :?w [:v]})
+         (expr/->alpha-node-expr {:destructured-fact '{:keys [v ?v]}
+                                  :constraints '[(= ?v v) (= ?w ?v)]}
+                                 unrolled))
+      "a variable shadows a key's local of its name for the constraints after it")
+  (is (= (->spec {:?a [:v] :?b [:v]})
+         (expr/->alpha-node-expr {:destructured-fact '{:keys [v] :as ?a}
+                                  :constraints '[(= ?a v) (= ?b ?a)]}
+                                 unrolled))
+      "a variable shadows the `:as` local of its name for the constraints after it")
   (testing "a condition with no constraints"
-    (doseq [[alpha-expr-input expected-fact-bindings]
-            [[{} []]
-             [{:result-binding :?f} [:?f]]
-             [{:destructured-fact '{:keys [v]}} []]
-             [{:destructured-fact '{:keys [v]} :result-binding :?f} [:?f]]
-             [{:destructured-fact '[a b]} []]
-             [{:destructured-fact '{{:keys [id]} :header} :result-binding :?f} [:?f]]]]
-      (is (= {:clara.rules.compiler/expr-spec 'clara.rules.compiler.expr-spec-kind/fact-lookup-bindings
-              :fact-bindings expected-fact-bindings
-              :lookup-bindings []}
+    (doseq [[alpha-expr-input expected-bindings]
+            [[{} {}]
+             [{:result-binding :?f} {:?f []}]
+             [{:destructured-fact '{:keys [v]}} {}]
+             [{:destructured-fact '{:keys [v]} :result-binding :?f} {:?f []}]
+             [{:destructured-fact '[a b]} {}]
+             [{:destructured-fact '{{:keys [id]} :header} :result-binding :?f} {:?f []}]]]
+      (is (= (->spec expected-bindings)
              (expr/->alpha-node-expr alpha-expr-input unrolled))
           (pr-str alpha-expr-input))))
-  (testing "more bindings than a map literal builds as an array map"
-    (let [ks (mapv #(symbol (str "k" %)) (range 9))
-          {:keys [fact-bindings lookup-bindings]} (expr/->alpha-node-expr
-                                                   {:destructured-fact {:keys ks}
-                                                    :constraints (mapv #(list '= (symbol (str "?" %)) %) ks)
-                                                    :result-binding :?f}
-                                                   unrolled)]
-      (is (= [:?f] fact-bindings))
-      (is (= (mapv #(vector (keyword (str "?" %)) (keyword %)) ks)
-             lookup-bindings))))
-  (testing "a condition that does more than bind, or binds a variable twice, gets a form"
+  (testing "a condition that does more than bind gets a form"
     (doseq [[description alpha-expr-input]
             [["a test" {:destructured-fact '{:keys [v]} :constraints '[(= ?v v) (pos? v)]}]
              ["a value that is not a symbol" {:destructured-fact '{:keys [v]} :constraints '[(= ?v 1)]}]
-             ["a symbol that is not a fact symbol, e.g. an env key" {:destructured-fact '{:keys [v]} :constraints '[(= ?v w)]}]
+             ["a symbol that nothing in scope binds, e.g. a var" {:destructured-fact '{:keys [v]} :constraints '[(= ?v w)]}]
+             ["an env key" {:destructured-fact '{:keys [v]} :constraints '[(= ?w w)] :env {:w 1}}]
+             ["a variable bound to an env key" {:destructured-fact '{:keys [v]}
+                                                :constraints '[(= ?w w) (= ?x ?w)]
+                                                :env {:w 1}}]
              ["a record field it does not destructure" {:type 'clara.rules.testfacts.Temperature
                                                         :destructured-fact '{:keys [location]}
                                                         :constraints '[(= ?l location) (= ?t temperature)]}]
              ["a call" {:destructured-fact '{:keys [v]} :constraints '[(= ?v (inc v))]}]
              ["two values" {:destructured-fact '{:keys [v w]} :constraints '[(= ?v v w)]}]
-             ["a variable twice" {:destructured-fact '{:keys [v w]} :constraints '[(= ?v v) (= ?v w)]}]
-             ["the fact binding's variable" {:destructured-fact '{:keys [v]}
-                                             :constraints '[(= ?v v)]
-                                             :result-binding :?v}]
+             ["a variable twice, which checks it" {:destructured-fact '{:keys [v w]} :constraints '[(= ?v v) (= ?v w)]}]
              ["fields with no destructuring" {:constraints '[(= ?v v)]}]
              ["a record field, bound by its accessor" {:type 'clara.rules.testfacts.Temperature
                                                        :constraints '[(= ?t temperature)]}]
@@ -910,73 +939,90 @@
                                            :constraints '[(= ?t this)]}]
              ["other destructuring" {:destructured-fact '[a b] :constraints '[(= ?a a)]}]
              ["nested destructuring" {:destructured-fact '{{:keys [id]} :header} :constraints '[(= ?id id)]}]
-             ["a key's local that a variable before it shadows" {:destructured-fact '{:keys [v ?v]}
-                                                                 :constraints '[(= ?v v) (= ?w ?v)]}]
-             ["the `:as` local that a variable before it shadows" {:destructured-fact '{:keys [v] :as ?a}
-                                                                   :constraints '[(= ?a v) (= ?b ?a)]}]]]
+             ["an env key that a pattern may shadow" {:destructured-fact '[a b]
+                                                      :constraints '[(= ?w w)]
+                                                      :env {:w 1}}]]]
       (is (seq? (expr/->alpha-node-expr alpha-expr-input unrolled))
           description)))
-  (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Malformed variable binding"
+  (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Malformed variable binding for \[\?v \?w\]"
                         (expr/->alpha-node-expr {:destructured-fact '{:keys [v]}
                                                  :constraints '[(= ?v ?w)]}
                                                 unrolled))
-      "two unbound variables get no spec, and their form throws for want of a value")
+      "two unbound variables throw for want of a value")
   (testing "with `:unroll-fact-destructuring` false"
     (is (seq? (expr/->alpha-node-expr {:destructured-fact '{:keys [v]}
                                        :constraints '[(= ?v v)]}
                                       {:unroll-fact-destructuring false}))
         "a condition with fact destructuring gets a form, so its destructuring converts a seq fact")
-    (is (= {:clara.rules.compiler/expr-spec 'clara.rules.compiler.expr-spec-kind/fact-lookup-bindings
-            :fact-bindings [:?f]
-            :lookup-bindings []}
+    (is (= (->spec {:?f []})
            (expr/->alpha-node-expr {:result-binding :?f}
                                    {:unroll-fact-destructuring false}))
         "a condition with no constraints still gets one")
-    (is (= {:clara.rules.compiler/expr-spec 'clara.rules.compiler.expr-spec-kind/fact-lookup-bindings
-            :fact-bindings []
-            :lookup-bindings []}
+    (is (= (->spec {})
            (expr/->alpha-node-expr {:destructured-fact '{:keys [v]}}
                                    {:unroll-fact-destructuring false}))
         "a condition with no constraints gets one even with fact destructuring")))
 
 (deftest test-alpha-expr-analysis
-  (is (= {:fact-scope-assignments [{:target 'a :kind :fact}
-                                   {:target 'v :kind :key-lookup :fact-key :v}
-                                   {:target 'kind :kind :key-lookup :fact-key :fact/kind}]
-          :analyzed-constraints [{:constraint '(= ?v v)
-                                  :new-variables '#{?v}
-                                  :values '[v]
-                                  :fact-scope-assignment {:target 'v :kind :key-lookup :fact-key :v}}
-                                 {:constraint '(= ?a a)
-                                  :new-variables '#{?a}
-                                  :values '[a]
-                                  :fact-scope-assignment {:target 'a :kind :fact}}
-                                 {:constraint '(= ?v kind)
-                                  :new-variables #{}
-                                  :values []}
-                                 {:constraint '(pos? v)
-                                  :new-variables #{}
-                                  :values []}
-                                 {:constraint '(= ?n limit)
-                                  :new-variables '#{?n}
-                                  :values '[limit]}]}
+  (is (= {:scope [{:local 'v :source {:kind :env-key :env-key :v}}
+                  {:local 'limit :source {:kind :env-key :env-key :limit}}
+                  {:local 'a :source fact-source}
+                  {:local 'v :source {:kind :fact-path :fact-path [:v]}}
+                  {:local 'kind :source {:kind :fact-path :fact-path [:fact/kind]}}]
+          :constraints [{:form '(= ?v v)
+                         :kind :unification
+                         :variables '[?v]
+                         :values [{:form 'v :source {:kind :fact-path :fact-path [:v]}}]}
+                        {:form '(= ?w ?v)
+                         :kind :unification
+                         :variables '[?w]
+                         :values [{:form '?v :source {:kind :fact-path :fact-path [:v]}}]}
+                        {:form '(= ?v kind)
+                         :kind :check}
+                        {:form '(pos? v)
+                         :kind :check}
+                        {:form '(= ?n limit 1)
+                         :kind :unification
+                         :variables '[?n]
+                         :values [{:form 'limit :source {:kind :env-key :env-key :limit}}
+                                  {:form 1 :source {:kind :expr}}]}
+                        {:form ()
+                         :kind :empty}]
+          :output [{:variable-key :?f :form '?__fact__ :source fact-source}
+                   {:variable-key :?v :form '?v :source {:kind :fact-path :fact-path [:v]}}
+                   {:variable-key :?w :form '?w :source {:kind :fact-path :fact-path [:v]}}
+                   {:variable-key :?n :form '?n :source {:kind :env-key :env-key :limit}}]}
          (->alpha-expr-analysis {:destructured-fact '{:keys [v fact/kind] :as a}
-                                 :constraints '[(= ?v v) (= ?a a) (= ?v kind) (pos? v) (= ?n limit)]}
+                                 :constraints '[(= ?v v) (= ?w ?v) (= ?v kind) (pos? v)
+                                                (= ?n limit 1) ()]
+                                 :result-binding :?f
+                                 :env {:v 0 :limit 10}}
                                 unrolled))
-      "each constraint with what it binds, and the assignment that binds its one value, if any")
-  (is (= [{:target 'this :kind :fact}
-          {:target 'temperature :kind :field-accessor :accessor '.-temperature}]
-         (:fact-scope-assignments
-          (->alpha-expr-analysis {:type 'clara.rules.testfacts.Temperature
-                                  :constraints '[(= ?t temperature)]}
-                                 unrolled)))
+      (str "the env's locals, then the fact's, each constraint with the variables it binds and the"
+           " source of each value, and the bindings returned"))
+  (is (= [{:variable-key :?f :form '?f :source fact-source}
+          {:variable-key :?v :form '?v :source {:kind :fact-path :fact-path [:v]}}
+          {:variable-key :?w :form '?w :source {:kind :fact-path :fact-path [:v]}}]
+         (:output (->alpha-expr-analysis {:destructured-fact '{:keys [v] :as a}
+                                          :constraints '[(= ?v v) (= ?w ?v) (= ?f a)]
+                                          :result-binding :?f}
+                                         unrolled)))
+      "a variable that a constraint binds replaces the fact binding's entry in place")
+  (is (= [{:local 'this :source fact-source}
+          {:local 'temperature :source {:kind :fact-field :accessor '.-temperature}}]
+         (:scope (->alpha-expr-analysis {:type 'clara.rules.testfacts.Temperature
+                                         :constraints '[(= ?t temperature)]}
+                                        unrolled)))
       "with no `:args`, `this` and the record fields the constraints use")
-  (is (= [{:target '{:keys [v]} :kind :destructuring}]
-         (:fact-scope-assignments
-          (->alpha-expr-analysis {:destructured-fact '{:keys [v]}
-                                  :constraints '[(= ?v v)]}
-                                 {:unroll-fact-destructuring false})))
-      "destructuring that is not unrolled"))
+  (is (= [{:form '(= ?v v)
+           :kind :unification
+           :variables '[?v]
+           :values [{:form 'v :source {:kind :unknown}}]}]
+         (:constraints (->alpha-expr-analysis {:destructured-fact '{:keys [v]}
+                                               :constraints '[(= ?v v)]
+                                               :env {:v 0}}
+                                              {:unroll-fact-destructuring false})))
+      "a pattern may bind any symbol, so a symbol not bound after it has an unknown source"))
 
 (deftest test-alpha-node-expr
   (is (schema/expr-spec? (expr/->alpha-node-expr {:destructured-fact '{:keys [v]}
@@ -988,8 +1034,12 @@
                                       :constraints '[(= ?v v) (pos? v)]}
                                      unrolled)
         alpha-fn (eval form)]
-    (is (seq? form)
-        "else the form of its fn")
+    (is (= '(fn* AN-AE [?__fact__ ?__env__]
+                 (let* [v (:v ?__fact__)]
+                   (let* [?v v]
+                     (if (pos? v) {:?v ?v} nil))))
+           form)
+        "else the form of its fn, which returns its bindings as a map literal")
     (is (= {:?v 1} (alpha-fn {:v 1} {}))
         "which returns the bindings of a fact that meets the constraints")
     (is (nil? (alpha-fn {:v -1} {}))
@@ -1010,6 +1060,21 @@
            [{:constraints '[(= ?t this)]
              :result-binding :?f}
             {:v 1}]
+           [{:destructured-fact '{:keys [v]}
+             :constraints '[(= ?v v) (= ?w ?v) (= ?a ?b ?w)]}
+            {:v 1}]
+           [{:destructured-fact '{:keys [v]}
+             :constraints '[(= ?f v)]
+             :result-binding :?f}
+            {:v 1}]
+           [{:destructured-fact '{:keys [v ?v]}
+             :constraints '[(= ?v v) (= ?w ?v)]}
+            {:v 1 :?v 2}]
+           ;; The env has a key of the name of the fact local, which shadows it.
+           [{:destructured-fact '{:keys [v]}
+             :constraints '[(= ?v v)]
+             :env {:v 0 :w 1}}
+            {:v 1}]
            ;; More bindings than the fns that build their map as a literal.
            (let [ks (mapv #(symbol (str "k" %)) (range 10))]
              [{:destructured-fact {:keys ks}
@@ -1021,51 +1086,57 @@
            [{:destructured-fact '[a b]
              :result-binding :?f}
             [1 2]]]
-          :let [alpha-expr-input (assoc alpha-expr-input :node-id 1 :env {})
+          :let [env (:env alpha-expr-input {})
+                alpha-expr-input (assoc alpha-expr-input :node-id 1 :env env)
                 expr-spec (expr/->alpha-node-expr alpha-expr-input unrolled)
                 ;; The form the alpha node would get were it not given the expr spec, from the
                 ;; same analysis.
                 form-fn (->> unrolled
                              (->alpha-expr-analysis alpha-expr-input)
                              (alpha-expr-analysis->form alpha-expr-input)
-                             eval)]]
+                             eval)
+                spec-result ((expr/->fact-lookup-bindings-fn expr-spec) fact env)]]
     (is (schema/expr-spec? expr-spec)
         (pr-str alpha-expr-input))
-    (is (= (form-fn fact {})
-           ((expr/->fact-lookup-bindings-fn expr-spec) fact {}))
-        (pr-str alpha-expr-input))))
+    (is (= (form-fn fact env) spec-result)
+        (pr-str alpha-expr-input))
+    (is (= (class (form-fn fact env)) (class spec-result))
+        (str "the same kind of map, " (pr-str alpha-expr-input)))))
 
 (deftest test-fact-lookup-bindings-fn
   (let [fact (into {}
                    (map #(vector (keyword (str "k" %)) %))
                    (range 12))
-        ->spec (fn [fact-bindings lookup-count]
-                 {:clara.rules.compiler/expr-spec 'clara.rules.compiler.expr-spec-kind/fact-lookup-bindings
-                  :fact-bindings fact-bindings
-                  :lookup-bindings (mapv #(vector (keyword (str "?v" %)) (keyword (str "k" %)))
-                                         (range lookup-count))})]
-    (testing "each count of bindings, as a literal up to 8 and by `into` past that"
-      (doseq [n (range 13)]
-        (is (= (into {}
-                     (map #(vector (keyword (str "?v" %)) %))
-                     (range n))
-               ((expr/->fact-lookup-bindings-fn (->spec [] n)) fact {}))
-            (str n " bindings"))))
+        ->n-spec (fn [n]
+                   (->spec (into {}
+                                 (map #(vector (keyword (str "?v" %)) [(keyword (str "k" %))]))
+                                 (range n))))]
+    (testing "each count of bindings, as a literal up to 8 and by an array past that"
+      (doseq [n (range 13)
+              :let [expected (into {}
+                                   (map #(vector (keyword (str "?v" %)) %))
+                                   (range n))
+                    actual ((expr/->fact-lookup-bindings-fn (->n-spec n)) fact {})]]
+        (is (= expected actual)
+            (str n " bindings"))
+        (is (= (class expected) (class actual))
+            (str n " bindings build the kind of map a map literal of as many entries does"))))
     (is (= {:?f fact :?v0 0}
-           ((expr/->fact-lookup-bindings-fn (->spec [:?f] 1)) fact {}))
-        "a fact binding binds the fact itself")
+           ((expr/->fact-lookup-bindings-fn (->spec {:?f [] :?v0 [:k0]})) fact {}))
+        "an empty path binds the fact itself")
     (is (= {:?v0 nil}
-           ((expr/->fact-lookup-bindings-fn (->spec [] 1)) {:other 1} {}))
+           ((expr/->fact-lookup-bindings-fn (->spec {:?v0 [:k0]})) {:other 1} {}))
         "a missing key binds nil, as `(:k0 fact)` does")
     (is (= {:?v0 nil}
-           ((expr/->fact-lookup-bindings-fn (->spec [] 1)) (Object.) {}))
+           ((expr/->fact-lookup-bindings-fn (->spec {:?v0 [:k0]})) (Object.) {}))
         "a fact that is not a map binds nil, as `(:k0 fact)` does")
-    (testing "a spec that binds a variable twice throws"
-      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"must bind distinct variables"
-                            (expr/->fact-lookup-bindings-fn (->spec [:?v0] 1))))
-      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"must bind distinct variables"
-                            (expr/->fact-lookup-bindings-fn (->spec [:?v0] 9)))
-          "past the literal fns too"))))
+    (is (= {:?id 1 :?s 2 :?none nil}
+           ((expr/->fact-lookup-bindings-fn (->spec {:?id [:header :id]
+                                                     :?s ["s" 0]
+                                                     :?none [:header :none :id]}))
+            {:header {:id 1} "s" [2]}
+            {}))
+        "a longer path looks up each key in turn, a keyword by invoking it, any other by `get`")))
 
 (deftest test-fact-lookup-bindings-specs-in-a-session
   (let [rule (dsl/parse-rule [[:in/a [{:keys [v fact/kind] :as a}] (= ?v v) (= ?kind kind) (= ?a a)]
@@ -1084,18 +1155,10 @@
                {:type :in/d :x -3}]
         expected #{{:type :out :v 1 :w 2 :kind :k :a-type :in/a :b {:type :in/b :w 2} :x 3}}
         {:keys [session exprs expr-specs]} (build-session-recording-exprs [rule out-query])]
-    (is (= #{{:clara.rules.compiler/expr-spec 'clara.rules.compiler.expr-spec-kind/fact-lookup-bindings
-              :fact-bindings [:?a]
-              :lookup-bindings [[:?v :v] [:?kind :fact/kind]]}
-             {:clara.rules.compiler/expr-spec 'clara.rules.compiler.expr-spec-kind/fact-lookup-bindings
-              :fact-bindings [:?b]
-              :lookup-bindings [[:?w :w]]}
-             {:clara.rules.compiler/expr-spec 'clara.rules.compiler.expr-spec-kind/fact-lookup-bindings
-              :fact-bindings []
-              :lookup-bindings []}
-             {:clara.rules.compiler/expr-spec 'clara.rules.compiler.expr-spec-kind/fact-lookup-bindings
-              :fact-bindings [:?out]
-              :lookup-bindings []}}
+    (is (= #{(->spec {:?a [] :?v [:v] :?kind [:fact/kind]})
+             (->spec {:?b [] :?w [:w]})
+             (->spec {})
+             (->spec {:?out []})}
            (into #{} (map second) expr-specs))
         "each alpha node that only binds gets an expr spec")
     (is (every? (comp #{:alpha-expr} first) expr-specs))
@@ -1106,12 +1169,8 @@
                   " expr spec, and the rules do the same")
       (let [{:keys [session exprs expr-specs]} (build-session-recording-exprs [rule out-query]
                                                                               {:unroll-fact-destructuring false})]
-        (is (= #{{:clara.rules.compiler/expr-spec 'clara.rules.compiler.expr-spec-kind/fact-lookup-bindings
-                  :fact-bindings []
-                  :lookup-bindings []}
-                 {:clara.rules.compiler/expr-spec 'clara.rules.compiler.expr-spec-kind/fact-lookup-bindings
-                  :fact-bindings [:?out]
-                  :lookup-bindings []}}
+        (is (= #{(->spec {})
+                 (->spec {:?out []})}
                (into #{} (map second) expr-specs)))
         (is (= 3 (count (filter (comp #{:alpha-expr} first) exprs))))
         (is (= expected (apply fire-out-query session facts)))))
@@ -1122,9 +1181,7 @@
         (is (= expected (apply fire-out-query restored-session facts)))))))
 
 (deftest test-unknown-expr-spec
-  (let [expr-spec {:clara.rules.compiler/expr-spec 'clara.rules.compiler.expr-spec-kind/fact-lookup-bindings
-                   :fact-bindings []
-                   :lookup-bindings []}]
+  (let [expr-spec (->spec {})]
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Unsupported expr spec clara.rules.compiler.expr-spec-kind/fact-lookup-bindings for the expr kind :test-expr"
                           (com/compile-exprs {[1 :test-expr] [expr-spec {:test-expr expr-spec}]} {}))
         "an expr spec's kind is for the expr kinds it is chosen under only")

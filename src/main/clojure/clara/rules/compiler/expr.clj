@@ -8,7 +8,7 @@
    and may change without notice."
   (:require [clara.rules.engine :as eng]
             [clojure.string :as string])
-  (:import [clojure.lang IHashEq Sorted]
+  (:import [clojure.lang IHashEq PersistentHashMap Sorted]
            [java.beans PropertyDescriptor]))
 
 (def default-ignored-meta-keys
@@ -229,37 +229,9 @@
   [compile-equiv-fn form]
   (compile-equiv-fn {:form form}))
 
-(defn ^:internal ->keyword-lookup-bindings
-  "Returns `let*` bindings, a flat vector, that bind a local for each key of `ks` to its value in
-   the map named by the symbol `map-sym`, looked up by keyword invocation, `(:k map-sym)`. The
-   local and the lookup take the key's name alone, as `{:keys [...]}` destructuring of
-   `(symbol (name k))` did, so a key may be a keyword or a symbol.
-
-   A simple keyword, the usual key, is its own lookup and gives its own symbol, so only other keys
-   pay to intern a keyword."
-  [map-sym ks]
-  (into []
-        (mapcat (fn [k]
-                  (if (simple-keyword? k)
-                    [(symbol k) (list k map-sym)]
-                    (let [key-name (name k)]
-                      [(symbol key-name) (list (keyword key-name) map-sym)]))))
-        ks))
-
-(defn ^:internal ->token-binding-lookups
-  "Returns `let*` bindings, a flat vector, that bind a local for each of `binding-keys` to its value
-   in the `:bindings` of `?__token__`, or an empty vector when there are none."
-  [binding-keys]
-  (if (seq binding-keys)
-    ;; Built by `list`, not quoted: a quoted list carries this file's `:line` and `:column`
-    ;; into every generated form.
-    (into ['?__token-bindings__ (list :bindings '?__token__)]
-          (->keyword-lookup-bindings '?__token-bindings__ binding-keys))
-    []))
-
 (defn- keys-only-destructuring?
-  "Returns true when `destructured-fact`, a condition's fact destructuring, is a map of `:keys`, a
-   vector of symbols, and optionally `:as`, a simple symbol, and nothing else."
+  "Returns true when a condition's fact `destructured-fact` form is a map of `:keys`, a vector of
+  symbols, and optionally `:as`, a simple symbol, and nothing else."
   [destructured-fact]
   (and (map? destructured-fact)
        (vector? (:keys destructured-fact))
@@ -268,64 +240,15 @@
        (or (not (contains? destructured-fact :as))
            (simple-symbol? (:as destructured-fact)))))
 
-(defn- ->fact-destructuring-assignments
-  "Returns the fact scope assignments, see `->fact-scope-assignments`, of a condition's fact
-   destructuring, `destructured-fact`.
-
-   A map of only `:keys`, a vector of symbols, and optionally `:as` is unrolled: the `:as` local is
-   assigned the fact, then each key's local its value under the key, as `clojure.core/destructure`
-   binds them, but with no `let` to macroexpand. A key `ns/k` assigns the local `k` the value under
-   `:ns/k`, and each local keeps its metadata, such as a type hint. Destructuring a fact assumes it
-   is a map: unlike `clojure.core/destructure`, a fact that is a seq is not converted to a map.
-
-   A simple symbol is assigned the fact. Any other `destructured-fact`, or one of only `:keys` when
-   the `:unroll-fact-destructuring` of `compile-expr-opts` is false, is a `:destructuring`
-   assignment, which gets a `clojure.core/let` of its own, see `->nested-let-forms`.
-   `compile-expr-opts` is described at `clara.rules.compiler/->compile-expr-opts`."
-  [destructured-fact {:keys [unroll-fact-destructuring] :as _compile-expr-opts}]
-  (cond
-    (and unroll-fact-destructuring
-         (keys-only-destructuring? destructured-fact))
-    (let [{ks :keys as-sym :as} destructured-fact]
-      ;; The `:as` local first, so a key's local of the same name shadows it, as in
-      ;; `clojure.core/destructure`.
-      (into (if as-sym
-              [{:target as-sym
-                :kind :fact}]
-              [])
-            (map (fn [k]
-                   {:target (if (simple-symbol? k)
-                              k
-                              (with-meta (symbol (name k)) (meta k)))
-                    :kind :key-lookup
-                    :fact-key (keyword (namespace k) (name k))}))
-            ks))
-
-    (simple-symbol? destructured-fact)
-    [{:target destructured-fact
-      :kind :fact}]
-
-    :else
-    [{:target destructured-fact
-      :kind :destructuring}]))
-
-(defn- ->fact-scope-bindings
-  "Returns the `let*` bindings, a flat vector of targets and inits, of `fact-scope-assignments`, see
-   `->fact-scope-assignments`, in order."
-  [fact-scope-assignments]
-  (into []
-        (mapcat (fn [{:keys [target kind fact-key accessor]}]
-                  [target (case kind
-                            (:fact :destructuring) '?__fact__
-                            :key-lookup (list fact-key '?__fact__)
-                            :field-accessor (list accessor '?__fact__))]))
-        fact-scope-assignments))
-
 (defn ^:internal ->nested-let-forms
-  "Returns `body` inside nested lets that bind `bindings`, a flat vector of targets and inits, in
-   order. Each run of pairs whose targets are simple symbols becomes one `let*`. Any other target,
-   such as a condition's `:args` destructuring that `->fact-destructuring-assignments` does not
-   unroll, keeps a `clojure.core/let` of its own. Returns `body` alone when there are no bindings."
+  "Returns `body` inside nested lets that bind `bindings`, a flat vector of locals and inits, in
+  order. Returns `body` alone when there are no bindings.
+
+  Each run of pairs whose locals are simple symbols becomes one `let*`. Any other pair keeps a
+  `clojure.core/let` of its own. Such a pair binds a destructuring form, such as a `:pattern` scope
+  entry.
+
+  See: `destructured-fact->locals`"
   [bindings body]
   (let [simple-target? (comp simple-symbol? first)]
     (->> bindings
@@ -407,133 +330,6 @@
     ;; syntax where clojure.core/== was supposed to be excluded explicitly.
     (boolean (or (#{'= '== 'clojure.core/= 'clojure.core/==} op)
                  (#{'clojure.core/= 'clojure.core/==} (qualify-when-sym op))))))
-
-(defn- ->constraint-new-variable-bindings
-  "Returns `{:variables :values}` when `constraint` is an equality, see `equality-expression?`, with
-  ?variables not in `bound-variables`: `:variables` the set of those variables, and `:values` a
-  vector of its other args, in order. Else nil.
-
-  A ?variable already in `bound-variables` is left in `:values`, like any other arg, eg. with `?x`
-  bound:
-
-  `(= ?y ?x v)` returns: `{:variables #{?y} :values [?x v]}`
-
-  `:values` is empty when the equality has no other args. See `->analyzed-constraints` for how a
-  constraint is analyzed from it."
-  [constraint bound-variables]
-  (when (equality-expression? constraint)
-    (let [variables (into #{}
-                          (filter (fn [item]
-                                    (and (is-variable? item)
-                                         (not (bound-variables item)))))
-                          constraint)]
-      (when (seq variables)
-        {:variables variables
-         :values (into [] (remove variables) (rest constraint))}))))
-
-(defn- add-analyzed-constraint
-  "Returns `acc`, the state of `->analyzed-constraints` as it reduces a condition's constraints in
-  order, with the analysis of `constraint` added to its `:analyzed-constraints`. `acc` also holds
-  `:bound-variables`, the variables bound before `constraint`, and `:target->assignment`, the fact
-  scope assignment of each target still in scope. The variables that `constraint` binds are added
-  to `:bound-variables`, and shadow any target of the same name for the constraints after it, see
-  `compile-constraints`."
-  [{:keys [bound-variables target->assignment] :as acc} constraint]
-  (let [{:keys [variables values]} (->constraint-new-variable-bindings constraint bound-variables)
-        fact-scope-assignment (when (= 1 (count values))
-                                (get target->assignment (first values)))
-        analyzed-constraint (cond-> {:constraint constraint
-                                     :new-variables (or variables #{})
-                                     :values (or values [])}
-                              fact-scope-assignment
-                              (assoc :fact-scope-assignment fact-scope-assignment))]
-    (-> acc
-        (update :bound-variables into variables)
-        (update :target->assignment #(apply dissoc % variables))
-        (update :analyzed-constraints conj analyzed-constraint))))
-
-(defn- ->analyzed-constraints
-  "Returns a vector of a map for each of `constraints`, in order, with the constraint as
-  `:constraint`, and what `compile-constraints` compiles it from:
-
-   * `:new-variables` - the set of ?variables it binds, see `->constraint-new-variable-bindings`,
-  empty when it binds none, so it is a check.
-
-   * `:values` - the values it binds them to, see `->constraint-new-variable-bindings`, empty when
-  it binds none.
-
-   * `:fact-scope-assignment` - when it has one value, the assignment of `fact-scope-assignments`,
-  see `->fact-scope-assignments`, that binds that value, if any. Absent when the value is anything
-  else, such as an env key, a literal or a call, or a target that a constraint before it shadows by
-  binding a variable of the same name, e.g. the `?v` of `{:keys [?v]}` after `(= ?v v)` (NOTE: it is
-  not necessarily safe in general to have a fact key name starting with ?, but it is at least
-  handled gracefully here).
-
-   `bound-variables` are the variables bound before the first constraint, such as a join's ancestor
-  bindings. The constraints after one only compare the variables it binds, and do not bind them
-  again, see: https://github.com/cerner/clara-rules/issues/417"
-  [{:keys [constraints fact-scope-assignments bound-variables]}]
-  (let [;; The symbols a `:destructuring` assignment binds are not known, so it may shadow any
-        ;; assigned before it.
-        target->assignment (reduce (fn add-assignment [acc {:keys [target kind] :as assignment}]
-                                     (if (= :destructuring kind)
-                                       {}
-                                       (assoc acc target assignment)))
-                                   {}
-                                   fact-scope-assignments)]
-    (->> constraints
-         (reduce add-analyzed-constraint
-                 {:bound-variables bound-variables
-                  :target->assignment target->assignment
-                  :analyzed-constraints []})
-         :analyzed-constraints)))
-
-(defn- compile-constraints
-  "Returns the form that checks `analyzed-constraints`, a condition's constraints, see
-   `->analyzed-constraints`, in order, and returns `?__bindings__` with the variables they bind, or
-   nil when one fails.
-
-   * A constraint with new variables binds each of them to its first value, and is a check that its
-     values are equal when it has more than one. It throws when it has no value, e.g. `(= ?a ?b)`
-     with neither bound.
-
-   * Any other constraint is a check that it is truthy. An empty constraint is skipped."
-  [analyzed-constraints]
-  (if (empty? analyzed-constraints)
-    '?__bindings__
-    (let [[{:keys [constraint new-variables values]} & rest-constraints] analyzed-constraints
-          compiled-rest (compile-constraints rest-constraints)]
-
-      (when (and (seq new-variables)
-                 (empty? values))
-        (throw (ex-info (format "Malformed variable binding for %s. No associated value."
-                                new-variables)
-                        {:variables (map keyword new-variables)})))
-
-      (cond
-        (seq new-variables)
-        ;; Each variable is bound to the first value. Any other values are then checked equal to
-        ;; it, so which value is bound does not matter: (= ?x value-1 value-2) binds ?x to
-        ;; value-1, and checks that value-1 and value-2 are equal.
-        ;;
-        ;; Every target is a simple symbol, so `let*`, which skips macroexpansion.
-        (let [first-value (first values)]
-          `(let* [~@(mapcat (fn [variable] [variable first-value]) new-variables)
-                  ;; Shadows ?__bindings__ with the variables bound here added.
-                  ~'?__bindings__ (assoc ~'?__bindings__
-                                         ~@(mapcat (juxt keyword identity) new-variables))]
-             ~(if (> (count values) 1)
-                `(if ~(cons '= values) ~compiled-rest nil)
-                compiled-rest)))
-
-        ;; An empty constraint checks nothing.
-        (empty? constraint)
-        compiled-rest
-
-        ;; It binds no variable, so it is a check that it is truthy. That includes an equality
-        ;; whose variables are all bound already, which compares them.
-        :else
-        `(if ~constraint ~compiled-rest nil)))))
 
 (defn- reduce-leaves
   "Reduces `f` over the leaves of `form`, every value at any depth within it that is not a
@@ -620,205 +416,561 @@
                      :node-id node-id
                      :fn-type fn-type}))))
 
-(defn- ->fact-scope-assignments
-  "Returns the fact scope assignments of `expr-input`, an alpha or join filter expr input, see
-   `->alpha-node-expr` and `->join-filter-expr-form`: a vector of what binds each name in scope for
-   its `constraints` from its fact `?__fact__`, in order. Each is a map of `:target`, the symbol or
-   destructuring form it binds, and `:kind`, how:
+(def ^:private fact-source
+  "The source of a local bound to the fact itself: the empty path into the fact."
+  {:kind :fact-path
+   :fact-path []})
 
-   * `:fact` - the target is bound to the fact itself, such as an `:as` local, a symbol `:args`, or
-     `this`.
-   * `:key-lookup` - the target is bound to the fact's value under `:fact-key`, such as an
-     unrolled `{:keys [k]}`.
-   * `:field-accessor` - the target is bound to a field of the fact by `:accessor`, a record field
-     or bean property accessor.
-   * `:destructuring` - the target is a destructuring form, bound to the fact by
-     `clojure.core/let`.
+(defn- source->form
+  "Returns the form that evaluates to the value of `source`, the source of a scope entry. It reads
+  one of the params of a generated fn: `?__env__`, `?__fact__`, `?__element-bindings__`,
+  `?__token__`, or the `?__token-bindings__` local.
 
-   With `destructured-fact`, the condition's first `:args`, see `->fact-destructuring-assignments`.
-   Else `this` is bound to the fact, and each field of the fact type `type` that the constraints use
-   by its accessor. See `->fact-scope-bindings` for the `let*` bindings."
+  A `:fact-path` looks up each of its keys in turn, starting from the fact. A keyword key is looked
+  up by invoking it, any other key by `clojure.core/get`.
+
+  See: `->alpha-expr-analysis` for the kinds of sources."
+  [{:keys [kind] :as source}]
+  (case kind
+    :env-key (list (:env-key source) '?__env__)
+    :fact-path (reduce (fn add-key-lookup [form k]
+                         (if (keyword? k)
+                           (list k form)
+                           (list `get form k)))
+                       '?__fact__
+                       (:fact-path source))
+    :fact-field (list (:accessor source) '?__fact__)
+    :element-binding-key (list (:element-binding-key source) '?__element-bindings__)
+    :token-bindings (list :bindings '?__token__)
+    :token-binding-key (list (:token-binding-key source) '?__token-bindings__)))
+
+(defn- scope->let-bindings
+  "Returns the `let*` bindings, a flat vector of locals and inits, that bind the entries of `scope`
+  in order. A `:pattern` entry binds its destructuring form, which `->nested-let-forms` puts in a
+  `clojure.core/let` of its own.
+
+  See: `->alpha-expr-analysis` for scope entries."
+  [scope]
+  (into []
+        (mapcat (fn [{:keys [local pattern source]}]
+                  [(or local pattern) (source->form source)]))
+        scope))
+
+(defn- ->key-lookup-locals
+  "Returns a scope entry for each key of `ks`. Each entry binds a local named by the key's name to
+  the value under the keyword of that name. `source-kind` names the map that holds the value, such
+  as `:env-key` for the env. The source holds the keyword under `source-kind` too.
+
+  The local and the keyword take the key's name alone, as `{:keys [...]}` destructuring of
+  `(symbol (name k))` did. So a key may be a keyword or a symbol. A simple keyword, the usual key, is
+  its own lookup, so only other keys pay to intern a keyword."
+  [source-kind ks]
+  (into []
+        (map (fn [k]
+               (let [lookup (if (simple-keyword? k)
+                              k
+                              (keyword (name k)))]
+                 {:local (symbol (name lookup))
+                  :source {:kind source-kind
+                           source-kind lookup}})))
+        ks))
+
+(defn- ->env-locals
+  "Returns the scope entries that bind a local for each key of `env`, the production's env."
+  [env]
+  (->key-lookup-locals :env-key (keys env)))
+
+(defn- ->token-binding-locals
+  "Returns the scope entries that bind a local for each of `binding-keys` to its value in the
+  `:bindings` of `?__token__`. The first entry binds those bindings to `?__token-bindings__`.
+  Returns an empty vector when there are no `binding-keys`."
+  [binding-keys]
+  (if (seq binding-keys)
+    (into [{:local '?__token-bindings__
+            :source {:kind :token-bindings}}]
+          (->key-lookup-locals :token-binding-key binding-keys))
+    []))
+
+(defn- destructured-fact->locals
+  "Returns the scope entries that a condition's fact destructuring form `destructured-fact` binds
+  from the fact.
+
+  A `destructured-map` is unrolled if both `:unroll-fact-destructuring` (from `compile-expr-opts`)
+  and `keys-only-destructuring?` are true:
+
+  * The `:as` local comes first, bound to the fact.
+
+  * Each key's local follows, bound to the fact's value under the key. A key `ns/k` binds the local
+  `k` to the value under `:ns/k`. A key's local shadows an `:as` local of the same name, as in
+  `clojure.core/destructure`.
+
+  Each local keeps its metadata, such as a type hint. Unrolling assumes the fact is a map. Unlike
+  `clojure.core/destructure`, it does not convert a fact that is a seq to a map.
+
+  A simple symbol is a local bound to the fact. Any other `destructured-fact` is a `:pattern` entry
+  bound to the fact.
+
+  Each local's source is a `:fact-path`.
+
+  See:
+
+  * `->alpha-expr-analysis` for scope entries and sources.
+
+  * `clara.rules.compiler/->compile-expr-opts` for `compile-expr-opts`."
+  [destructured-fact {:keys [unroll-fact-destructuring] :as _compile-expr-opts}]
+  (cond
+    (and unroll-fact-destructuring
+         (keys-only-destructuring? destructured-fact))
+    (let [{ks :keys as-sym :as} destructured-fact]
+      (into (if as-sym
+              [{:local as-sym
+                :source fact-source}]
+              [])
+            (map (fn [k]
+                   {:local (if (simple-symbol? k)
+                             k
+                             (-> (name k)
+                                 symbol
+                                 (with-meta (meta k))))
+                    :source {:kind :fact-path
+                             :fact-path [(keyword (namespace k) (name k))]}}))
+            ks))
+
+    (simple-symbol? destructured-fact)
+    [{:local destructured-fact
+      :source fact-source}]
+
+    :else
+    [{:pattern destructured-fact
+      :source fact-source}]))
+
+(defn- ->fact-locals
+  "Returns the scope entries that the alpha or join filter `expr-input` binds from its fact.
+
+  With the condition's `destructured-fact` they are its `destructured-fact->locals`. Else `this` is
+  bound to the fact. Each field of the fact type `type` that the constraints use is then bound by
+  its accessor, a record field, or bean property accessor.
+
+  For scope entries and sources, see: `->alpha-expr-analysis`"
   [{:keys [type destructured-fact constraints] :as _expr-input}
    compile-expr-opts]
   (if destructured-fact
-    (->fact-destructuring-assignments destructured-fact compile-expr-opts)
+    (destructured-fact->locals destructured-fact compile-expr-opts)
     (->> constraints
          (field-name->accessors-used type)
-         (into [{:target 'this
-                 :kind :fact}]
+         (into [{:local 'this
+                 :source fact-source}]
                (map (fn [[field-name accessor]]
-                      {:target field-name
-                       :kind :field-accessor
-                       :accessor accessor}))))))
+                      {:local field-name
+                       :source {:kind :fact-field
+                                :accessor accessor}}))))))
+
+(defn- resolve-value-source
+  "Returns the source of `value`, a value that a unification binds its variables to.
+
+  `enclosing-scope` is the scope that encloses the unification, a vector of entries, innermost last.
+  It is the analysis's scope entries, then a local for each variable that the constraints before
+  the unification bind.
+
+  A symbol is looked up in `enclosing-scope` from the innermost entry out. The first entry that may bind it
+  decides its source:
+
+  * A local of its name gives the symbol that local's source.
+
+  * A `:pattern` gives the symbol the source `{:kind :unknown}`. The pattern's locals are not known,
+    so it may bind the symbol.
+
+  Any other value has the source `{:kind :expr}`, since evaluating it runs code. That includes a
+  literal, a call, and a symbol that no entry binds, such as a var."
+  [enclosing-scope value]
+  (or (when (symbol? value)
+        (some (fn [{:keys [local pattern source]}]
+                (cond
+                  pattern {:kind :unknown}
+                  (= value local) source))
+              (rseq enclosing-scope)))
+      {:kind :expr}))
+
+(defn- ->analyzed-constraint
+  "Returns the analysis of `constraint`, a map of `:form`, the constraint itself, and `:kind`:
+
+  * `:unification` - an equality, see `equality-expression?`, with ?variables not in
+  `bound-variables`. It binds `:variables`, those ?variables in order, to the first of `:values`. It
+  also checks that `:values` are equal when it has more than one. Each value is a map of its `:form`
+  and its `:source`, see `resolve-value-source` for `enclosing-scope`.
+
+  * `:empty` - an empty constraint, which checks nothing.
+
+  * `:check` - any other constraint, which checks that it is truthy. That includes an equality whose
+  ?variables are all bound already, which compares them.
+
+  A ?variable in `bound-variables` is a value like any other arg. With `?x` bound, `(= ?y ?x v)`
+  binds `?y` to `?x`, and checks that `?x` and `v` are equal.
+
+  Throws for a unification with no values, e.g. `(= ?a ?b)` with neither bound."
+  [{:keys [bound-variables enclosing-scope]} constraint]
+  (let [variables (when (equality-expression? constraint)
+                    (into []
+                          (comp (filter is-variable?)
+                                (remove bound-variables)
+                                (distinct))
+                          constraint))]
+    (cond
+      (seq variables)
+      (let [variable-set (set variables)
+            values (into []
+                         (comp (remove variable-set)
+                               (map (fn [value]
+                                      {:form value
+                                       :source (resolve-value-source enclosing-scope value)})))
+                         (rest constraint))]
+        (when (empty? values)
+          (throw (ex-info (format "Malformed variable binding for %s. No associated value."
+                                  variables)
+                          {:variables (mapv keyword variables)})))
+        {:form constraint
+         :kind :unification
+         :variables variables
+         :values values})
+
+      (empty? constraint)
+      {:form constraint
+       :kind :empty}
+
+      :else
+      {:form constraint
+       :kind :check})))
+
+(defn- put-output-entry
+  "Returns `output` with `entry` in place of the entry of its `:variable-key`, or added last when it
+  has none."
+  [output {:keys [variable-key] :as entry}]
+  (if-let [index (->> output
+                      (keep-indexed (fn [index other-entry]
+                                      (when (= variable-key (:variable-key other-entry))
+                                        index)))
+                      first)]
+    (assoc output index entry)
+    (conj output entry)))
+
+(defn- add-analyzed-constraint
+  "Returns `acc`, the state of `->constraints-analysis` as it reduces the constraints in order, with
+  `constraint` analyzed, see `->analyzed-constraint`.
+
+  A unification's variables are bound for the constraints after it:
+
+  * They join `:bound-variables`, so a later equality only compares them.
+
+  * Their locals join `:enclosing-scope`, innermost, with the source of the first value. So a
+    local of a variable shadows an entry of its name for the constraints after it.
+
+  * Each replaces or adds its entry in `:output`."
+  [acc constraint]
+  (let [{:keys [kind variables values] :as analyzed-constraint} (->analyzed-constraint acc
+                                                                                       constraint)
+        acc (update acc :constraints conj analyzed-constraint)]
+    (if (= :unification kind)
+      (let [source (:source (first values))]
+        (reduce (fn bind-variable [acc variable]
+                  (-> acc
+                      (update :bound-variables conj variable)
+                      (update :enclosing-scope conj {:local variable
+                                                     :source source})
+                      (update :output put-output-entry {:variable-key (keyword variable)
+                                                        :form variable
+                                                        :source source})))
+                acc
+                variables))
+      acc)))
+
+(defn- ->constraints-analysis
+  "Returns the `:constraints` and `:output` of an analysis, see `->alpha-expr-analysis`, for
+  `constraints` in order.
+
+  * `scope` - the scope entries in scope for the first constraint.
+
+  * `bound-variables` - the set of ?variables bound before the first constraint, such as a join's
+    ancestor bindings. A constraint only compares them, and does not bind them again. See:
+    https://github.com/cerner/clara-rules/issues/417
+
+  * `output` - the output entries before the first constraint."
+  [{:keys [scope constraints bound-variables output]}]
+  (-> (reduce add-analyzed-constraint
+              {:bound-variables bound-variables
+               :enclosing-scope scope
+               :constraints []
+               :output output}
+              constraints)
+      (select-keys [:constraints :output])))
 
 (defn- ->alpha-expr-analysis
-  "Returns the analysis of `alpha-expr-input`, see `->alpha-node-expr`, which both the alpha node's
-  form and its expr spec are built from: its `:fact-scope-assignments`, see
-  `->fact-scope-assignments`, and its `:analyzed-constraints`, see `->analyzed-constraints`."
-  [{:keys [constraints] :as alpha-expr-input}
+  "Returns the analysis of `alpha-expr-input`, which both the alpha node's form and its expr spec
+  are rendered from. Neither makes a decision of its own about scope or order. It is a map of:
+
+  * `:scope` - a vector of the entries the fn binds before its constraints, in order. An entry is
+  `{:local sym :source source}`, or `{:pattern form :source source}` for a destructuring form whose
+  locals are not known. The env's keys come first, then the fact's locals, so a fact local shadows
+  an env key.
+
+  * `:constraints` - a vector of the analysis of each constraint, in order, see
+  `->analyzed-constraint`.
+
+  * `:output` - a vector of what the fn returns when the fact meets the constraints: the binding of
+  each variable. An entry is `{:variable-key k :form form :source source}`, with `:form` the local
+  or param that holds its value. The fact binding comes first, under `result-binding`. A variable
+  that a constraint binds follows. When it is the fact binding's variable, it replaces that entry.
+
+  A source says where a value comes from:
+
+  * `{:kind :env-key :env-key k}` - the env's value under the keyword `k`.
+
+  * `{:kind :fact-path :fact-path path}` - the value found by looking up each key of `path` in turn,
+  starting from the fact. An empty path is the fact itself.
+
+  * `{:kind :fact-field :accessor sym}` - a field of the fact, read by its accessor.
+
+  * `{:kind :unknown}` and `{:kind :expr}` - only for a value, see `resolve-value-source`.
+
+  A join filter's analysis adds sources for its other params, see `->join-filter-expr-analysis`.
+
+  See:
+
+  * `->alpha-node-expr` for `alpha-expr-input`.
+
+  * `clara.rules.compiler/->compile-expr-opts` for `compile-expr-opts`."
+  [{:keys [constraints result-binding env] :as alpha-expr-input}
    compile-expr-opts]
-  (let [fact-scope-assignments (->fact-scope-assignments alpha-expr-input compile-expr-opts)
-        analyzed-constraints (->analyzed-constraints {:constraints constraints
-                                                      :fact-scope-assignments fact-scope-assignments
-                                                      :bound-variables #{}})]
-    {:fact-scope-assignments fact-scope-assignments
-     :analyzed-constraints analyzed-constraints}))
+  (let [scope (into (->env-locals env)
+                    (->fact-locals alpha-expr-input compile-expr-opts))]
+    (into {:scope scope}
+          (->constraints-analysis {:scope scope
+                                   :constraints constraints
+                                   :bound-variables #{}
+                                   :output (if result-binding
+                                             [{:variable-key result-binding
+                                               :form '?__fact__
+                                               :source fact-source}]
+                                             [])}))))
+
+(defn- constraints->form
+  "Returns the form that runs the analyzed `constraints` in order around `body`, or nil when one
+  fails. A unification binds its variables with `let*`, and an `if` checks that its values are equal
+  when it has more than one. A check is an `if`. An empty constraint adds nothing.
+
+  See: `->analyzed-constraint`"
+  [constraints body]
+  (reduce (fn wrap-in-constraint [inner {:keys [form kind variables values]}]
+            (case kind
+              :empty inner
+              :check `(if ~form ~inner nil)
+              :unification (let [value-forms (mapv :form values)
+                                 first-value (first value-forms)]
+                             ;; Each variable is bound to the first value. Any other values are then
+                             ;; checked equal to it, so which value is bound does not matter.
+                             `(let* [~@(mapcat (fn [variable] [variable first-value]) variables)]
+                                ~(if (next value-forms)
+                                   `(if ~(cons '= value-forms) ~inner nil)
+                                   inner)))))
+          body
+          (rseq constraints)))
+
+(defn- output->form
+  "Returns the map literal of the analyzed `output`: each entry's variable key to its `:form`."
+  [output]
+  (into {}
+        (map (juxt :variable-key :form))
+        output))
 
 (defn- alpha-expr-analysis->form
-  "Returns the form of the alpha node fn that `alpha-expr-input` describes, see
-   `->alpha-node-expr`, built from its analysis, see `->alpha-expr-analysis`."
-  [{:keys [type node-id result-binding env] :as _alpha-expr-input}
-   {:keys [fact-scope-assignments analyzed-constraints]}]
-  (let [;; Initial bindings used in the return of the compiled condition expresion.
-        initial-bindings (if result-binding {result-binding '?__fact__} {})
-        fn-name (mk-node-fn-name "AlphaNode" node-id "AE")]
-    `(fn* ~fn-name [~(add-meta '?__fact__ type)
-                    ~'?__env__]
-          ~(->nested-let-forms (-> (->keyword-lookup-bindings '?__env__ (keys env))
-                                   (into (->fact-scope-bindings fact-scope-assignments))
-                                   (conj '?__bindings__ initial-bindings))
-                               (compile-constraints analyzed-constraints)))))
+  "Returns the form of the alpha node fn rendered from `alpha-expr-analysis`. It binds the `:scope`,
+  runs the `:constraints`, and returns the `:output` as a map. `alpha-expr-input` gives only the
+  fact type, which hints the fact param, and the node id, which names the fn.
 
-(defn- ->fact-lookup-binding
-  "Returns `[variable fact-scope-assignment]` when `analyzed-constraint`, see
-   `->analyzed-constraints`, does nothing but bind one new ?variable to the fact or to the fact's
-   value under a key, e.g. `(= ?v v)`, else nil."
-  [{:keys [new-variables values fact-scope-assignment]}]
-  (when (and (= 1 (count new-variables))
-             (= 1 (count values))
-             (contains? #{:fact :key-lookup} (:kind fact-scope-assignment)))
-    [(first new-variables) fact-scope-assignment]))
+  See:
 
-(defn- alpha-expr-analysis->fact-lookup-bindings-spec
-  "Returns the fact lookup bindings expr spec, see `clara.rules.schema/expr-spec?`, of the alpha
-   node that `alpha-expr-input` describes, built from its analysis, see `->alpha-expr-analysis`,
-   when its fn only binds variables, so it needs no eval, else nil. It is built from the same
-   analysis as the form, see `alpha-expr-analysis->form`, so the spec describes the fn the form
-   would. See `->fact-lookup-bindings-fn`.
+  * `->alpha-expr-analysis` for `alpha-expr-analysis`.
 
-   An alpha expr input qualifies when each of its constraints binds one new ?variable to one value
-   that a fact scope assignment binds to the fact or to the fact's value under a key, such as
-   `(= ?v v)`. For example, for these conditions:
+  * `->alpha-node-expr` for `alpha-expr-input`."
+  [{:keys [type node-id] :as _alpha-expr-input}
+   {:keys [scope constraints output] :as _alpha-expr-analysis}]
+  `(fn* ~(mk-node-fn-name "AlphaNode" node-id "AE")
+        [~(add-meta '?__fact__ type)
+         ~'?__env__]
+        ~(->nested-let-forms (scope->let-bindings scope)
+                             (constraints->form constraints (output->form output)))))
 
-   * `[:a]`, `[?a <- :a]`, or any other condition with no constraints, such as `[:a [[x y]]]`,
-     qualify, for any `compile-expr-opts`. Its fact destructuring binds nothing that is used, so
-     the spec skips it. That makes the spec slightly more permissive than the form: a fact the
-     form would fail to destructure, e.g. a record for `[[x y]]`, does not throw.
-   * `[:a [{:keys [v]}] (= ?v v)]` qualifies only when the `:unroll-fact-destructuring` of
-     `compile-expr-opts` is true. Else its destructuring is a `:destructuring` assignment, whose
-     symbols are not known.
-   * `[:a [{:keys [v]}] (= ?v v) (pos? v)]` does not, since `(pos? v)` is a check.
-   * `[:a [{:keys [v]}] (= ?v limit)]` does not, since `limit`, e.g. an env key, is not bound by a
-     fact scope assignment.
-   * `[Rec (= ?f f)]` does not, since a record field `f` is bound by its accessor."
-  [{:keys [result-binding] :as _alpha-expr-input} {:keys [analyzed-constraints]}]
-  (let [;; The generated form binds a constraint's variable over the fact binding's, so a
-        ;; constraint that binds that variable has no spec.
-        result-variable (some-> result-binding name symbol)
-        ;; A `:destructuring` assignment needs no check of its own. Its symbols are not known, so no
-        ;; constraint has a `:fact-scope-assignment`, and any constraint has no spec. With no
-        ;; constraints, nothing uses its symbols, so the spec skips it.
-        add-fact-lookup-binding
-        (fn add-fact-lookup-binding [acc analyzed-constraint]
-          (let [[variable {:keys [kind fact-key]}] (->fact-lookup-binding analyzed-constraint)]
-            (if (and variable
-                     (not= result-variable variable))
-              (let [variable-key (keyword variable)]
-                (if (= :fact kind)
-                  (update acc :fact-bindings conj variable-key)
-                  (update acc :lookup-bindings conj [variable-key fact-key])))
-              (reduced nil))))
-        spec-bindings (reduce add-fact-lookup-binding
-                              {:fact-bindings (if result-binding [result-binding] [])
-                               :lookup-bindings []}
-                              analyzed-constraints)]
-    (when spec-bindings
-      ;; A symbol for the kind, so a version that predates expr specs fails to eval it, see
-      ;; `clara.rules.schema/expr-spec?`.
-      (into {:clara.rules.compiler/expr-spec
-             'clara.rules.compiler.expr-spec-kind/fact-lookup-bindings}
-            spec-bindings))))
+(defn- binds-only?
+  "Returns true when `analyzed-constraint` checks nothing: it is empty, or a unification with one
+  value."
+  [{:keys [kind values] :as _analyzed-constraint}]
+  (case kind
+    :empty true
+    :unification (= 1 (count values))
+    :check false))
+
+(defn- alpha-expr-analysis->expr-spec
+  "Returns the fact lookup bindings expr spec rendered from `alpha-expr-analysis`, when its fn needs
+  no eval. Else nil.
+
+  The fn needs no eval when its constraints check nothing and its whole output comes from fact
+  paths. Then it only returns the `:output`. The spec's `:bindings` map each variable key of the
+  `:output` to its fact path. The fn skips the `:scope` and the `:constraints`.
+
+  For example, for these conditions:
+
+  * `[:a]`, `[?a <- :a]`, or any other condition with no constraints, such as `[:a [[x y]]]`, get a
+    spec. Nothing uses the fact destructuring's locals, so the spec skips it. That makes the spec
+    slightly more permissive than the form. A fact the form would fail to destructure, e.g. a
+    record for `[[x y]]`, does not throw.
+
+  * `[:a [{:keys [v]}] (= ?v v) (= ?w ?v)]` gets one when the `:unroll-fact-destructuring` of
+    `compile-expr-opts` is true. Both `?v` and `?w` are bound to the path `[:v]`. When it is false,
+    the destructuring is a `:pattern`, so the source of `v` is unknown.
+
+  * `[:a [{:keys [v]}] (= ?v v) (pos? v)]` does not, since `(pos? v)` is a check.
+
+  * `[:a [{:keys [v]}] (= ?v limit)]` does not, when `limit` is an env key or a var.
+
+  * `[Rec (= ?f f)]` does not, since a record field `f` is read by its accessor.
+
+  See:
+
+  * `->alpha-expr-analysis` for `alpha-expr-analysis`.
+
+  * `->fact-lookup-bindings-fn` for the fn the spec describes.
+
+  * `clara.rules.schema/expr-spec?`"
+  [{:keys [constraints output] :as _alpha-expr-analysis}]
+  (when (and (every? binds-only? constraints)
+             (every? (comp #{:fact-path} :kind :source) output))
+    ;; A symbol for the kind, so a version that predates expr specs fails to eval it, see
+    ;; `clara.rules.schema/expr-spec?`.
+    {:clara.rules.compiler/expr-spec 'clara.rules.compiler.expr-spec-kind/fact-lookup-bindings
+     :bindings (into {}
+                     (map (fn [{:keys [variable-key source]}]
+                            [variable-key (:fact-path source)]))
+                     output)}))
 
 (defn ^:internal ->alpha-node-expr
-  "Returns the node expression of the alpha node that `alpha-expr-input` describes: its expr spec
-   when it has one, see `alpha-expr-analysis->fact-lookup-bindings-spec`, else the form of its fn,
-   see `alpha-expr-analysis->form`. It is analyzed once for both, see `->alpha-expr-analysis`.
+  "Returns the node expression of the alpha node that `alpha-expr-input` describes. It is the
+  node's expr spec when its fn needs no eval, else the form of its fn. Both are rendered from one
+  analysis.
 
-   The fn takes the fact and the env, and returns the bindings that `constraints` make, with the
-   fact under `result-binding` when given, or nil when the fact fails a constraint.
-   `alpha-expr-input` is a map of:
+  The fn takes the fact and the env. It returns the bindings that `constraints` make, with the fact
+  under `result-binding` when given. It returns nil when the fact fails a constraint.
+  `alpha-expr-input` is a map of:
 
-   * `:type` - the condition's fact type.
-   * `:node-id` - the alpha node's id.
-   * `:destructured-fact` - the condition's first `:args`, optional, see
-     `->fact-scope-assignments`.
-   * `:constraints` - the condition's constraints.
-   * `:result-binding` - the variable the condition binds the fact to, optional.
-   * `:env` - the production's env, whose keys are bound by name.
+  * `:type` - the condition's fact type.
 
-   `compile-expr-opts` is described at `clara.rules.compiler/->compile-expr-opts`."
+  * `:node-id` - the alpha node's id.
+
+  * `:destructured-fact` - the condition's first `:args`, optional.
+
+  * `:constraints` - the condition's constraints.
+
+  * `:result-binding` - the variable the condition binds the fact to, optional.
+
+  * `:env` - the production's env, whose keys are bound by name.
+
+  See:
+
+  * `->alpha-expr-analysis`, `alpha-expr-analysis->expr-spec`, and `alpha-expr-analysis->form`.
+
+  * `clara.rules.compiler/->compile-expr-opts` for `compile-expr-opts`."
   [alpha-expr-input compile-expr-opts]
-  (let [analysis (->alpha-expr-analysis alpha-expr-input compile-expr-opts)]
-    (or (alpha-expr-analysis->fact-lookup-bindings-spec alpha-expr-input analysis)
-        (alpha-expr-analysis->form alpha-expr-input analysis))))
+  (let [alpha-expr-analysis (->alpha-expr-analysis alpha-expr-input compile-expr-opts)]
+    (or (alpha-expr-analysis->expr-spec alpha-expr-analysis)
+        (alpha-expr-analysis->form alpha-expr-input alpha-expr-analysis))))
+
+(defn- fact-key->lookup-fn
+  "Returns the fn that looks up the key `k` in a value: the keyword itself, else by
+  `clojure.core/get`."
+  [k]
+  (if (keyword? k)
+    k
+    (fn get-fact-key [x]
+      (get x k))))
+
+(defn- fact-path->lookup-fn
+  "Returns the fn that looks up each key of `fact-path` in turn, starting from the fact it is
+  called with. An empty path returns the fact."
+  [fact-path]
+  (case (count fact-path)
+    0 identity
+    1 (fact-key->lookup-fn (first fact-path))
+    (let [lookup-fns (mapv fact-key->lookup-fn fact-path)]
+      (fn lookup-fact-path [fact]
+        (reduce (fn lookup-fact-key [x lookup-fn]
+                  (lookup-fn x))
+                fact
+                lookup-fns)))))
 
 (defn ^:internal ->fact-lookup-bindings-fn
   "Returns the alpha node fn, of a fact and the env, that the fact lookup bindings expr spec
-   `expr-spec` describes. The fn returns a map of each variable of `:fact-bindings`, a vector of
-   variable keywords, to the fact, and of each variable of `:lookup-bindings`, a vector of
-   `[variable-keyword key]`, to the fact's value under `key`, looked up by invoking the keyword.
-   It never returns nil, since the condition has no test.
+  `expr-spec` describes. Its `:bindings` map each variable key to a fact path. The fn returns a map
+  of each variable key to the value found by looking up each key of its path in turn, starting
+  from the fact. An empty path binds the fact itself. A keyword key is looked up by invoking it, as
+  a generated form does, and any other key by `clojure.core/get`. The fn never returns nil, since
+  the condition has no check.
 
-   The variables must be distinct. Up to 8, the most entries a map literal builds as an array map,
-   each count gets a fn of its own that builds its map as a literal, with no loop. More build it by
-   `into`. Each fn's name starts with the `AN-AE` of the alpha node fn forms that
-   `->alpha-node-expr` generates, so stack traces name the node type as they do for a generated
-   form."
-  [{:keys [fact-bindings lookup-bindings] :as expr-spec}]
-  (let [entries (into (mapv (fn [variable-key] [variable-key identity]) fact-bindings)
-                      lookup-bindings)
-        entry-count (count entries)
-        [[v1 k1] [v2 k2] [v3 k3] [v4 k4] [v5 k5] [v6 k6] [v7 k7] [v8 k8]] entries]
-    (when-not (= entry-count (count (into #{} (map first) entries)))
-      (throw (ex-info "A fact lookup bindings expr spec must bind distinct variables."
-                      {:expr-spec expr-spec})))
-    (case entry-count
+  Up to 8 bindings, each count gets a fn of its own that builds its map as a literal, with no loop.
+  8 entries are the most that a map literal builds as an array map. More are added in a loop to a
+  transient hash map, the kind of map a map literal of that many entries builds. Starting from a
+  hash map skips the copy that a transient array map makes when it grows past 8 entries.
+
+  Each fn's name starts with the `AN-AE` of the alpha node fn forms that `->alpha-node-expr`
+  generates. So stack traces name the node type as they do for a generated form."
+  [{:keys [bindings] :as _expr-spec}]
+  (let [entries (into []
+                      (map (fn [[variable-key fact-path]]
+                             [variable-key (fact-path->lookup-fn fact-path)]))
+                      bindings)
+        [[v1 f1] [v2 f2] [v3 f3] [v4 f4] [v5 f5] [v6 f6] [v7 f7] [v8 f8]] entries]
+    (case (count entries)
       0 (fn AN-AE-fact-lookup-bindings-0 [_fact _env]
           {})
       1 (fn AN-AE-fact-lookup-bindings-1 [fact _env]
-          {v1 (k1 fact)})
+          {v1 (f1 fact)})
       2 (fn AN-AE-fact-lookup-bindings-2 [fact _env]
-          {v1 (k1 fact) v2 (k2 fact)})
+          {v1 (f1 fact) v2 (f2 fact)})
       3 (fn AN-AE-fact-lookup-bindings-3 [fact _env]
-          {v1 (k1 fact) v2 (k2 fact) v3 (k3 fact)})
+          {v1 (f1 fact) v2 (f2 fact) v3 (f3 fact)})
       4 (fn AN-AE-fact-lookup-bindings-4 [fact _env]
-          {v1 (k1 fact) v2 (k2 fact) v3 (k3 fact) v4 (k4 fact)})
+          {v1 (f1 fact) v2 (f2 fact) v3 (f3 fact) v4 (f4 fact)})
       5 (fn AN-AE-fact-lookup-bindings-5 [fact _env]
-          {v1 (k1 fact) v2 (k2 fact) v3 (k3 fact) v4 (k4 fact) v5 (k5 fact)})
+          {v1 (f1 fact) v2 (f2 fact) v3 (f3 fact) v4 (f4 fact) v5 (f5 fact)})
       6 (fn AN-AE-fact-lookup-bindings-6 [fact _env]
-          {v1 (k1 fact) v2 (k2 fact) v3 (k3 fact) v4 (k4 fact) v5 (k5 fact) v6 (k6 fact)})
+          {v1 (f1 fact) v2 (f2 fact) v3 (f3 fact) v4 (f4 fact) v5 (f5 fact) v6 (f6 fact)})
       7 (fn AN-AE-fact-lookup-bindings-7 [fact _env]
-          {v1 (k1 fact) v2 (k2 fact) v3 (k3 fact) v4 (k4 fact) v5 (k5 fact) v6 (k6 fact)
-           v7 (k7 fact)})
+          {v1 (f1 fact) v2 (f2 fact) v3 (f3 fact) v4 (f4 fact) v5 (f5 fact) v6 (f6 fact)
+           v7 (f7 fact)})
       8 (fn AN-AE-fact-lookup-bindings-8 [fact _env]
-          {v1 (k1 fact) v2 (k2 fact) v3 (k3 fact) v4 (k4 fact) v5 (k5 fact) v6 (k6 fact)
-           v7 (k7 fact) v8 (k8 fact)})
-      (fn AN-AE-fact-lookup-bindings-n [fact _env]
-        (into {}
-              (map (fn [[variable-key lookup]]
-                     [variable-key (lookup fact)]))
-              entries)))))
+          {v1 (f1 fact) v2 (f2 fact) v3 (f3 fact) v4 (f4 fact) v5 (f5 fact) v6 (f6 fact)
+           v7 (f7 fact) v8 (f8 fact)})
+      (let [variable-keys (mapv first entries)
+            lookup-fns (mapv second entries)
+            entry-count (count entries)]
+        (fn AN-AE-fact-lookup-bindings-n [fact _env]
+          (loop [i 0
+                 bindings (transient PersistentHashMap/EMPTY)]
+            (if (< i entry-count)
+              (recur (inc i)
+                     (assoc! bindings (nth variable-keys i) ((nth lookup-fns i) fact)))
+              (persistent! bindings))))))))
 
 (defn ^:internal ->test-expr-form
   "Returns the form of a test node's fn, of a token and the env. The fn returns whether every one of
-   `constraints` holds, with the token's bindings that they use and the env's keys bound by name. A
-   binding shadows an env key of the same name. `test-expr-input` is a map of:
+  `constraints` holds. The env's keys and the token's bindings that the constraints use are bound
+  by name, the bindings last. So a binding shadows an env key of the same name.
+  `test-expr-input` is a map of:
 
-   * `:node-id` - the test node's id.
-   * `:constraints` - the test condition's constraints.
-   * `:env` - the production's env.
+  * `:node-id` - the test node's id.
 
-   `compile-expr-opts` is described at `clara.rules.compiler/->compile-expr-opts`."
+  * `:constraints` - the test condition's constraints.
+
+  * `:env` - the production's env.
+
+  See: `clara.rules.compiler/->compile-expr-opts` for `compile-expr-opts`."
   [{:keys [node-id constraints env] :as _test-expr-input} _compile-expr-opts]
   (let [binding-keys (variables-as-keywords constraints)
         fn-name (mk-node-fn-name "TestNode" node-id "TE")]
@@ -826,26 +978,29 @@
     ;; however since the contract is that of arbitrary clojure there is nothing preventing users
     ;; from defining tests that look outside the Session here. In such event, those without bound variables,
     ;; we can avoid the bindings entirely.
-    ;; The env is bound before the token's bindings, so a binding shadows an env key of its name.
     `(fn* ~fn-name [~'?__token__ ~'?__env__]
-          ~(->nested-let-forms (into (->keyword-lookup-bindings '?__env__ (keys env))
-                                     (->token-binding-lookups binding-keys))
-                               `(and ~@constraints)))))
+          ~(-> (->env-locals env)
+               (into (->token-binding-locals binding-keys))
+               scope->let-bindings
+               (->nested-let-forms `(and ~@constraints))))))
 
 (defn ^:internal ->action-expr-form
   "Returns the form of an RHS fn, `(fn* action-name [?__token__ ?__env__] body)`. The body runs
-   `rhs` with the token's bindings in `binding-keys` that `rhs` uses, and the env's keys, bound by
-   name. An env key shadows a binding of the same name.
+  `rhs`. The env's keys and the token's bindings in `binding-keys` that `rhs` uses are bound by
+  name, the bindings last. So a binding shadows an env key of the same name, as in a test.
 
-   `clara.rules/defrule` splices the params and body into an arity of the rule's var, so that shape
-   is relied on. `action-expr-input` is a map of:
+  `clara.rules/defrule` splices the params and body into an arity of the rule's var, so that shape
+  is relied on. `action-expr-input` is a map of:
 
-   * `:action-name` - the fn's name.
-   * `:binding-keys` - the variables, as keywords, that the production's LHS binds.
-   * `:rhs` - the production's RHS form.
-   * `:env` - the production's env.
+  * `:action-name` - the fn's name.
 
-   `compile-expr-opts` is described at `clara.rules.compiler/->compile-expr-opts`."
+  * `:binding-keys` - the variables, as keywords, that the production's LHS binds.
+
+  * `:rhs` - the production's RHS form.
+
+  * `:env` - the production's env.
+
+  See: `clara.rules.compiler/->compile-expr-opts` for `compile-expr-opts`."
   [{:keys [action-name binding-keys rhs env] :as _action-expr-input} _compile-expr-opts]
   (let [;; Avoid creating let bindings in the compile code that aren't actually used in the body.
         ;; The bindings only exist in the scope of the RHS body, not in any code called by it,
@@ -859,76 +1014,128 @@
                             binding-keys)]
     ;; similar to test nodes, nothing in the contract of an RHS enforces that bound variables must be used.
     ;; similarly we will not bind anything in this event, and thus the let block would be superfluous.
-    ;; The token's bindings are bound before the env, so an env key shadows a binding of its name, as
-    ;; when both were destructured in the fn's params in that order.
     `(fn* ~action-name [~'?__token__ ~'?__env__]
-          ~(->nested-let-forms (into (->token-binding-lookups token-binding-keys)
-                                     (->keyword-lookup-bindings '?__env__ (keys env)))
-                               rhs))))
+          ~(-> (->env-locals env)
+               (into (->token-binding-locals token-binding-keys))
+               scope->let-bindings
+               (->nested-let-forms rhs)))))
 
 (defn ^:internal ->accum-expr-form
   "Returns the form of the fn that builds an accumulator node's accumulator. The fn takes the env
-   and returns the value of the `accum` expression, with the env's keys bound by name.
-   `accum-expr-input` is a map of:
+  and returns the value of the `accum` expression, with the env's keys bound by name.
+  `accum-expr-input` is a map of:
 
-   * `:node-id` - the accumulator node's id.
-   * `:node-type` - the node's type, a key of `eng/node-type->abbreviated-type`.
-   * `:accum` - the accumulator expression.
-   * `:env` - the production's env.
+  * `:node-id` - the accumulator node's id.
 
-   `compile-expr-opts` is described at `clara.rules.compiler/->compile-expr-opts`."
+  * `:node-type` - the node's type, a key of `eng/node-type->abbreviated-type`.
+
+  * `:accum` - the accumulator expression.
+
+  * `:env` - the production's env.
+
+  See: `clara.rules.compiler/->compile-expr-opts` for `compile-expr-opts`."
   [{:keys [node-id node-type accum env] :as _accum-expr-input} _compile-expr-opts]
   (let [;; AccE will stand for AccumExpr
         fn-name (mk-node-fn-name node-type node-id "AccE")]
     `(fn* ~fn-name [~'?__env__]
-          ~(->nested-let-forms (->keyword-lookup-bindings '?__env__ (keys env))
+          ~(->nested-let-forms (scope->let-bindings (->env-locals env))
                                accum))))
+
+(defn- ->join-filter-expr-analysis
+  "Returns the analysis of `join-filter-expr-input`, which the join filter's form is rendered from.
+  It is a map of `:scope`, `:constraints`, and `:output`, as an alpha expr analysis is. The `:scope`
+  binds, in order:
+
+  * The env's keys.
+
+  * The fact's locals.
+
+  * The variables of the fact's `element-bindings` from the source:
+
+  `{:kind :element-binding-key :element-binding-key k}`
+
+  * The token's bindings that the constraints use, but for `element-bindings`. The `:bindings` of
+  the token are bound to `?__token-bindings__` first, from the source `{:kind :token-bindings}`.
+  Each binding is then bound from the source:
+
+  `{:kind :token-binding-key :token-binding-key k}`
+
+  The constraints only compare the variables of `ancestor-bindings`. The `:output` holds only the
+  variables the constraints bind.
+
+  See:
+
+  * `->alpha-expr-analysis` for the shape of an analysis.
+
+  * `->join-filter-expr-form` for `join-filter-expr-input`."
+  [{:keys [constraints ancestor-bindings element-bindings env] :as join-filter-expr-input}
+   compile-expr-opts]
+  (let [;; The bindings used in the join filter expression that are pulled from the token: the
+        ;; bindings in the constraints, but for the element bindings of this condition.
+        token-binding-keys (remove element-bindings (variables-as-keywords constraints))
+        scope (into (->env-locals env)
+                    cat
+                    [(->fact-locals join-filter-expr-input compile-expr-opts)
+                     (->key-lookup-locals :element-binding-key element-bindings)
+                     (->token-binding-locals token-binding-keys)])]
+    (into {:scope scope}
+          (->constraints-analysis {:scope scope
+                                   :constraints constraints
+                                   :bound-variables (into #{}
+                                                          (map (comp symbol name keyword))
+                                                          ancestor-bindings)
+                                   :output []}))))
+
+(defn- join-filter-expr-analysis->form
+  "Returns the form of the join filter fn rendered from `join-filter-expr-analysis`. It binds the
+  `:scope`, runs the `:constraints`, and returns the `:output` as a map, which is truthy.
+  `join-filter-expr-input` gives only the fact type, which hints the fact param, and the node id
+  and type, which name the fn.
+
+  See:
+
+  * `->join-filter-expr-analysis` for `join-filter-expr-analysis`.
+
+  * `->join-filter-expr-form` for `join-filter-expr-input`."
+  [{:keys [type node-id node-type] :as _join-filter-expr-input}
+   {:keys [scope constraints output] :as _join-filter-expr-analysis}]
+  ;; JFE will stand for JoinFilterExpr
+  `(fn* ~(mk-node-fn-name node-type node-id "JFE")
+        [~'?__token__
+         ~(add-meta '?__fact__ type)
+         ~'?__element-bindings__
+         ~'?__env__]
+        ~(->nested-let-forms (scope->let-bindings scope)
+                             (constraints->form constraints (output->form output)))))
 
 (defn ^:internal ->join-filter-expr-form
   "Returns the form of a join filter fn, a predicate that is truthy when a fact unifies with a
-   token. The fn takes a token from the parent node, the fact, a map of bindings from the fact,
-   typically computed on the alpha side, and the env. `join-filter-expr-input` is a map of:
+  token. It returns the bindings the constraints make, or nil. The fn takes a token from the parent
+  node, the fact, a map of bindings from the fact, and the env. The fact's bindings are typically
+  computed on the alpha side. `join-filter-expr-input` is a map of:
 
-   * `:type` - the joined condition's fact type.
-   * `:node-id` - the node's id.
-   * `:node-type` - the node's type, a key of `eng/node-type->abbreviated-type`.
-   * `:destructured-fact` - the joined condition's first `:args`, optional, see
-     `->fact-scope-assignments`.
-   * `:constraints` - the constraints that unify the fact with the token.
-   * `:ancestor-bindings` - the variables the token already binds, which the constraints only
-     check for equality.
-   * `:element-bindings` - the variables the fact's bindings hold.
-   * `:env` - the production's env.
+  * `:type` - the joined condition's fact type.
 
-   `compile-expr-opts` is described at `clara.rules.compiler/->compile-expr-opts`."
-  [{:keys [type node-id node-type constraints ancestor-bindings element-bindings env]
-    :as join-filter-expr-input}
-   compile-expr-opts]
-  (let [fact-scope-assignments (->fact-scope-assignments join-filter-expr-input compile-expr-opts)
+  * `:node-id` - the node's id.
 
-        ;; Get the bindings used in the join filter expression that are pulled from
-        ;; the token. This is simply the bindings in the constraints with the newly
-        ;; created element bindings for this condition removed.
-        token-binding-keys (remove element-bindings (variables-as-keywords constraints))
+  * `:node-type` - the node's type, a key of `eng/node-type->abbreviated-type`.
 
-        equality-only-variables (into #{} (for [binding ancestor-bindings]
-                                            (symbol (name (keyword binding)))))
+  * `:destructured-fact` - the joined condition's first `:args`, optional.
 
-        ;; JFE will stand for JoinFilterExpr
-        fn-name (mk-node-fn-name node-type node-id "JFE")]
-    ;; We should always have some form of bound variables here, however in the event that we ever didn't
-    ;; there would be no need to generate non-existent bindings.
-    `(fn* ~fn-name
-          [~'?__token__
-           ~(add-meta '?__fact__ type)
-           ~'?__element-bindings__
-           ~'?__env__]
-          ~(->nested-let-forms (-> (->keyword-lookup-bindings '?__env__ (keys env))
-                                   (into (->fact-scope-bindings fact-scope-assignments))
-                                   (into (->keyword-lookup-bindings '?__element-bindings__ element-bindings))
-                                   (into (->token-binding-lookups token-binding-keys))
-                                   (conj '?__bindings__ {}))
-                               (compile-constraints
-                                (->analyzed-constraints {:constraints constraints
-                                                         :fact-scope-assignments fact-scope-assignments
-                                                         :bound-variables equality-only-variables}))))))
+  * `:constraints` - the constraints that unify the fact with the token.
+
+  * `:ancestor-bindings` - the variables the token already binds, which the constraints only
+    check for equality.
+
+  * `:element-bindings` - the set of variables the fact's bindings hold.
+
+  * `:env` - the production's env.
+
+  See:
+
+  * `->join-filter-expr-analysis`
+
+  * `clara.rules.compiler/->compile-expr-opts` for `compile-expr-opts`."
+  [join-filter-expr-input compile-expr-opts]
+  (->> (->join-filter-expr-analysis join-filter-expr-input compile-expr-opts)
+       (join-filter-expr-analysis->form join-filter-expr-input)))
