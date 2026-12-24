@@ -199,13 +199,38 @@
                                (contains? (:compile-ctx compilation) :production)))))
                  "node-compilation-context"))
 
-;; A map of [<node-id> <field-name>] to SExpression, used in compilation of the rulebase.
+(defn expr-spec?
+  "Returns true when `expr`, a node expression, is an expr spec: a map that describes its fn as data
+   rather than a form to eval, with the kind of fn it describes under
+   `:clara.rules.compiler/expr-spec`. Which kinds there are, and the node expression kinds each is
+   for, is closed; see `clara.rules.compiler.eval`. An expr spec is stored as it is in a serialized
+   rulebase.
+
+   A kind is a qualified symbol that resolves to nothing, e.g.
+   `clara.rules.compiler.expr-spec-kind/fact-lookup-bindings`. An expr spec is never eval'd, but a
+   version that predates expr specs evals every node expression of a rulebase it restores, so the
+   symbol makes that eval throw rather than give a map in place of the node's fn."
+  [expr]
+  (and (map? expr)
+       (contains? expr :clara.rules.compiler/expr-spec)))
+
+(def ExprSpec
+  ;; Only the kind is required here. What else a spec holds is up to its kind.
+  {:clara.rules.compiler/expr-spec s/Symbol
+   s/Keyword s/Any})
+
+;; A node expression: an expr spec, or a form that evaluates to the node's fn.
+(def NodeExpr
+  (s/conditional expr-spec? ExprSpec
+                 :else SExpr))
+
+;; A map of [<node-id> <field-name>] to node expression, used in compilation of the rulebase.
 (def NodeExprLookup
   ;; schema should be NodeCompilationContext in standard compilation,
   ;; but during serde it might be either as :compile-ctx is only used for compilation failures
   ;; and can be disabled post compilation.
-  {(tuple s/Int s/Keyword) (tuple SExpr (s/conditional :compile-ctx NodeCompilationContext
-                                                       :else NodeCompilationValue))})
+  {(tuple s/Int s/Keyword) (tuple NodeExpr (s/conditional :compile-ctx NodeCompilationContext
+                                                          :else NodeCompilationValue))})
 
 ;; An evaluated version of the schema mentioned above.
 (def NodeFnLookup

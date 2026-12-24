@@ -239,8 +239,9 @@
     sym))
 
 (defn- resolve-vars
-  "Resolve vars used in expression. TODO: this should be narrowed to resolve only
-   those that aren't in the environment, condition, or right-hand side."
+  "Returns `form` with the symbols it uses qualified by what they resolve to, see `maybe-qualify`,
+  and their type hints qualified, see `qualify-meta`. The symbols of `env`, the locals in scope of
+  `form`, are not qualified, though their type hints are."
   [form env]
   (walk/postwalk
    (fn [sym]
@@ -249,12 +250,51 @@
           (qualify-meta env)))
    form))
 
-(defn- destructure-syms
-  [{:keys [args]}]
-  (when args
-    ;;; let binds the symbols of destructure, take the locals without resorting to eval
-    ;;; See: https://clojure.org/guides/destructuring#_macros
-    (take-nth 2 (destructure [args nil]))))
+(defn- ->condition-destructured-symbols
+  "Returns the set of symbols that the fact destructuring, the `:args` of the given parsed fact
+  condition binds, or an empty set when it has none. The symbols are taken from
+  `clojure.core/destructure`, see: https://clojure.org/guides/destructuring#_macros
+
+  It throws when the destructuring is malformed."
+  [{:keys [args] :as _condition}]
+  (if args
+    (into #{} (take-nth 2) (destructure [args nil]))
+    #{}))
+
+(defn- ->env-local-symbols
+  "Returns the set of the local symbols of `env`, the `&env` of the macro that parses a production."
+  [env]
+  (into #{} (filter symbol?) (keys env)))
+
+(defn- resolve-condition-vars
+  "Returns the given parsed LHS `condition` with the vars it uses resolved, see `resolve-vars`. The
+  symbols of `local-symbols`, see `->env-local-symbols`, are not resolved. Each fact condition, at
+  any depth, also keeps the symbols its own fact destructuring binds as they are, see
+  `->condition-destructured-symbols`:
+
+   * A boolean condition, e.g. `[:not ...]`, resolves each of its child conditions.
+
+   * An accumulator condition resolves its `:accumulator` form and its `:from` condition.
+
+   * Any other condition, a fact condition or a `:test`, is resolved with the symbols its own
+  `:args` bind, if any."
+  [local-symbols condition]
+  (cond
+    (vector? condition)
+    (into [(first condition)]
+          (map (partial resolve-condition-vars local-symbols))
+          (rest condition))
+
+    (contains? condition :accumulator)
+    (-> condition
+        (update :accumulator resolve-vars local-symbols)
+        (update :from (partial resolve-condition-vars local-symbols)))
+
+    :else
+    (->> condition
+         ->condition-destructured-symbols
+         (into local-symbols)
+         (resolve-vars condition))))
 
 (defn- ->production-name
   [prod-name]
@@ -284,7 +324,7 @@
                          lhs)
         referenced-env (->referenced-env env [lhs rhs])
         ns-name-sym (ns-name *ns*)
-        resolved-lhs (mapv #(resolve-vars % (destructure-syms %))
+        resolved-lhs (mapv (partial resolve-condition-vars (->env-local-symbols env))
                            conditions)]
     (cond-> {:ns-name ns-name-sym
              :lhs resolved-lhs
@@ -332,8 +372,9 @@
    (let [conditions (into [] (for [expr lhs]
                                (parse-expression expr query-meta)))
 
-         query {:lhs (list 'quote (mapv #(resolve-vars % (destructure-syms %))
-                                        conditions))
+         resolved-lhs (mapv (partial resolve-condition-vars (->env-local-symbols query-env))
+                            conditions)
+         query {:lhs (list 'quote resolved-lhs)
                 :params (set (map platform/query-param params))}]
 
      (cond-> query
@@ -396,7 +437,8 @@
   transformed by the global RHS transform at the `:definition` compile phase, see
   `transform/transform-definition-production`. The transformed RHS can use locals that the rule as
   written does not, so each local of `env`, the `&env` of the defining form, that the transformed
-  RHS uses is added to its `:env`. Returns `rule-map` itself when the transform leaves it unchanged."
+  RHS uses is added to its `:env`. Returns `rule-map` itself when the transform leaves it
+  unchanged."
   [rule-map env]
   (let [transformed-rule-map (transform/transform-definition-production rule-map)]
     (if (or (identical? transformed-rule-map rule-map)
@@ -410,11 +452,11 @@
    `:handler`."
   [rule-name rule-map]
   (let [{:keys [bindings]} (com/build-rule-node rule-map)]
-    (expr/compile-action {:action-name rule-name
-                          :binding-keys bindings
-                          :rhs (:rhs rule-map)
-                          :env (:env rule-map)}
-                         (com/->compile-expr-opts {}))))
+    (expr/->action-expr-form {:action-name rule-name
+                              :binding-keys bindings
+                              :rhs (:rhs rule-map)
+                              :env (:env rule-map)}
+                             (com/->compile-expr-opts {}))))
 
 (defn ^:internal rule-body->rule-def-form
   "Returns the form that defines the rule `rule-name` of `body`, the DSL syntax of a rule after its
