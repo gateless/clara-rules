@@ -6,6 +6,7 @@
   (:require [clara.rules.update-cache.core :as uc]
             [clara.rules.update-cache.cancelling :as ca]
             [clara.rules.compiler :as com]
+            [clara.rules.compiler.transform :as transform]
             [clara.rules.dsl :as dsl]
             [clara.rules :as r]
             [clojure.test :refer [is]]
@@ -66,30 +67,34 @@
                        ~@forms))]
     test-form))
 
-(defn test-compile-async-action
-  "Compile the right-hand-side action of a rule as an async action for testing"
-  [node-id binding-keys rhs env]
-  (let [rhs-bindings-used (com/variables-as-keywords rhs)
+(defn- ->async-rhs
+  "Returns `rhs` run in `futurama.core/async`, for testing async actions, or `rhs` itself when it
+   already is. An RHS transform fn, see `transform/set-global-transform-opts!`, so it is idempotent:
+   it checks the form's head rather than metadata, so another transform that drops metadata cannot
+   cause it to wrap twice."
+  [rhs _ctx]
+  (if (and (seq? rhs) (= `async (first rhs)))
+    rhs
+    (with-meta `(async ~rhs)
+      (meta rhs))))
 
-        token-binding-keys (sequence
-                            (filter rhs-bindings-used)
-                            binding-keys)
-
-        ;; The destructured environment, if any.
-        destructured-env (if (> (count env) 0)
-                           {:keys (mapv #(symbol (name %)) (keys env))}
-                           '?__env__)
-
-        ;; Hardcoding the node-type and fn-type as we would only ever expect 'compile-action' to be used for this scenario
-        fn-name (com/mk-node-fn-name "ProductionNode" node-id "AE")]
-    `(fn ~fn-name [~'?__token__ ~destructured-env]
-       ;; similar to test nodes, nothing in the contract of an RHS enforces that bound variables must be used.
-       ;; similarly we will not bind anything in this event, and thus the let block would be superfluous.
-       (async
-        ~(if (seq token-binding-keys)
-           `(let [{:keys [~@(map (comp symbol name) token-binding-keys)]} (:bindings ~'?__token__)]
-              ~rhs)
-           rhs)))))
+(defn call-with-async-actions
+  "Calls `f` with every RHS compiled as an async action, see `->async-rhs`. An RHS transform fn
+   already set, see `transform/set-global-transform-opts!`, still applies, before `->async-rhs`,
+   and the global transform opts are restored after."
+  [f]
+  (let [previous-opts (transform/get-global-transform-opts)
+        transform-rhs-fn (if-let [previous-transform-rhs-fn (:transform-rhs-fn previous-opts)]
+                           (fn transform-rhs-to-async [rhs ctx]
+                             (-> rhs
+                                 (previous-transform-rhs-fn ctx)
+                                 (->async-rhs ctx)))
+                           ->async-rhs)]
+    (transform/set-global-transform-opts! (assoc previous-opts :transform-rhs-fn transform-rhs-fn))
+    (try
+      (f)
+      (finally
+        (transform/set-global-transform-opts! previous-opts)))))
 
 (defn test-fire-rules-async
   ([session]
@@ -106,16 +111,14 @@
   [f]
   (f)
   (with-redefs [parallel-testing true
-                r/fire-rules test-fire-rules-async
-                com/compile-action test-compile-async-action]
-    (f))
+                r/fire-rules test-fire-rules-async]
+    (call-with-async-actions f))
   (with-redefs [uc/get-ordered-update-cache ca/get-cancelling-update-cache]
     (f))
   (with-redefs [parallel-testing true
                 r/fire-rules test-fire-rules-async
-                com/compile-action test-compile-async-action
                 uc/get-ordered-update-cache ca/get-cancelling-update-cache]
-    (f)))
+    (call-with-async-actions f)))
 
 (defn join-filter-equals
   "Intended to be a test function that is the same as equals, but is not visible to Clara as such
@@ -208,7 +211,7 @@
   from any ExceptionInfo instances in that chain."
   [e]
   (let [get-ex-chain (fn get-ex-chain [e]
-                       (if-let [cause (.getCause e)]
+                       (if-let [cause (ex-cause e)]
                          (conj (get-ex-chain cause) e)
                          [e]))]
 

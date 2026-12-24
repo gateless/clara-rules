@@ -2,8 +2,9 @@
   "Implementation of the defrule-style DSL for Clara. Most users should simply use the clara.rules namespace."
   (:require [clojure.walk :as walk]
             [clara.rules.compiler :as com]
+            [clara.rules.compiler.expr :as expr]
+            [clara.rules.compiler.transform :as transform]
             [clara.rules.platform :as platform])
-  (:refer-clojure :exclude [qualified-keyword?])
   (:import [clojure.lang Namespace]))
 
 ;; Let operators be symbols or keywords.
@@ -120,7 +121,7 @@
         args (assoc :args args)
         result-binding (assoc :fact-binding result-binding))
 
-      (if (seq constraints)
+      (when (seq constraints)
         (assoc (meta (first constraints))
                :file *file*)))))
 
@@ -160,7 +161,7 @@
 
     (contains? #{'test :test} (first expression))
     (if (= 1 (count expression))
-      (throw-dsl-ex (str "Empty :test conditions are not allowed.")
+      (throw-dsl-ex "Empty :test conditions are not allowed."
                     {}
                     expr-meta)
       {:constraints (vec (rest expression))})
@@ -217,18 +218,30 @@
           sym)
         sym))))
 
+(defn- qualify-tag
+  "Returns the type hint `tag` as the full name of the class it names, e.g. `String` as
+   `java.lang.String`, or `tag` itself when it names no class, e.g. the primitive `long`. An array
+   class hint, e.g. `String/1`, returns its class name as a string, e.g. `\"[Ljava.lang.String;\"`,
+   since a symbol of that name is not readable."
+  [tag]
+  (let [resolved (when (symbol? tag)
+                   (resolve tag))]
+    (cond
+      (not (class? resolved)) tag
+      (Class/.isArray resolved) (Class/.getName resolved)
+      :else (-> resolved Class/.getName symbol))))
+
 (defn- qualify-meta
   "Qualify metadata associated with the symbol."
-  [env sym]
+  [_env sym]
   (if (:tag (meta sym))
-    (vary-meta sym update-in [:tag] (fn [tag] (-> ^Class (resolve tag)
-                                                  (.getName)
-                                                  (symbol))))
+    (vary-meta sym update :tag qualify-tag)
     sym))
 
 (defn- resolve-vars
-  "Resolve vars used in expression. TODO: this should be narrowed to resolve only
-   those that aren't in the environment, condition, or right-hand side."
+  "Returns `form` with the symbols it uses qualified by what they resolve to, see `maybe-qualify`,
+  and their type hints qualified, see `qualify-meta`. The symbols of `env`, the locals in scope of
+  `form`, are not qualified, though their type hints are."
   [form env]
   (walk/postwalk
    (fn [sym]
@@ -237,65 +250,121 @@
           (qualify-meta env)))
    form))
 
-(defn- destructure-syms
-  [{:keys [args]}]
-  (when args
-    ;;; let binds the symbols of destructure, take the locals without resorting to eval
-    ;;; See: https://clojure.org/guides/destructuring#_macros
-    (take-nth 2 (destructure [args nil]))))
+(defn- ->condition-destructured-symbols
+  "Returns the set of symbols that the fact destructuring, the `:args` of the given parsed fact
+  condition binds, or an empty set when it has none. The symbols are taken from
+  `clojure.core/destructure`, see: https://clojure.org/guides/destructuring#_macros
 
-(defn parse-rule*
-  "Creates a rule from the DSL syntax using the given environment map.  *ns*
-   should be bound to the namespace the rule is meant to be defined in."
-  ([lhs rhs properties rule-env rule-meta]
-   (let [conditions (into [] (for [expr lhs]
-                               (parse-expression expr rule-meta)))
+  It throws when the destructuring is malformed."
+  [{:keys [args] :as _condition}]
+  (if args
+    (into #{} (take-nth 2) (destructure [args nil]))
+    #{}))
 
-         rule {:ns-name (list 'quote (ns-name *ns*))
-               :lhs     (list 'quote
-                              (mapv #(resolve-vars % (destructure-syms %))
-                                    conditions))
-               :rhs     (list 'quote
-                              (vary-meta rhs
-                                         assoc :file *file*))}
+(defn- ->env-local-symbols
+  "Returns the set of the local symbols of `env`, the `&env` of the macro that parses a production."
+  [env]
+  (into #{} (filter symbol?) (keys env)))
 
-         symbols (set (filter symbol? (com/flatten-expression (concat lhs rhs))))
-         matching-env (into {} (for [sym (keys rule-env)
-                                     :when (symbols sym)]
-                                 [(keyword (name sym)) sym]))]
+(defn- resolve-condition-vars
+  "Returns the given parsed LHS `condition` with the vars it uses resolved, see `resolve-vars`. The
+  symbols of `local-symbols`, see `->env-local-symbols`, are not resolved. Each fact condition, at
+  any depth, also keeps the symbols its own fact destructuring binds as they are, see
+  `->condition-destructured-symbols`:
 
-     (cond-> rule
+   * A boolean condition, e.g. `[:not ...]`, resolves each of its child conditions.
 
-       ;; Add properties, if given.
-       (seq properties) (assoc :props properties)
+   * An accumulator condition resolves its `:accumulator` form and its `:from` condition.
 
-       ;; Add the environment, if given.
-       (seq rule-env) (assoc :env matching-env)))))
+   * Any other condition, a fact condition or a `:test`, is resolved with the symbols its own
+  `:args` bind, if any."
+  [local-symbols condition]
+  (cond
+    (vector? condition)
+    (into [(first condition)]
+          (map (partial resolve-condition-vars local-symbols))
+          (rest condition))
+
+    (contains? condition :accumulator)
+    (-> condition
+        (update :accumulator resolve-vars local-symbols)
+        (update :from (partial resolve-condition-vars local-symbols)))
+
+    :else
+    (->> condition
+         ->condition-destructured-symbols
+         (into local-symbols)
+         (resolve-vars condition))))
+
+(defn- ->production-name
+  [prod-name]
+  (cond
+    (qualified-keyword? prod-name) prod-name
+    :else (str (name (ns-name *ns*)) "/" (name prod-name))))
+
+(defn- ->referenced-env
+  "Returns the `:env` of a production whose forms are `form`: each local of `env`, the `&env` of
+   the macro that parses it, that `form` uses, keyed by its name as a keyword, to its symbol."
+  [env form]
+  (let [symbols-used (->> form
+                          com/flatten-expression
+                          (into #{} (filter symbol?)))]
+    (into {}
+          (comp (filter symbols-used)
+                (map (fn [sym] [(keyword (name sym)) sym])))
+          (keys env))))
+
+(defn- ->rule-map
+  "Returns the rule, as data, of `lhs` and `rhs` in the DSL syntax, with `props`, and, when given,
+   `rule-name` and `doc`. Its `:env` maps each local of `env`, the `&env` of the macro that parses
+   the rule, that the rule uses to its symbol. `form-meta` is the metadata of that macro's form.
+   `*ns*` should be bound to the namespace the rule is meant to be defined in."
+  [{:keys [rule-name doc props lhs rhs env form-meta]}]
+  (let [conditions (mapv (fn [expr] (parse-expression expr form-meta))
+                         lhs)
+        referenced-env (->referenced-env env [lhs rhs])
+        ns-name-sym (ns-name *ns*)
+        resolved-lhs (mapv (partial resolve-condition-vars (->env-local-symbols env))
+                           conditions)]
+    (cond-> {:ns-name ns-name-sym
+             :lhs resolved-lhs
+             :rhs (vary-meta rhs assoc :file *file*)}
+      (seq props) (assoc :props props)
+      (seq env) (assoc :env referenced-env)
+      rule-name (assoc :name (->production-name rule-name))
+      doc (assoc :doc doc))))
+
+(defn- rule-map->form
+  "Returns `rule-map`, a rule as data, as the code that evaluates to it: with its `:ns-name`,
+   `:lhs` and `:rhs` quoted. The values of its `:env` are the symbols of the locals, so they
+   evaluate to the locals' values."
+  [rule-map]
+  (-> rule-map
+      (update :ns-name #(list 'quote %))
+      (update :lhs #(list 'quote %))
+      (update :rhs #(list 'quote %))))
 
 (defn parse-rule-action*
-  "Creates a rule action from the DSL syntax using the given environment map.  *ns*
-   should be bound to the namespace the rule is meant to be defined in."
+  "Deprecated, for internal use. Creates a rule, as data, from the DSL syntax using the given
+   environment map. *ns* should be bound to the namespace the rule is meant to be defined in."
+  {:deprecated "1.8.0"}
   ([lhs rhs properties rule-env rule-meta]
-   (let [conditions (into [] (for [expr lhs]
-                               (parse-expression expr rule-meta)))
+   (->rule-map {:lhs lhs
+                :rhs rhs
+                :props properties
+                :env rule-env
+                :form-meta rule-meta})))
 
-         rule {:ns-name (ns-name *ns*)
-               :lhs     (mapv #(resolve-vars % (destructure-syms %))
-                              conditions)
-               :rhs     (vary-meta rhs assoc :file *file*)}
-
-         symbols (set (filter symbol? (com/flatten-expression (concat lhs rhs))))
-         matching-env (into {} (for [sym (keys rule-env)
-                                     :when (symbols sym)]
-                                 [(keyword (name sym)) sym]))]
-
-     (cond-> rule
-
-       ;; Add properties, if given.
-       (seq properties) (assoc :props properties)
-
-       ;; Add the environment, if given.
-       (seq rule-env) (assoc :env matching-env)))))
+(defn parse-rule*
+  "Creates a rule from the DSL syntax using the given environment map, as the code that evaluates
+   to it. The implementation of `parse-rule`. *ns* should be bound to the namespace the rule is
+   meant to be defined in."
+  ([lhs rhs properties rule-env rule-meta]
+   (rule-map->form (->rule-map {:lhs lhs
+                                :rhs rhs
+                                :props properties
+                                :env rule-env
+                                :form-meta rule-meta}))))
 
 (defn parse-query*
   "Creates a query from the DSL syntax using the given environment map."
@@ -303,18 +372,13 @@
    (let [conditions (into [] (for [expr lhs]
                                (parse-expression expr query-meta)))
 
-         query {:lhs (list 'quote (mapv #(resolve-vars % (destructure-syms %))
-                                        conditions))
-                :params (set (map platform/query-param params))}
-
-         symbols (set (filter symbol? (com/flatten-expression lhs)))
-         matching-env (into {}
-                            (for [sym (keys query-env)
-                                  :when (symbols sym)]
-                              [(keyword (name sym)) sym]))]
+         resolved-lhs (mapv (partial resolve-condition-vars (->env-local-symbols query-env))
+                            conditions)
+         query {:lhs (list 'quote resolved-lhs)
+                :params (set (map platform/query-param params))}]
 
      (cond-> query
-       (seq query-env) (assoc :env matching-env)))))
+       (seq query-env) (assoc :env (->referenced-env query-env lhs))))))
 
 (defmacro parse-rule
   "Macro used to dynamically create a new rule using the DSL syntax."
@@ -323,46 +387,101 @@
   ([lhs rhs properties]
    (parse-rule* lhs rhs properties &env (meta &form))))
 
-;;; added to clojure.core in 1.9
-(defn- qualified-keyword?
-  "Return true if x is a keyword with a namespace"
-  [x] (and (keyword? x) (namespace x) true))
-
-(defn- production-name
-  [prod-name]
-  (cond
-    (qualified-keyword? prod-name) prod-name
-    :else (str (name (ns-name *ns*)) "/" (name prod-name))))
-
-(defn build-rule
-  "Function used to parse and build a rule using the DSL syntax."
-  [name body rule-env rule-meta & {:as extra-properties}]
-  (let [doc (if (string? (first body)) (first body) nil)
+(defn- parse-rule-body
+  "Returns the parts of `body`, the DSL syntax of a rule after its name: `:doc`, `:props`, `:lhs`
+   and `:rhs`. The doc and props are nil when not given."
+  [body]
+  (let [doc (when (string? (first body))
+              (first body))
         body (if doc (rest body) body)
-        body-properties (when (map? (first body))
-                          (first body))
-        definition (if body-properties (rest body) body)
-        properties (if (map? body-properties)
-                     (merge extra-properties body-properties)
-                     extra-properties)
+        props (when (map? (first body))
+                (first body))
+        definition (if props (rest body) body)
         {:keys [lhs rhs]} (split-lhs-rhs definition)]
-    (cond-> (parse-rule* lhs rhs properties rule-env rule-meta)
+    {:doc doc
+     :props props
+     :lhs lhs
+     :rhs rhs}))
 
-      name (assoc :name (production-name name))
-      doc (assoc :doc doc))))
+(defn- rule-body->rule-map
+  "Returns the rule, as data, named `rule-name`, of `body`, the DSL syntax of a rule after its
+   name, see `parse-rule-body`. `extra-props` are merged beneath the props of the body, e.g. the
+   namespace properties, see `get-ns-props`. `env` and `form-meta` are as `->rule-map` takes them."
+  [rule-name body env form-meta extra-props]
+  (let [{:keys [doc props lhs rhs]} (parse-rule-body body)]
+    (->rule-map {:rule-name rule-name
+                 :doc doc
+                 :props (merge extra-props props)
+                 :lhs lhs
+                 :rhs rhs
+                 :env env
+                 :form-meta form-meta})))
 
 (defn build-rule-action
-  "Function used to parse and build a rule action using the DSL syntax."
+  "Deprecated, for internal use. Builds a rule, as data, from the DSL syntax of a rule after its
+   name."
+  {:deprecated "1.8.0"}
   ([name body rule-env rule-meta]
-   (let [doc (if (string? (first body)) (first body) nil)
-         body (if doc (rest body) body)
-         properties (if (map? (first body)) (first body) nil)
-         definition (if properties (rest body) body)
-         {:keys [lhs rhs]} (split-lhs-rhs definition)]
-     (cond-> (parse-rule-action* lhs rhs properties rule-env rule-meta)
+   (rule-body->rule-map name body rule-env rule-meta nil)))
 
-       name (assoc :name (production-name name))
-       doc (assoc :doc doc)))))
+(defn build-rule
+  "Deprecated, use `clara.rules/defrule`, or `parse-rule` or `parse-rule*`. Builds a rule from the
+   DSL syntax of a rule after its name, as the code that evaluates to it. `extra-properties` are
+   merged beneath the properties of the body."
+  {:deprecated "1.8.0"}
+  [name body rule-env rule-meta & {:as extra-properties}]
+  (rule-map->form (rule-body->rule-map name body rule-env rule-meta extra-properties)))
+
+(defn- transform-definition-rule-map
+  "Returns `rule-map`, a rule as data parsed from a `clara.rules/defrule` form, with its RHS
+  transformed by the global RHS transform at the `:definition` compile phase, see
+  `transform/transform-definition-production`. The transformed RHS can use locals that the rule as
+  written does not, so each local of `env`, the `&env` of the defining form, that the transformed
+  RHS uses is added to its `:env`. Returns `rule-map` itself when the transform leaves it
+  unchanged."
+  [rule-map env]
+  (let [transformed-rule-map (transform/transform-definition-production rule-map)]
+    (if (or (identical? transformed-rule-map rule-map)
+            (empty? env))
+      transformed-rule-map
+      (update transformed-rule-map :env merge (->referenced-env env (:rhs transformed-rule-map))))))
+
+(defn- ->rule-handler-form
+  "Returns the `fn` form named `rule-name` of the RHS of `rule-map`, a rule as data, compiled with
+   its bindings and its `:env`, as `com/mk-session` compiles the RHS when the rule has no
+   `:handler`."
+  [rule-name rule-map]
+  (let [{:keys [bindings]} (com/build-rule-node rule-map)]
+    (expr/->action-expr-form {:action-name rule-name
+                              :binding-keys bindings
+                              :rhs (:rhs rule-map)
+                              :env (:env rule-map)}
+                             (com/->compile-expr-opts {}))))
+
+(defn ^:internal rule-body->rule-def-form
+  "Returns the form that defines the rule `rule-name` of `body`, the DSL syntax of a rule after its
+  name, as `clara.rules/defrule` does: a `defn` of a fn that is both the rule and its RHS. Called
+  with no args, it returns the rule, with the namespace properties merged into its props, see
+  `get-ns-props`, and a `:handler` naming its own var. Called with a token, and optionally an env,
+  it runs the rule's RHS, precompiled.
+
+  The RHS is transformed by the global RHS transform at the `:definition` compile phase, see
+  `transform/transform-definition-production`, before it is compiled, so the rule returned holds the
+  RHS that is compiled. `env` and `form-meta` are the `&env` and the metadata of the defining form,
+  and `*ns*` is the namespace the rule is defined in."
+  [rule-name body env form-meta]
+  (let [rule-map (-> (rule-body->rule-map rule-name body env form-meta (get-ns-props *ns*))
+                     (transform-definition-rule-map env))
+        [handler-args & handler-body] (drop 2 (->rule-handler-form rule-name rule-map))
+        name-with-meta (vary-meta rule-name assoc :rule true :doc (:doc rule-map))
+        handler-name (symbol (name (ns-name *ns*)) (name rule-name))]
+    `(defn ~name-with-meta
+       ([]
+        (assoc ~(rule-map->form rule-map) :handler '~handler-name))
+       ([~'?__token__]
+        (~rule-name ~'?__token__ {}))
+       ([~@handler-args]
+        ~@handler-body))))
 
 (defmacro parse-query
   "Macro used to dynamically create a new rule using the DSL syntax."
@@ -376,5 +495,5 @@
          binding (if doc (second body) (first body))
          definition (if doc (drop 2 body) (rest body))]
      (cond-> (parse-query* binding definition env form-meta)
-       name (assoc :name (production-name name))
+       name (assoc :name (->production-name name))
        doc (assoc :doc doc)))))

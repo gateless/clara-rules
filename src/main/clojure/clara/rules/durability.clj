@@ -1,14 +1,15 @@
 (ns clara.rules.durability
   "Support for persisting Clara sessions to an external store.
    Provides the ability to store and restore an entire session working memory state.  The restored
-   session is able to have additional insert, retract, query, and fire rule calls performed 
+   session is able to have additional insert, retract, query, and fire rule calls performed
    immediately after.
 
    See https://github.com/cerner/clara-rules/issues/198 for more discussion on this.
 
    Note! This is still an EXPERIMENTAL namespace. This may change non-passively without warning.
-   Any session or rulebase serialized in one version of Clara is not guaranteed to deserialize 
+   Any session or rulebase serialized in one version of Clara is not guaranteed to deserialize
    successfully against another version of Clara."
+  (:refer-clojure :exclude [update-vals])
   (:require [clara.rules.engine :as eng]
             [clara.rules.compiler :as com]
             [clara.rules.memory :as mem]
@@ -143,12 +144,12 @@
 
 (defn sorted-comparator-name
   "Sorted collections are not easily serializable since they have an opaque function object instance
-   associated with them.  To deal with that, the sorted collection can provide a ::comparator-name 
+   associated with them.  To deal with that, the sorted collection can provide a ::comparator-name
    in the metadata that indicates a symbolic name for the function used as the comparator.  With this
    name the function can be looked up and associated to the sorted collection again during
    deserialization time.
-   * If the sorted collection has metadata ::comparator-name, then the value should be a name 
-   symbol and is returned.  
+   * If the sorted collection has metadata ::comparator-name, then the value should be a name
+   symbol and is returned.
    * If the sorted collection has the clojure.lang.RT/DEFAULT_COMPARATOR, returns nil.
    * If neither of the above are true, an exception is thrown indicating that there is no way to provide
    a useful name for this sorted collection, so it won't be able to be serialized."
@@ -235,7 +236,6 @@
    element]
   (nth (.get fact->idx-map element) 0))
 
-;;; Similar what is in clara.rules.memory currently, but just copied for now to avoid dependency issues.
 (defn- update-vals [m update-fn]
   (->> m
        (reduce-kv (fn [m k v]
@@ -292,7 +292,7 @@
   (let [index-update-bindings-fn #(index-bindings seen %)
         index-facts (fn [facts]
                       (mapv #(find-index-or-add! seen %) facts))
-        index-update-accum-reduced (fn [node-id accum-reduced]
+        index-update-accum-reduced (fn [_node-id accum-reduced]
                                      (let [m (meta accum-reduced)]
                                        (if (::eng/accum-node m)
                                          ;; AccumulateNode
@@ -545,6 +545,50 @@
          :activation-group-fn (eng/options->activation-group-fn opts)
          :get-alphas-fn (opts->get-alphas-fn without-opts-rulebase opts)))
 
+(def ^:private fn-form-heads
+  "The heads of a fn form. `fn*` is never qualified: syntax-quote leaves it as is, and the compiler
+   rejects `clojure.core/fn*`."
+  #{'fn `fn 'fn*})
+
+(defn- legacy-node-fn-form?
+  "Returns true when `expr`, the node expression of `node-expr-key` `[node-id expr-kind]`, is a fn
+   form whose name has `node-id` as its `:node-id` metadata, as Clara 1.2.0 through 1.7.x generated
+   it, e.g. `(clojure.core/fn AN-AE [...] ...)` with `{:node-id 12}` on `AN-AE`."
+  [[node-id _ :as _node-expr-key] expr]
+  (and (seq? expr)
+       (contains? fn-form-heads (first expr))
+       (let [fn-name (second expr)]
+         (and (symbol? fn-name)
+              (= node-id (:node-id (meta fn-name)))))))
+
+(defn- strip-legacy-node-id
+  "Returns `expr`, the node expression of `node-expr-key`, without the `:node-id` metadata of its fn
+   name when it is a `legacy-node-fn-form?`, else `expr` itself. The id differs between nodes, and
+   the expression cache key counts metadata, so forms that compile the same would not share a fn.
+   The compiler does not read `:node-id`, so removing it changes no compiled behavior; other
+   metadata of the name is kept."
+  [node-expr-key expr]
+  (if (legacy-node-fn-form? node-expr-key expr)
+    (let [[fn-sym fn-name] expr
+          stripped-meta (-> fn-name
+                            meta
+                            (dissoc :node-id)
+                            not-empty)
+          stripped-fn-name (with-meta fn-name stripped-meta)
+          stripped-expr (apply list fn-sym stripped-fn-name (nnext expr))]
+      (with-meta stripped-expr (meta expr)))
+    expr))
+
+(defn- ->restored-node-expr
+  "Returns `[expr compilation-ctx]` for the restored node expression of `node-expr-key`
+   `[node-id expr-kind]`: its form, stored in `compilation-ctx` under `expr-kind`, with
+   `strip-legacy-node-id` applied, there too."
+  [[_ expr-kind :as node-expr-key] compilation-ctx]
+  (let [stored-expr (get compilation-ctx expr-kind)
+        expr (strip-legacy-node-id node-expr-key stored-expr)]
+    [expr (cond-> compilation-ctx
+            (not (identical? expr stored-expr)) (assoc expr-kind expr))]))
+
 (defn reconstruct-node-expr-fn-lookup
   "Rebuilds the expr-lookup map from the serialized map to NodeExprFnLookup:
   {[Int Keyword] {Keyword Any}} -> {[Int Keyword] [ExprFn {Keyword Any}]}
@@ -552,7 +596,9 @@
   Options:
   - :read-only? (boolean) or :query-only? (boolean)
     - true: the expressions are not compiled, and instead com/read-only-expr is used for all expressions.
-    - false: the expressions are compiled via com/compile-exprs.
+    - false: the expressions are compiled via com/compile-exprs. A fn form whose name has its node's
+      id as `:node-id` metadata, as Clara 1.2.0 through 1.7.x generated it, first has that entry
+      removed, so equal forms on different nodes share one compiled fn.
 
   This is left public to assist in ISessionSerializer durability implementations."
   [expr-lookup {:keys [read-only? query-only?] :as opts}]
@@ -560,11 +606,10 @@
   ;; {[Int Keyword] {Keyword Any}} -> {[Int Keyword] [SExpr {Keyword Any}]}
   (let [read-only (or read-only? query-only?)
         node-expr-lookup (into {}
-                               (for [[node-key compilation-ctx] expr-lookup
-                                     :let [expr (if read-only
-                                                  com/read-only-expr
-                                                  (-> compilation-ctx (get (nth node-key 1))))]]
-                                 [node-key [expr compilation-ctx]]))]
+                               (for [[node-key compilation-ctx] expr-lookup]
+                                 [node-key (if read-only
+                                             [com/read-only-expr compilation-ctx]
+                                             (->restored-node-expr node-key compilation-ctx))]))]
     (cond-> node-expr-lookup
       (not read-only)
       (com/compile-exprs opts))))
@@ -613,10 +658,16 @@
    * :compiler-cache, indicating wether the expression compilation can be cached, effectively memoizing eval expr,
      valid values are true, false, or a wrapped CacheProtocol.
 
+   * :compile-equiv-fn - as documented at clara.rules/mk-session. A restore keeps the nodes it
+     reads, so this decides only which restored expressions share a compiled fn.
+
+   * :node-fn-wrapper - as documented at clara.rules/mk-session. Wrapped node fns are not
+     serialized, so this wraps the node fns of the restored rulebase. It is not called for a
+     :read-only? or :query-only? session.
+
    Options for the rulebase semantics that are documented at clara.rules/mk-session include:
 
    * :fact-type-fn
-   * :hash-expr-fn
    * :ancestors-fn
    * :hierarchy
    * :activation-group-sort-fn
