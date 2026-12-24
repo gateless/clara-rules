@@ -451,11 +451,11 @@
    `:handler`."
   [rule-name rule-map]
   (let [{:keys [bindings]} (com/build-rule-node rule-map)]
-    (expr/compile-action {:action-name rule-name
-                          :binding-keys bindings
-                          :rhs (:rhs rule-map)
-                          :env (:env rule-map)}
-                         (com/->compile-expr-opts {}))))
+    (expr/->action-expr-form {:action-name rule-name
+                              :binding-keys bindings
+                              :rhs (:rhs rule-map)
+                              :env (:env rule-map)}
+                             (com/->compile-expr-opts {}))))
 
 (defn ^:internal rule-body->rule-def-form
   "Returns the form that defines the rule `rule-name` of `body`, the DSL syntax of a rule after its

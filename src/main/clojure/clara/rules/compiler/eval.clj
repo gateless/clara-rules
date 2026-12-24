@@ -55,16 +55,18 @@
 
 (defn- expr-spec->fn
   "Returns the fn that `expr-spec`, the node expression of `node-expr-key` given as an expr spec,
-  see `schema/expr-spec?`, describes. The expr specs form a closed set, each chosen by its expr kind
-  and its `:clara.rules.compiler/expr-spec` kind together, and a serialized rulebase stores them as they are,
-  so a kind cannot be renamed or removed without breaking the rulebases that hold it. Throws for one
-  it does not know.
+  describes (see `schema/expr-spec?`). The expr specs form a closed set, each chosen by its expr
+  kind and its `:clara.rules.compiler/expr-spec` kind together, and a serialized rulebase stores
+  them as they are, so a kind cannot be renamed or removed without breaking the rulebases that hold
+  it. Throws for one it does not know.
 
-   * `[:alpha-expr :fact-lookup-bindings]` - see `expr/->fact-lookup-bindings-fn`."
+   * `[:alpha-expr clara.rules.compiler.expr-spec-kind/fact-lookup-bindings]` - see
+  `expr/->fact-lookup-bindings-fn`."
   [[_node-id expr-kind :as node-expr-key] expr-spec]
   (let [spec-kind (:clara.rules.compiler/expr-spec expr-spec)]
     (case [expr-kind spec-kind]
-      [:alpha-expr :fact-lookup-bindings] (expr/->fact-lookup-bindings-fn expr-spec)
+      [:alpha-expr clara.rules.compiler.expr-spec-kind/fact-lookup-bindings]
+      (expr/->fact-lookup-bindings-fn expr-spec)
       (throw (ex-info (format "Unsupported expr spec %s for the expr kind %s." spec-kind expr-kind)
                       {:node-expr-key node-expr-key
                        :expr-spec expr-spec})))))

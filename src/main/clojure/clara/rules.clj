@@ -282,7 +282,7 @@
   compile through clojure.core/let as before. Defaults to true. It changes only how expressions are
   built, so a restored session is as it was built. When true, a condition whose constraints only
   bind variables to its {:keys [...]} values, such as [:a [{:keys [v]}] (= ?v v)], needs no eval,
-  see clara.rules.compiler.expr/->fact-lookup-bindings-spec.
+  see clara.rules.compiler.expr/->alpha-node-expr.
 
   * :node-fn-wrapper - optional, a function called as (node-fn-wrapper wrapper-args node-fn) for each
   compiled node fn, which returns the fn the node uses instead, e.g. to instrument the nodes.

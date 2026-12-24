@@ -1058,20 +1058,25 @@
   (= #{0} (get backward-edges node-id)))
 
 (defn ^:internal ->compile-expr-opts
-  "Returns the `compile-expr-opts` that the node expression generators take, see
-   `expr/compile-condition`, from `options`, the options of `mk-session`, with their defaults:
+  "Returns `compile-expr-opts`, the map of options that every node expression generator of
+  `clara.rules.compiler.expr` takes, e.g. `expr/->alpha-node-expr`. The options decide how a node
+  expression is built, rather than what its fn computes. It is built from `options`, the options of
+  `mk-session`, with their defaults:
 
-   * `:unroll-fact-destructuring` - default true."
+   * `:unroll-fact-destructuring` - default true. When true, a condition's `{:keys [...]}` fact
+  destructuring is unrolled into keyword lookups on the fact, and a condition that only binds
+  variables to them gets an expr spec rather than a form. See the option of
+  `clara.rules/mk-session`."
   [options]
   {:unroll-fact-destructuring (get options :unroll-fact-destructuring true)})
 
 (defn- add-extracted-expr!
-  [{:keys [node-expr-lookup id expr-node-type s-expr compilation-ctx]}]
+  [{:keys [node-expr-lookup id expr-node-type node-expr compilation-ctx]}]
   ;; clj-kondo 2026.08.04 infers a numeric key from ham-fisted's assoc!, so ignore it.
   #_{:clj-kondo/ignore [:type-mismatch]}
   (hf/assoc! node-expr-lookup
              [id expr-node-type]
-             [s-expr (assoc compilation-ctx expr-node-type s-expr)])
+             [node-expr (assoc compilation-ctx expr-node-type node-expr)])
   node-expr-lookup)
 
 (defn- add-join-filter-expr!
@@ -1080,16 +1085,16 @@
   (add-extracted-expr! {:node-expr-lookup node-expr-lookup
                         :id id
                         :expr-node-type :join-filter-expr
-                        :s-expr (expr/compile-join-filter
-                                 {:type (:type join-filter-expressions)
-                                  :node-id id
-                                  :node-type node-type
-                                  :destructured-fact (first (:args join-filter-expressions))
-                                  :constraints (:constraints join-filter-expressions)
-                                  :ancestor-bindings join-filter-join-bindings
-                                  :element-bindings new-bindings
-                                  :env env}
-                                 compile-expr-opts)
+                        :node-expr (expr/->join-filter-expr-form
+                                    {:type (:type join-filter-expressions)
+                                     :node-id id
+                                     :node-type node-type
+                                     :destructured-fact (first (:args join-filter-expressions))
+                                     :constraints (:constraints join-filter-expressions)
+                                     :ancestor-bindings join-filter-join-bindings
+                                     :element-bindings new-bindings
+                                     :env env}
+                                    compile-expr-opts)
                         :compilation-ctx {:compile-ctx {:condition condition
                                                         :join-filter-expressions join-filter-expressions
                                                         :env env
@@ -1100,20 +1105,21 @@
   (let [{:keys [id condition env]} alpha-node
         {:keys [type constraints fact-binding args]} condition
         cmeta (meta condition)
-        condition-args {:type type
-                        :node-id id
-                        :destructured-fact (first args)
-                        :constraints constraints
-                        :result-binding fact-binding
-                        :env env}
+        alpha-expr-input {:type type
+                          :node-id id
+                          :destructured-fact (first args)
+                          :constraints constraints
+                          :result-binding fact-binding
+                          :env env}
 
         ;; An expr spec, for a condition that only binds variables, or a form to eval.
-        alpha-expr (expr/->alpha-node-expr condition-args compile-expr-opts)
-        s-expr (if (schema/expr-spec? alpha-expr)
-                 alpha-expr
-                 ;; Remove all metadata but file and line number to protect from evaluating unsafe
-                 ;; metadata For more, see: https://github.com/oracle-samples/clara-rules/pull/243
-                 (with-meta alpha-expr (select-keys cmeta [:line :file])))
+        alpha-expr (expr/->alpha-node-expr alpha-expr-input compile-expr-opts)
+        node-expr (if (schema/expr-spec? alpha-expr)
+                    alpha-expr
+                    ;; Remove all metadata but file and line number to protect from evaluating
+                    ;; unsafe metadata. For more, see:
+                    ;; https://github.com/oracle-samples/clara-rules/pull/243
+                    (with-meta alpha-expr (select-keys cmeta [:line :file])))
         compilation-ctx {:file (or (:file cmeta) *file*)
                          :compile-ctx {:condition condition
                                        :env env
@@ -1121,7 +1127,7 @@
     (add-extracted-expr! {:node-expr-lookup node-expr-lookup
                           :id id
                           :expr-node-type :alpha-expr
-                          :s-expr s-expr
+                          :node-expr node-expr
                           :compilation-ctx compilation-ctx})))
 
 (defn- extract-exprs-from-production-node!
@@ -1131,13 +1137,13 @@
     (add-extracted-expr! {:node-expr-lookup node-expr-lookup
                           :id id
                           :expr-node-type :action-expr
-                          :s-expr (with-meta (expr/compile-action
-                                              {:action-name (mk-node-fn-name "ProductionNode" id "AE")
-                                               :binding-keys bindings
-                                               :rhs rhs
-                                               :env env}
-                                              compile-expr-opts)
-                                    (meta rhs))
+                          :node-expr (with-meta (expr/->action-expr-form
+                                                 {:action-name (mk-node-fn-name "ProductionNode" id "AE")
+                                                  :binding-keys bindings
+                                                  :rhs rhs
+                                                  :env env}
+                                                 compile-expr-opts)
+                                       (meta rhs))
                           ;; ProductionNode expressions can be arbitrary code, therefore we need the
                           ;; ns where the production was defined so that we can compile the expression
                           ;; later.
@@ -1185,10 +1191,10 @@
       :test (add-extracted-expr! {:node-expr-lookup node-expr-lookup
                                   :id id
                                   :expr-node-type :test-expr
-                                  :s-expr (expr/compile-test {:node-id id
-                                                              :constraints (:constraints condition)
-                                                              :env env}
-                                                             compile-expr-opts)
+                                  :node-expr (expr/->test-expr-form {:node-id id
+                                                                     :constraints (:constraints condition)
+                                                                     :env env}
+                                                                    compile-expr-opts)
                                   :compilation-ctx {:compile-ctx {:condition condition
                                                                   :env env
                                                                   :msg "compiling test node"}}})
@@ -1196,14 +1202,14 @@
                      (add-extracted-expr! {:node-expr-lookup node-expr-lookup
                                            :id id
                                            :expr-node-type :accum-expr
-                                           :s-expr (expr/compile-accum
-                                                    {:node-id id
-                                                     :node-type (if join-filter?
-                                                                  "AccumulateWithJoinFilterNode"
-                                                                  "AccumulateNode")
-                                                     :accum accumulator
-                                                     :env env}
-                                                    compile-expr-opts)
+                                           :node-expr (expr/->accum-expr-form
+                                                       {:node-id id
+                                                        :node-type (if join-filter?
+                                                                     "AccumulateWithJoinFilterNode"
+                                                                     "AccumulateNode")
+                                                        :accum accumulator
+                                                        :env env}
+                                                       compile-expr-opts)
                                            :compilation-ctx {:compile-ctx {:condition condition
                                                                            :accumulator accumulator
                                                                            :env env
@@ -1226,15 +1232,14 @@
 
 (sc/defn extract-exprs :- schema/NodeExprLookup
   "Walks the alpha and beta graphs and extracts the expressions the final network is built from.
-   Returns a map of `[node-id expr-node-type]` to `[s-expr compilation-ctx]`, so each compiled fn can
-   be found by its key.
+   Returns a map of `[node-id expr-node-type]` to `[node-expr compilation-ctx]`, `node-expr` a form
+   or an expr spec, see `schema/NodeExpr`, so each compiled fn can be found by its key.
 
    The compilation-ctx holds what evaluation may use: the compile context, and the file and ns when
    known. It is kept beside the expression, not on it, because it holds forms that would fail to
    eval.
 
-   `compile-expr-opts`, from `->compile-expr-opts`, decides how the expressions are generated,
-   see `expr/compile-condition`."
+   `compile-expr-opts`, from `->compile-expr-opts`, decides how the expressions are generated."
   ([beta-graph :- schema/BetaGraph
     alpha-graph :- [schema/AlphaNode]]
    (extract-exprs beta-graph alpha-graph (->compile-expr-opts {})))
