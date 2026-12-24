@@ -280,12 +280,14 @@
   compiles faster. It assumes the fact is a map: a fact that is a seq is not converted to a map, as
   Clojure's map destructuring would. When false, fact destructuring forms are not unrolled and
   compile through clojure.core/let as before. Defaults to true. It changes only how expressions are
-  built, so a restored session is as it was built.
+  built, so a restored session is as it was built. When true, a condition whose constraints only
+  bind variables to its {:keys [...]} values, such as [:a [{:keys [v]}] (= ?v v)], needs no eval,
+  see clara.rules.compiler.expr/->fact-lookup-bindings-spec.
 
   * :node-fn-wrapper - optional, a function called as (node-fn-wrapper wrapper-args node-fn) for each
   compiled node fn, which returns the fn the node uses instead, e.g. to instrument the nodes.
   wrapper-args is a map of :node-id, :expr-kind (eg. :alpha-expr or :action-expr), and
-  :compilation-ctx, which holds the generated form under the :expr-kind key, and the :compile-ctx
+  :compilation-ctx, which holds the generated form or expr spec under the :expr-kind key, and the :compile-ctx
   of the node's condition or production when the session is built from rules, or restored from a
   rulebase built with :omit-compile-ctx false. For the precompiled RHS of a rule defined by defrule,
   node-fn is the rule's var and :compilation-ctx holds its :handler. An :accum-expr node-fn is

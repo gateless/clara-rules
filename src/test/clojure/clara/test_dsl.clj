@@ -1,6 +1,8 @@
 (ns clara.test-dsl
   (:require
    [clara.rules :refer :all]
+   [clara.rules.accumulators]
+   [clara.rules.dsl :as dsl]
    [clara.rules.testfacts :refer [->Cold ->First ->Fourth ->Second
                                   ->Temperature ->Third ->WindSpeed map->FlexibleFields]]
    [clara.tools.testing-utils :refer [def-rules-test] :as tu]
@@ -197,6 +199,59 @@
 
     (is (= [{:?t 15 :?loc "MCI"}]
            (query session cold-query)))))
+
+(def-rules-test test-nested-destructured-symbols-are-not-qualified
+  ;; The vars `qualified-reading` and `qualified-place` have the same names as the destructured
+  ;; symbols, so resolving the symbols would read the nil vars, and the keys they qualify, instead.
+  {:queries [temps-by-location-query [[]
+                                      [[?temps <- (clara.rules.accumulators/all)
+                                        :from [:temperature [{:keys [qualified-place]}]
+                                               (= ?loc qualified-place)]]
+                                       [:not [:wind [{:keys [qualified-reading]}]
+                                              (= qualified-reading 40)]]]]]
+
+   :sessions [empty-session [temps-by-location-query] {:fact-type-fn :type}]}
+
+  (let [mci {:type :temperature :qualified-place "MCI"}
+        sfo {:type :temperature :qualified-place "SFO"}
+        session (-> empty-session
+                    (insert mci sfo)
+                    fire-rules)]
+    (is (= #{{:?loc "MCI" :?temps [mci]}
+             {:?loc "SFO" :?temps [sfo]}}
+           (set (query session temps-by-location-query)))
+        "an accumulator's `:from` condition binds the values of its own destructured symbols")
+    (is (empty? (-> session
+                    (insert {:type :wind :qualified-reading 40})
+                    fire-rules
+                    (query temps-by-location-query)))
+        "a negated condition tests the values of its own destructured symbols")))
+
+(deftest test-local-symbols-are-not-qualified
+  ;; The local has the same name as the var `qualified-reading`, which is nil.
+  (let [qualified-reading 20
+        rule (dsl/parse-rule [[:temperature [{:keys [reading]}] (= reading qualified-reading)]]
+                             (println))
+        cold-query (dsl/parse-query [] [[?t <- :temperature [{:keys [reading]}]
+                                         (= reading qualified-reading)]])
+        session (-> (mk-session [cold-query] :fact-type-fn :type :cache false)
+                    (insert {:type :temperature :reading 20}
+                            {:type :temperature :reading 10})
+                    fire-rules)]
+    (is (= '[(= reading qualified-reading)]
+           (-> rule :lhs first :constraints))
+        "a rule's conditions")
+    (is (= [{:?t {:type :temperature :reading 20}}]
+           (query session cold-query))
+        "a query's conditions")))
+
+(deftest test-nested-fact-destructuring-is-checked
+  (doseq [lhs '[[[:a [{:keys v}]]]
+                [[:not [:a [{:keys v}]]]]
+                [[:or [:a [{:keys v}]] [:b]]]
+                [[?x <- (clara.rules.accumulators/all) :from [:a [{:keys v}]]]]]]
+    (is (thrown? Exception (macroexpand `(dsl/parse-query [] ~lhs)))
+        (pr-str lhs))))
 
 (defrecord RecordWithDash [test-field])
 

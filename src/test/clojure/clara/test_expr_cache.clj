@@ -5,6 +5,7 @@
             [clara.rules.durability :as d]
             [clara.rules.durability.fressian :as df]
             [clara.rules.engine :as eng]
+            [clara.rules.schema :as schema]
             [clojure.core.cache.wrapped :as cache]
             [clojure.test :refer [deftest is testing]])
   (:import [clara.rules.compiler.expr ExprStrictEquiv]
@@ -44,6 +45,17 @@
                 (when (instance? ProductionNode node)
                   [(-> node :production :name) (:rhs node)])))
         (-> session eng/components :rulebase :id-to-node vals)))
+
+(defn- get-evaled-fns-by-key
+  "A map of each node expression key of `node-expr-fn-lookup` to its fn, for each expression that is
+   eval'd. An expr spec's fn is not cached, but built from the spec by each build and restore, so it
+   is left out."
+  [node-expr-fn-lookup]
+  (into {}
+        (keep (fn [[[_ expr-kind :as node-expr-key] [compiled-fn compilation-ctx]]]
+                (when-not (schema/expr-spec? (get compilation-ctx expr-kind))
+                  [node-expr-key compiled-fn])))
+        node-expr-fn-lookup))
 
 (defn- get-stored-cache-keys
   "The `:cache-key` each compilation-ctx of `node-expr-fn-lookup` holds, nil for one without."
@@ -196,8 +208,8 @@
     (testing "a restore evals nothing the build evaled"
       (is (= cached-before-restore (count @expr-cache))))
     (testing "the restored rulebase holds the built fns"
-      (is (= (->> session get-node-expr-fn-lookup (into {} (map (fn [[k [f]]] [k f]))))
-             (->> restored :node-expr-fn-lookup (into {} (map (fn [[k [f]]] [k f])))))))
+      (is (= (-> session get-node-expr-fn-lookup get-evaled-fns-by-key)
+             (-> restored :node-expr-fn-lookup get-evaled-fns-by-key))))
     (testing "no compilation-ctx stores a cache key"
       (is (every? nil? (get-stored-cache-keys (get-node-expr-fn-lookup session)))))))
 
@@ -221,8 +233,8 @@
     (testing "a restore evals nothing the build evaled"
       (is (= cached-before-restore (count @expr-cache))))
     (testing "the restored rulebase holds the built fns"
-      (is (= (->> session get-node-expr-fn-lookup (into {} (map (fn [[k [f]]] [k f]))))
-             (->> restored :node-expr-fn-lookup (into {} (map (fn [[k [f]]] [k f])))))))))
+      (is (= (-> session get-node-expr-fn-lookup get-evaled-fns-by-key)
+             (-> restored :node-expr-fn-lookup get-evaled-fns-by-key))))))
 
 (deftest test-warm-restore-without-the-rule-namespace
   ;; Every expression is in the cache, so the restore evals nothing, and needs no namespace to eval
@@ -237,8 +249,8 @@
         _ (remove-ns rule-ns-name)
         restored (rulebase-serde session {:fact-type-fn :type
                                           :compiler-cache expr-cache})]
-    (is (= (->> session get-node-expr-fn-lookup (into {} (map (fn [[k [f]]] [k f]))))
-           (->> restored :node-expr-fn-lookup (into {} (map (fn [[k [f]]] [k f]))))))))
+    (is (= (-> session get-node-expr-fn-lookup get-evaled-fns-by-key)
+           (-> restored :node-expr-fn-lookup get-evaled-fns-by-key)))))
 
 (deftest test-a-stored-cache-key-is-dropped
   ;; As a compilation-ctx from an earlier version holds one.
@@ -375,8 +387,8 @@
                                                      (when (expr-form? form)
                                                        (swap! expr-forms conj form))
                                                      (default-compile-equiv-fn m))])]
-    (testing "called with a map of the `:form` of each expression, none precompiled here"
-      (is (= (count (get-node-expr-fn-lookup session))
+    (testing "called with a map of the `:form` of each eval'd expression, none precompiled here"
+      (is (= (count (get-evaled-fns-by-key (get-node-expr-fn-lookup session)))
              (count @expr-forms))))
     (testing "what it returns for a form is the form's part of its cache key"
       (is (= (set (map #(default-compile-equiv-fn {:form %}) @expr-forms))

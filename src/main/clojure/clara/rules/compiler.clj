@@ -1099,26 +1099,30 @@
   [{:keys [node-expr-lookup alpha-node compile-expr-opts]}]
   (let [{:keys [id condition env]} alpha-node
         {:keys [type constraints fact-binding args]} condition
-        cmeta (meta condition)]
+        cmeta (meta condition)
+        condition-args {:type type
+                        :node-id id
+                        :destructured-fact (first args)
+                        :constraints constraints
+                        :result-binding fact-binding
+                        :env env}
+
+        ;; An expr spec, for a condition that only binds variables, or a form to eval.
+        alpha-expr (expr/->alpha-node-expr condition-args compile-expr-opts)
+        s-expr (if (schema/expr-spec? alpha-expr)
+                 alpha-expr
+                 ;; Remove all metadata but file and line number to protect from evaluating unsafe
+                 ;; metadata For more, see: https://github.com/oracle-samples/clara-rules/pull/243
+                 (with-meta alpha-expr (select-keys cmeta [:line :file])))
+        compilation-ctx {:file (or (:file cmeta) *file*)
+                         :compile-ctx {:condition condition
+                                       :env env
+                                       :msg "compiling alpha node"}}]
     (add-extracted-expr! {:node-expr-lookup node-expr-lookup
                           :id id
                           :expr-node-type :alpha-expr
-                          :s-expr (with-meta (expr/compile-condition
-                                              {:type type
-                                               :node-id id
-                                               :destructured-fact (first args)
-                                               :constraints constraints
-                                               :result-binding fact-binding
-                                               :env env}
-                                              compile-expr-opts)
-                                    ;; Remove all metadata but file and line number
-                                    ;; to protect from evaluating unsafe metadata
-                                    ;; See PR 243 for more detailed discussion
-                                    (select-keys cmeta [:line :file]))
-                          :compilation-ctx {:file (or (:file cmeta) *file*)
-                                            :compile-ctx {:condition condition
-                                                          :env env
-                                                          :msg "compiling alpha node"}}})))
+                          :s-expr s-expr
+                          :compilation-ctx compilation-ctx})))
 
 (defn- extract-exprs-from-production-node!
   [{:keys [node-expr-lookup id production-node compile-expr-opts]}]

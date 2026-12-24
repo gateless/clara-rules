@@ -78,7 +78,7 @@
     (with-meta `(async ~rhs)
       (meta rhs))))
 
-(defn- call-with-async-actions
+(defn call-with-async-actions
   "Calls `f` with every RHS compiled as an async action, see `->async-rhs`. An RHS transform fn
    already set, see `transform/set-global-transform-opts!`, still applies, before `->async-rhs`,
    and the global transform opts are restored after."
