@@ -241,9 +241,9 @@
   clara.rules.compiler.expr/->expr-strict-equiv-builder.
 
   * :ancestors-fn - a function that returns a collection of ancestors for a given type. Defaults to
-  Clojure's ancestors function. A fact of a given type will match any rule that uses one of that type's
-  ancestors. Note that if the collection is ordered this ordering will be maintained by Clara;
-  ordering the ancestors consistently will increase the consistency of overall performance.
+  Clojure's ancestors function. A fact of a given type will match any rule that uses one of that
+  type's ancestors. Note that if the collection is ordered this ordering will be maintained by
+  Clara; ordering the ancestors consistently will increase the consistency of overall performance.
 
   * :hierarchy - a hierarchy to get ancestors from with Clojure's ancestors function. This is an
   alternative or complement to providing a custom :ancestors-fn function.
@@ -281,21 +281,21 @@
   Clojure's map destructuring would. When false, fact destructuring forms are not unrolled and
   compile through clojure.core/let as before. Defaults to true. It changes only how expressions are
   built, so a restored session is as it was built. When true, a condition whose constraints only
-  bind variables to its {:keys [...]} values, such as [:a [{:keys [v]}] (= ?v v)], needs no eval,
-  see clara.rules.compiler.expr/->alpha-node-expr.
+  bind variables to its {:keys [...]} values, such as [:a [{:keys [v]}] (= ?v v)], needs no eval:
+  its node expression is an expr spec, see clara.rules.schema/expr-spec?.
 
-  * :node-fn-wrapper - optional, a function called as (node-fn-wrapper wrapper-args node-fn) for each
-  compiled node fn, which returns the fn the node uses instead, e.g. to instrument the nodes.
+  * :node-fn-wrapper - optional, a function called as (node-fn-wrapper wrapper-args node-fn) for
+  each compiled node fn, which returns the fn the node uses instead, e.g. to instrument the nodes.
   wrapper-args is a map of :node-id, :expr-kind (eg. :alpha-expr or :action-expr), and
-  :compilation-ctx, which holds the generated form or expr spec under the :expr-kind key, and the :compile-ctx
-  of the node's condition or production when the session is built from rules, or restored from a
-  rulebase built with :omit-compile-ctx false. For the precompiled RHS of a rule defined by defrule,
-  node-fn is the rule's var and :compilation-ctx holds its :handler. An :accum-expr node-fn is
-  called once per node, with the env, when the session is built or restored, and returns the node's
-  clara.rules.engine/Accumulator, as the wrapped fn must. The expression cache (see
-  :compiler-cache) holds the fns before they are wrapped, and the wrapped fns are not serialized:
-  pass the option to clara.rules.durability deserialization too, to wrap the fns of a restored
-  session."
+  :compilation-ctx, which holds the generated form or expr spec under the :expr-kind key, and the
+  :compile-ctx of the node's condition or production when the session is built from rules, or
+  restored from a rulebase built with :omit-compile-ctx false. For the precompiled RHS of a rule
+  defined by defrule, node-fn is the rule's var and :compilation-ctx holds its :handler. An
+  :accum-expr node-fn is called once per node, with the env, when the session is built or restored,
+  and returns the node's clara.rules.engine/Accumulator, as the wrapped fn must. The expression
+  cache (see :compiler-cache) holds the fns before they are wrapped, and the wrapped fns are not
+  serialized: pass the option to clara.rules.durability deserialization too, to wrap the fns of a
+  restored session."
   [& args]
   (if (and (seq args) (not (keyword? (first args))))
     `(com/mk-session ~(vec args)) ; At least one namespace given, so use it.

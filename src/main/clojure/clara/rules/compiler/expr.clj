@@ -21,7 +21,8 @@
 (declare strict-equiv?)
 
 (defn- get-compared-meta
-  "Returns the entries of the metadata map `m` that a comparison counts, or nil when there are none."
+  "Returns the entries of the metadata map `m` that a comparison counts, or nil when there are
+   none."
   [ignored-meta-keys m]
   (when (some? m)
     (-> (reduce dissoc m ignored-meta-keys)
@@ -119,8 +120,8 @@
     (not (sorted? b))))
 
 (defn- strict-equiv?
-  "Returns true when `a` and `b` are strictly equivalent, as `->expr-strict-equiv-builder` describes,
-   with the metadata keys in `ignored-meta-keys` skipped."
+  "Returns true when `a` and `b` are strictly equivalent, as `->expr-strict-equiv-builder`
+   describes, with the metadata keys in `ignored-meta-keys` skipped."
   [ignored-meta-keys a b]
   (or (identical? a b)
       (and (same-meta? ignored-meta-keys a b)
@@ -430,6 +431,27 @@
         {:variables variables
          :values (into [] (remove variables) (rest constraint))}))))
 
+(defn- add-analyzed-constraint
+  "Returns `acc`, the state of `->analyzed-constraints` as it reduces a condition's constraints in
+  order, with the analysis of `constraint` added to its `:analyzed-constraints`. `acc` also holds
+  `:bound-variables`, the variables bound before `constraint`, and `:target->assignment`, the fact
+  scope assignment of each target still in scope. The variables that `constraint` binds are added
+  to `:bound-variables`, and shadow any target of the same name for the constraints after it, see
+  `compile-constraints`."
+  [{:keys [bound-variables target->assignment] :as acc} constraint]
+  (let [{:keys [variables values]} (->constraint-new-variable-bindings constraint bound-variables)
+        fact-scope-assignment (when (= 1 (count values))
+                                (get target->assignment (first values)))
+        analyzed-constraint (cond-> {:constraint constraint
+                                     :new-variables (or variables #{})
+                                     :values (or values [])}
+                              fact-scope-assignment
+                              (assoc :fact-scope-assignment fact-scope-assignment))]
+    (-> acc
+        (update :bound-variables into variables)
+        (update :target->assignment #(apply dissoc % variables))
+        (update :analyzed-constraints conj analyzed-constraint))))
+
 (defn- ->analyzed-constraints
   "Returns a vector of a map for each of `constraints`, in order, with the constraint as
   `:constraint`, and what `compile-constraints` compiles it from:
@@ -458,28 +480,9 @@
                                        {}
                                        (assoc acc target assignment)))
                                    {}
-                                   fact-scope-assignments)
-        analyze-constraint
-        (fn analyze-constraint
-          [{:keys [bound-variables target->assignment] :as acc}
-           constraint]
-          (let [{:keys [variables values]} (->constraint-new-variable-bindings constraint
-                                                                               bound-variables)
-                fact-scope-assignment (when (= 1 (count values))
-                                        (get target->assignment (first values)))
-                analyzed-constraint (cond-> {:constraint constraint
-                                             :new-variables (or variables #{})
-                                             :values (or values [])}
-                                      fact-scope-assignment
-                                      (assoc :fact-scope-assignment fact-scope-assignment))]
-            (-> acc
-                (update :bound-variables into variables)
-                ;; The variables it binds shadow any target of the same name for the constraints
-                ;; after it, see `compile-constraints`.
-                (update :target->assignment #(apply dissoc % variables))
-                (update :analyzed-constraints conj analyzed-constraint))))]
+                                   fact-scope-assignments)]
     (->> constraints
-         (reduce analyze-constraint
+         (reduce add-analyzed-constraint
                  {:bound-variables bound-variables
                   :target->assignment target->assignment
                   :analyzed-constraints []})
@@ -698,7 +701,9 @@
    `(= ?v v)`. For example, for these conditions:
 
    * `[:a]`, `[?a <- :a]`, or any other condition with no constraints, such as `[:a [[x y]]]`,
-     qualify, for any `compile-expr-opts`. Its fact destructuring binds nothing that is used.
+     qualify, for any `compile-expr-opts`. Its fact destructuring binds nothing that is used, so
+     the spec skips it. That makes the spec slightly more permissive than the form: a fact the
+     form would fail to destructure, e.g. a record for `[[x y]]`, does not throw.
    * `[:a [{:keys [v]}] (= ?v v)]` qualifies only when the `:unroll-fact-destructuring` of
      `compile-expr-opts` is true. Else its destructuring is a `:destructuring` assignment, whose
      symbols are not known.
@@ -880,9 +885,9 @@
                                accum))))
 
 (defn ^:internal ->join-filter-expr-form
-  "Returns the form of a join filter fn, a predicate that is truthy when a fact unifies with a token.
-   The fn takes a token from the parent node, the fact, a map of bindings from the fact, typically
-   computed on the alpha side, and the env. `join-filter-expr-input` is a map of:
+  "Returns the form of a join filter fn, a predicate that is truthy when a fact unifies with a
+   token. The fn takes a token from the parent node, the fact, a map of bindings from the fact,
+   typically computed on the alpha side, and the env. `join-filter-expr-input` is a map of:
 
    * `:type` - the joined condition's fact type.
    * `:node-id` - the node's id.

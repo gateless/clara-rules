@@ -437,7 +437,8 @@
   transformed by the global RHS transform at the `:definition` compile phase, see
   `transform/transform-definition-production`. The transformed RHS can use locals that the rule as
   written does not, so each local of `env`, the `&env` of the defining form, that the transformed
-  RHS uses is added to its `:env`. Returns `rule-map` itself when the transform leaves it unchanged."
+  RHS uses is added to its `:env`. Returns `rule-map` itself when the transform leaves it
+  unchanged."
   [rule-map env]
   (let [transformed-rule-map (transform/transform-definition-production rule-map)]
     (if (or (identical? transformed-rule-map rule-map)

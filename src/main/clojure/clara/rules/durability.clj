@@ -658,11 +658,12 @@
    * :compiler-cache, indicating wether the expression compilation can be cached, effectively memoizing eval expr,
      valid values are true, false, or a wrapped CacheProtocol.
 
-   * :compile-equiv-fn - as documented at clara.rules/mk-session. A restore keeps the nodes it reads,
-     so this decides only which restored expressions share a compiled fn.
+   * :compile-equiv-fn - as documented at clara.rules/mk-session. A restore keeps the nodes it
+     reads, so this decides only which restored expressions share a compiled fn.
 
-   * :node-fn-wrapper - as documented at clara.rules/mk-session. Wrapped node fns are not serialized, so this
-     wraps the node fns of the restored rulebase. It is not called for a :read-only? or :query-only? session.
+   * :node-fn-wrapper - as documented at clara.rules/mk-session. Wrapped node fns are not
+     serialized, so this wraps the node fns of the restored rulebase. It is not called for a
+     :read-only? or :query-only? session.
 
    Options for the rulebase semantics that are documented at clara.rules/mk-session include:
 

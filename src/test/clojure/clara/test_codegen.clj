@@ -491,8 +491,9 @@
     rhs))
 
 (defn- eval-offset-marker-rule
-  "Defines the rule `offset-marker-rule` in this namespace by `r/defrule`, in the scope of the locals
-   `offset` and `unused`, and returns its production. Its RHS uses neither local as written."
+  "Defines the rule `offset-marker-rule` in this namespace by `r/defrule`, in the scope of the
+   locals `offset` and `unused`, and returns its production. Its RHS uses neither local as
+   written."
   []
   (binding [*ns* (the-ns 'clara.test-codegen)]
     (eval '(let [offset 5

@@ -82,8 +82,8 @@
   "Returns `production` with its `:rhs` replaced by what `transform-rhs-fn` returns for it at
    `compile-phase` (`:definition` or `:session`), or `production` itself when it is a query, or the
    RHS returned is strictly equivalent to its own, see `rhs-changed?`. The RHS returned keeps the
-   source position metadata of the RHS it replaces, see `preserve-rhs-position-meta`. Throws when the
-   RHS returned is nil or false, which would make the rule a query."
+   source position metadata of the RHS it replaces, see `preserve-rhs-position-meta`. Throws when
+   the RHS returned is nil or false, which would make the rule a query."
   [transform-rhs-fn production compile-phase]
   (if (contains? production :rhs)
     (let [rhs (:rhs production)

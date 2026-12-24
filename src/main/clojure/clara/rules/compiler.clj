@@ -144,9 +144,9 @@
   expr/effective-type)
 
 (def get-fields
-  "Returns a map of each field name of the fact type `type` to the symbol of its accessor: a record's
-   fields, by `.-field`, or a Java bean's properties, by their read method, with underscores in the
-   name replaced by dashes. Empty for any other type. Memoized."
+  "Returns a map of each field name of the fact type `type` to the symbol of its accessor: a
+   record's fields, by `.-field`, or a Java bean's properties, by their read method, with
+   underscores in the name replaced by dashes. Empty for any other type. Memoized."
   expr/get-fields)
 
 (defn flatten-expression
@@ -893,8 +893,8 @@
    node that has its parents and its node description, compared by `compile-equiv-fn`, or else
    adds it; see `->condition-sharing-key`.
 
-   Returns `:new-ids`, the id of the chain's last node, and `:bindings`, `ancestor-bindings` with the
-   bindings the conjuncts add."
+   Returns `:new-ids`, the id of the chain's last node, and `:bindings`, `ancestor-bindings` with
+   the bindings the conjuncts add."
   [{:keys [conjuncts parent-ids env ancestor-bindings] :as build-ctx}
    :- (assoc BetaGraphBuildCtx
              :conjuncts [schema/Condition]
@@ -1309,9 +1309,10 @@
     (try-eval expr)))
 
 (defn- wrap-node-fns
-  "Returns `node-fn-lookup`, a map of `[node-id expr-kind]` to `[node-fn compilation-ctx]`, with each
-   `node-fn` replaced by `(node-fn-wrapper {:node-id :expr-kind :compilation-ctx} node-fn)`, the fn
-   the node uses instead. `node-fn-wrapper` is the `:node-fn-wrapper` option of `mk-session`."
+  "Returns `node-fn-lookup`, a map of `[node-id expr-kind]` to `[node-fn compilation-ctx]`, with
+   each `node-fn` replaced by `(node-fn-wrapper {:node-id :expr-kind :compilation-ctx} node-fn)`,
+   the fn the node uses instead. `node-fn-wrapper` is the `:node-fn-wrapper` option of
+   `mk-session`."
   [node-fn-wrapper node-fn-lookup]
   (into (hf/hash-map)
         (map (fn wrap-node-fn [[[node-id expr-kind :as node-expr-key] [node-fn compilation-ctx]]]
@@ -1654,10 +1655,10 @@
       (or ancestors-fn hierarchy-fn ancestors))))
 
 (defn- add-query-node!
-  "Adds `node` under `query-key` to `query-nodes`, a mutable map, and returns it. Throws when another
-   query node is under a key `=` to it already: queries that only `=` equates, such as two unnamed
-   queries whose conditions differ only by a type hint, are different productions with their own
-   nodes, see `dedupe-productions`, which a query given by its map cannot tell apart."
+  "Adds `node` under `query-key` to `query-nodes`, a mutable map, and returns it. Throws when
+   another query node is under a key `=` to it already: queries that only `=` equates, such as two
+   unnamed queries whose conditions differ only by a type hint, are different productions with their
+   own nodes, see `dedupe-productions`, which a query given by its map cannot tell apart."
   [query-nodes [query-key node]]
   (let [other-node (get query-nodes query-key)]
     (cond

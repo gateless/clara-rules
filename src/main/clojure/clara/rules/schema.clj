@@ -201,9 +201,10 @@
 
 (defn expr-spec?
   "Returns true when `expr`, a node expression, is an expr spec: a map that describes its fn as data
-   rather than a form to eval, with the kind of fn it describes under `:clara.rules.compiler/expr-spec`.
-   Which kinds there are, and the node expression kinds each is for, is closed; see
-   `clara.rules.compiler.eval`. An expr spec is stored as it is in a serialized rulebase.
+   rather than a form to eval, with the kind of fn it describes under
+   `:clara.rules.compiler/expr-spec`. Which kinds there are, and the node expression kinds each is
+   for, is closed; see `clara.rules.compiler.eval`. An expr spec is stored as it is in a serialized
+   rulebase.
 
    A kind is a qualified symbol that resolves to nothing, e.g.
    `clara.rules.compiler.expr-spec-kind/fact-lookup-bindings`. An expr spec is never eval'd, but a
