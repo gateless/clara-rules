@@ -1050,12 +1050,15 @@
 
   * The fact's locals.
 
-  * The variables of `element-bindings`, the fact's bindings, from the source
-    `{:kind :element-binding-key :element-binding-key k}`.
+  * The variables of the fact's `element-bindings` from the source:
+
+  `{:kind :element-binding-key :element-binding-key k}`
 
   * The token's bindings that the constraints use, but for `element-bindings`. The `:bindings` of
-    the token are bound to `?__token-bindings__` first, from the source `{:kind :token-bindings}`.
-    Each binding is then bound from the source `{:kind :token-binding-key :token-binding-key k}`.
+  the token are bound to `?__token-bindings__` first, from the source `{:kind :token-bindings}`.
+  Each binding is then bound from the source:
+
+  `{:kind :token-binding-key :token-binding-key k}`
 
   The constraints only compare the variables of `ancestor-bindings`. The `:output` holds only the
   variables the constraints bind.
@@ -1070,10 +1073,11 @@
   (let [;; The bindings used in the join filter expression that are pulled from the token: the
         ;; bindings in the constraints, but for the element bindings of this condition.
         token-binding-keys (remove element-bindings (variables-as-keywords constraints))
-        scope (-> (->env-locals env)
-                  (into (->fact-locals join-filter-expr-input compile-expr-opts))
-                  (into (->key-lookup-locals :element-binding-key element-bindings))
-                  (into (->token-binding-locals token-binding-keys)))]
+        scope (into (->env-locals env)
+                    cat
+                    [(->fact-locals join-filter-expr-input compile-expr-opts)
+                     (->key-lookup-locals :element-binding-key element-bindings)
+                     (->token-binding-locals token-binding-keys)])]
     (into {:scope scope}
           (->constraints-analysis {:scope scope
                                    :constraints constraints
