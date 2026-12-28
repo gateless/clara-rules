@@ -315,7 +315,7 @@
       (class? type) (get-bean-accessors type) ; Treat unrecognized classes as beans.
       :else [])))
 
-(def ^:internal get-fields
+(def ^:private get-fields
   "Returns a map of a fact type's field names to their accessor symbols. Memoized."
   (memoize get-fields*))
 

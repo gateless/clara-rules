@@ -139,45 +139,6 @@
                         edata
                         e))))))
 
-(def effective-type
-  "Returns the class the fact type `type` names when it is a symbol, else `type` itself. Memoized."
-  expr/effective-type)
-
-(def get-fields
-  "Returns a map of each field name of the fact type `type` to the symbol of its accessor: a
-   record's fields, by `.-field`, or a Java bean's properties, by their read method, with
-   underscores in the name replaced by dashes. Empty for any other type. Memoized."
-  expr/get-fields)
-
-(defn flatten-expression
-  "Flattens `expression` as `clojure.core/flatten` does, except that it flattens any collection,
-   not only sequential ones."
-  [expression]
-  (expr/flatten-expression expression))
-
-(defn variables-as-keywords
-  "Returns the set of variables in the s-expression `expression`, the symbols that start with `?`,
-   as keywords."
-  [expression]
-  (expr/variables-as-keywords expression))
-
-(defn field-name->accessors-used
-  "Returns a map of the field names of the fact type `type` that `constraints` use to the symbols
-   of their accessors, see `get-fields`."
-  [type constraints]
-  (expr/field-name->accessors-used type constraints))
-
-(defn mk-node-fn-name
-  "Returns the name of a generated node fn, for a consistent naming pattern across the rulebase.
-
-   * `node-type` - one of the node types of `clara.rules.engine`, a key of
-     `eng/node-type->abbreviated-type`.
-   * `node-id` - the node's id, reported when `node-type` is unknown.
-   * `fn-type` - what the fn is for the node, since a node can have more than one fn, e.g. an
-     accumulate node with a join filter."
-  [node-type node-id fn-type]
-  (expr/mk-node-fn-name node-type node-id fn-type))
-
 (defn- expr-type [expression]
   (if (map? expression)
     :condition
@@ -341,7 +302,7 @@
                (->> (rest constraint)
                     ;; We already have checked this level symbols for bound variables.
                     (remove symbol?)
-                    flatten-expression
+                    expr/flatten-expression
                     (filter expr/is-variable?)
                     ;; Variables previously bound in an expression are not free.
                     (remove bound-variables)
@@ -350,7 +311,7 @@
               ;; Binding forms are not supported nested within other forms, so
               ;; any variables that occur now are considered "free" variables.
               [bound-variables
-               (->> (flatten-expression constraint)
+               (->> (expr/flatten-expression constraint)
                     (filterv expr/is-variable?)
                     ;; Variables previously bound in an expression are not free.
                     (remove bound-variables)
@@ -596,7 +557,7 @@
                     condition)
 
         ;; Variables used in the constraints this node keeps.
-        constraint-bindings (variables-as-keywords (:constraints condition))
+        constraint-bindings (expr/variables-as-keywords (:constraints condition))
 
         ;; Variables used in the condition.
         cond-bindings (if (:fact-binding condition)
@@ -606,7 +567,7 @@
         ;; Variables used in the constraints moved to the join filter. Its :args are fact
         ;; destructuring locals, not logic variables.
         join-filter-bindings (when join-filter-expressions
-                               (variables-as-keywords (:constraints join-filter-expressions)))]
+                               (expr/variables-as-keywords (:constraints join-filter-expressions)))]
 
     (cond-> {:node-type node-type
              :condition condition
@@ -655,7 +616,7 @@
           ;; See https://github.com/cerner/clara-rules/issues/304 for more details
           ;; and a case that behaves incorrectly without this check.
           ancestor-bindings-in-negation-expr (set/intersection
-                                              (variables-as-keywords negation-expr)
+                                              (expr/variables-as-keywords negation-expr)
                                               ancestor-bindings)
 
           ancestor-bindings-insertion-form (into {}
@@ -1139,7 +1100,7 @@
                           :id id
                           :expr-node-type :action-expr
                           :node-expr (with-meta (expr/->action-expr-form
-                                                 {:action-name (mk-node-fn-name "ProductionNode" id "AE")
+                                                 {:action-name (expr/mk-node-fn-name "ProductionNode" id "AE")
                                                   :binding-keys bindings
                                                   :rhs rhs
                                                   :env env})
@@ -1539,7 +1500,7 @@
   (vec
    (for [{:keys [id condition beta-children env] :as _node} alpha-nodes]
      (cond-> {:id id
-              :type (effective-type (:type condition))
+              :type (expr/effective-type (:type condition))
               :alpha-fn (first (safe-get expr-fn-lookup [id :alpha-expr]))
               :children beta-children}
        env (assoc :env env)))))

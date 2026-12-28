@@ -307,7 +307,7 @@
    the macro that parses it, that `form` uses, keyed by its name as a keyword, to its symbol."
   [env form]
   (let [symbols-used (->> form
-                          com/flatten-expression
+                          expr/flatten-expression
                           (into #{} (filter symbol?)))]
     (into {}
           (comp (filter symbols-used)
@@ -343,17 +343,6 @@
       (update :ns-name #(list 'quote %))
       (update :lhs #(list 'quote %))
       (update :rhs #(list 'quote %))))
-
-(defn parse-rule-action*
-  "Deprecated, for internal use. Creates a rule, as data, from the DSL syntax using the given
-   environment map. *ns* should be bound to the namespace the rule is meant to be defined in."
-  {:deprecated "1.8.0"}
-  ([lhs rhs properties rule-env rule-meta]
-   (->rule-map {:lhs lhs
-                :rhs rhs
-                :props properties
-                :env rule-env
-                :form-meta rule-meta})))
 
 (defn parse-rule*
   "Creates a rule from the DSL syntax using the given environment map, as the code that evaluates
@@ -416,21 +405,6 @@
                  :rhs rhs
                  :env env
                  :form-meta form-meta})))
-
-(defn build-rule-action
-  "Deprecated, for internal use. Builds a rule, as data, from the DSL syntax of a rule after its
-   name."
-  {:deprecated "1.8.0"}
-  ([name body rule-env rule-meta]
-   (rule-body->rule-map name body rule-env rule-meta nil)))
-
-(defn build-rule
-  "Deprecated, use `clara.rules/defrule`, or `parse-rule` or `parse-rule*`. Builds a rule from the
-   DSL syntax of a rule after its name, as the code that evaluates to it. `extra-properties` are
-   merged beneath the properties of the body."
-  {:deprecated "1.8.0"}
-  [name body rule-env rule-meta & {:as extra-properties}]
-  (rule-map->form (rule-body->rule-map name body rule-env rule-meta extra-properties)))
 
 (defn- transform-definition-rule-map
   "Returns `rule-map`, a rule as data parsed from a `clara.rules/defrule` form, with its RHS

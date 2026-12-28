@@ -4,6 +4,7 @@
             [clara.rules :as r]
             [clara.rules.engine :as eng]
             [clara.rules.compiler :as com]
+            [clara.rules.compiler.expr :as expr]
             [clara.rules.dsl :as dsl]
             [clojure.core.cache.wrapped :as cache]
             [clojure.string :as str]
@@ -62,7 +63,7 @@
 (defrecord WalkedFact [a b c])
 
 (defn- flatten-by-tree-seq
-  "The leaves of `form` as `com/flatten-expression` returned them before it walked eagerly."
+  "The leaves of `form` as `expr/flatten-expression` returned them before it walked eagerly."
   [form]
   (filter (complement coll?) (tree-seq coll? seq form)))
 
@@ -79,20 +80,20 @@
                {}]]
     (doseq [form forms]
       (testing (pr-str form)
-        (let [leaves (com/flatten-expression form)]
+        (let [leaves (expr/flatten-expression form)]
           (is (seq? leaves))
           (is (= (flatten-by-tree-seq form) leaves)
               "the leaves of a form, in the order `tree-seq` visits them")
           (is (= (into #{} (comp (filter #(and (symbol? %) (= \? (first (name %)))))
                                  (map keyword))
                        leaves)
-                 (com/variables-as-keywords form)))))))
+                 (expr/variables-as-keywords form)))))))
   (testing "the fields a condition uses, in the order of the type's fields"
     (is (= '[a c]
-           (keys (com/field-name->accessors-used WalkedFact '[(= ?x c) (< a (count [?y b-not-a-field]))]))))
+           (keys (expr/field-name->accessors-used WalkedFact '[(= ?x c) (< a (count [?y b-not-a-field]))]))))
     (is (= '{a .-a c .-c}
-           (com/field-name->accessors-used WalkedFact '[(= ?x c) (< a 1)])))
-    (is (= {} (com/field-name->accessors-used ::keyword-type '[(= ?x a)]))
+           (expr/field-name->accessors-used WalkedFact '[(= ?x c) (< a 1)])))
+    (is (= {} (expr/field-name->accessors-used ::keyword-type '[(= ?x a)]))
         "a type with no fields uses none")))
 
 (deftest test-non-equality-unifications
