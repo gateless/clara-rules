@@ -70,7 +70,7 @@
 (deftest test-expression-walks
   (let [forms ['(and (or (< ?a 1) (> ?b ?c)) {:k ?d ?e [?f #{?g}]} [1 2 (3 ?h)] (quote ?i))
                '{:a {:b [?x (quote (?y))]} ?z 3}
-               (zipmap (range 20) (map #(symbol (str "?v" %)) (range 20)))
+               (zipmap (range 20) (map #(symbol (format "?v%d" %)) (range 20)))
                (sorted-map 'c 1 'a '?q)
                (clojure.lang.MapEntry. '?k '?v)
                '?x
