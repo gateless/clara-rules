@@ -455,8 +455,7 @@
     (expr/->action-expr-form {:action-name rule-name
                               :binding-keys bindings
                               :rhs (:rhs rule-map)
-                              :env (:env rule-map)}
-                             (com/->compile-expr-opts {}))))
+                              :env (:env rule-map)})))
 
 (defn ^:internal rule-body->rule-def-form
   "Returns the form that defines the rule `rule-name` of `body`, the DSL syntax of a rule after its

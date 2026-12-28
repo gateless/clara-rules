@@ -191,16 +191,14 @@
          (expr/->action-expr-form {:action-name 'PN-AE
                                    :binding-keys [:?v :?unused]
                                    :rhs '[?v limit ns-key]
-                                   :env {:limit 1 :a/ns-key 2}}
-                                  {}))
+                                   :env {:limit 1 :a/ns-key 2}}))
       (str "an env key is looked up by its name alone, as `{:keys [...]}` did, and the token's"
            " bindings come last"))
   (is (= '(fn* PN-AE [?__token__ ?__env__] [limit])
          (expr/->action-expr-form {:action-name 'PN-AE
                                    :binding-keys [:?v]
                                    :rhs '[limit]
-                                   :env {}}
-                                  {}))
+                                   :env {}}))
       "no env and no bindings used, no let and no lookup of the token's `:bindings`"))
 
 (deftest test-nested-let-forms

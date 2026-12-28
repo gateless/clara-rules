@@ -1058,10 +1058,11 @@
   (= #{0} (get backward-edges node-id)))
 
 (defn ^:internal ->compile-expr-opts
-  "Returns `compile-expr-opts`, the map of options that every node expression generator of
-  `clara.rules.compiler.expr` takes, e.g. `expr/->alpha-node-expr`. The options decide how a node
-  expression is built, rather than what its fn computes. It is built from `options`, the options of
-  `mk-session`, with their defaults:
+  "Returns `compile-expr-opts`, the map of options for the node expression generators of
+  `clara.rules.compiler.expr` that use them (`expr/->alpha-node-expr` and
+  `expr/->join-filter-expr-form`). The options decide how a node expression is built, rather than
+  what its fn computes. It is built from `options`, the options of `mk-session`, with their
+  defaults:
 
    * `:unroll-fact-destructuring` - default true. When true, a condition's `{:keys [...]}` fact
   destructuring is unrolled into keyword lookups on the fact, and a condition that only binds
@@ -1131,7 +1132,7 @@
                           :compilation-ctx compilation-ctx})))
 
 (defn- extract-exprs-from-production-node!
-  [{:keys [node-expr-lookup id production-node compile-expr-opts]}]
+  [{:keys [node-expr-lookup id production-node]}]
   (let [{:keys [production bindings]} production-node
         {:keys [rhs env] p-ns-name :ns-name} production]
     (add-extracted-expr! {:node-expr-lookup node-expr-lookup
@@ -1141,8 +1142,7 @@
                                                  {:action-name (mk-node-fn-name "ProductionNode" id "AE")
                                                   :binding-keys bindings
                                                   :rhs rhs
-                                                  :env env}
-                                                 compile-expr-opts)
+                                                  :env env})
                                        (meta rhs))
                           ;; ProductionNode expressions can be arbitrary code, therefore we need the
                           ;; ns where the production was defined so that we can compile the expression
@@ -1193,8 +1193,7 @@
                                   :expr-node-type :test-expr
                                   :node-expr (expr/->test-expr-form {:node-id id
                                                                      :constraints (:constraints condition)
-                                                                     :env env}
-                                                                    compile-expr-opts)
+                                                                     :env env})
                                   :compilation-ctx {:compile-ctx {:condition condition
                                                                   :env env
                                                                   :msg "compiling test node"}}})
@@ -1208,8 +1207,7 @@
                                                                      "AccumulateWithJoinFilterNode"
                                                                      "AccumulateNode")
                                                         :accum accumulator
-                                                        :env env}
-                                                       compile-expr-opts)
+                                                        :env env})
                                            :compilation-ctx {:compile-ctx {:condition condition
                                                                            :accumulator accumulator
                                                                            :env env
@@ -1256,8 +1254,7 @@
      (doseq [[id production-node] id-to-production-node]
        (extract-exprs-from-production-node! {:node-expr-lookup node-expr-lookup
                                              :id id
-                                             :production-node production-node
-                                             :compile-expr-opts compile-expr-opts}))
+                                             :production-node production-node}))
 
      (doseq [[id beta-node] id-to-condition-node]
        (extract-exprs-from-beta-node! {:node-expr-lookup node-expr-lookup

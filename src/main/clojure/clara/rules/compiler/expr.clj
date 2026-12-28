@@ -213,7 +213,7 @@
   [^ExprStrictEquiv expr-strict-equiv]
   (.-expr expr-strict-equiv))
 
-(def ^:private default-compile-equiv-fn
+(def ^:internal default-compile-equiv-fn
   "The `:compile-equiv-fn` when none is given: wraps a `:form` in an `ExprStrictEquiv` with the
    default ignored metadata keys."
   (->expr-strict-equiv-builder))
@@ -968,10 +968,8 @@
 
   * `:constraints` - the test condition's constraints.
 
-  * `:env` - the production's env.
-
-  See: `clara.rules.compiler/->compile-expr-opts` for `compile-expr-opts`."
-  [{:keys [node-id constraints env] :as _test-expr-input} _compile-expr-opts]
+  * `:env` - the production's env."
+  [{:keys [node-id constraints env] :as _test-expr-input}]
   (let [binding-keys (variables-as-keywords constraints)
         fn-name (mk-node-fn-name "TestNode" node-id "TE")]
     ;; exceedingly unlikely that we'd have a test node without bound variables to be tested,
@@ -998,10 +996,8 @@
 
   * `:rhs` - the production's RHS form.
 
-  * `:env` - the production's env.
-
-  See: `clara.rules.compiler/->compile-expr-opts` for `compile-expr-opts`."
-  [{:keys [action-name binding-keys rhs env] :as _action-expr-input} _compile-expr-opts]
+  * `:env` - the production's env."
+  [{:keys [action-name binding-keys rhs env] :as _action-expr-input}]
   (let [;; Avoid creating let bindings in the compile code that aren't actually used in the body.
         ;; The bindings only exist in the scope of the RHS body, not in any code called by it,
         ;; so this scanning strategy will detect all possible uses of binding variables in the RHS.
@@ -1031,10 +1027,8 @@
 
   * `:accum` - the accumulator expression.
 
-  * `:env` - the production's env.
-
-  See: `clara.rules.compiler/->compile-expr-opts` for `compile-expr-opts`."
-  [{:keys [node-id node-type accum env] :as _accum-expr-input} _compile-expr-opts]
+  * `:env` - the production's env."
+  [{:keys [node-id node-type accum env] :as _accum-expr-input}]
   (let [;; AccE will stand for AccumExpr
         fn-name (mk-node-fn-name node-type node-id "AccE")]
     `(fn* ~fn-name [~'?__env__]
