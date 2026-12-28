@@ -2,13 +2,10 @@
   "Schema definition of Clara data structures using Prismatic's Schema library. This includes structures for rules and queries, as well as the schema
    for the underlying Rete network itself. This can be used by tools or other libraries working with rules."
   (:require [schema.core :as s])
-  (:import [ham_fisted UnsharedHashMap UnsharedLongHashMap]))
+  (:import [ham_fisted UnsharedLongHashMap]))
 
 (def MutableLongHashMap
   UnsharedLongHashMap)
-
-(def MutableHashMap
-  UnsharedHashMap)
 
 (def Function
   (s/pred ifn? "ifn?"))
@@ -164,11 +161,8 @@
    ;; Map of identifier to new bindings created by the corresponding node.
    :id-to-new-bindings MutableLongHashMap
 
-   ;; Map of sharing key to the identifier of the one condition node with that key. A sharing key is a
-   ;; condition node's set of parent ids and its compared node description; see
-   ;; clara.rules.compiler/to-beta-graph. Present only while the graph is built; the graph that
-   ;; clara.rules.compiler/to-beta-graph returns omits it.
-   (s/optional-key :sharing-key-to-condition-id) MutableHashMap})
+   ;; For internal use.
+   s/Keyword s/Any})
 
 (defn tuple
   "Given `items`, a list of schemas, will generate a schema to validate that a vector contains and is in the order provided
