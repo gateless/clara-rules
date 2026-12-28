@@ -253,6 +253,73 @@
     (is (thrown? Exception (macroexpand `(dsl/parse-query [] ~lhs)))
         (pr-str lhs))))
 
+(deftest test-defrule-handler-binds-only-the-locals-its-rule-uses
+  (let [rule-def-form (binding [*ns* (the-ns 'clara.test-dsl)]
+                        (dsl/rule-body->rule-def-form 'env-rule
+                                                      '([:in/a [{:keys [v]}] (= ?v v)]
+                                                        =>
+                                                        (clara.rules/insert! {:type :out :v (+ ?v used)}))
+                                                      {'used nil
+                                                       'unused nil}
+                                                      {}))
+        rule-def-symbols (into #{} (filter symbol?) (tree-seq coll? seq rule-def-form))]
+    (is (contains? rule-def-symbols 'used))
+    (is (not (contains? rule-def-symbols 'unused))
+        "the precompiled RHS does not bind a local that its rule's `:env` does not hold")))
+
+(deftest test-type-hints-in-a-parsed-rule
+  ;; Eval'd, so that a parse that throws fails this test rather than the loading of this namespace.
+  (let [out-query (dsl/parse-query [] [[?out <- :out]])
+        fire-out (fn [rule fact]
+                   (into #{}
+                         (map :?out)
+                         (-> [rule out-query]
+                             (mk-session :fact-type-fn :type :cache false)
+                             (insert fact)
+                             fire-rules
+                             (query out-query))))]
+    (testing "`dsl/parse-rule` qualifies class hints, keeps primitive hints, and uses readable string tags for arrays"
+      (let [rule (binding [*ns* (the-ns 'clara.test-dsl)]
+                   (eval '(clara.rules.dsl/parse-rule [[:in/a [{:keys [v s xs ns-arr]}]
+                                                        (= ?v (inc ^long v))
+                                                        (= ?n (.length ^String s))
+                                                        (= ?xs-len (alength ^String/1 xs))
+                                                        (= ?ns-len (alength ^long/1 ns-arr))]]
+                                                      (clara.rules/insert! {:type :out
+                                                                            :v ?v
+                                                                            :n ?n
+                                                                            :xs-len ?xs-len
+                                                                            :ns-len ?ns-len}))))
+            constraints (-> rule :lhs first :constraints)
+            tags (into #{}
+                       (keep (comp :tag meta))
+                       (tree-seq coll? seq constraints))]
+        (is (= '#{long java.lang.String "[Ljava.lang.String;" "[J"} tags)
+            "primitive hints stay symbols, class hints are qualified, array hints are readable strings")
+        (is (= constraints
+               (read-string (binding [*print-meta* true] (pr-str constraints))))
+            "constraints with metadata round-trip cleanly through print/read")
+        (is (= #{{:type :out :v 2 :n 3 :xs-len 2 :ns-len 3}}
+               (fire-out rule {:type :in/a
+                               :v 1
+                               :s "abc"
+                               :xs (into-array String ["a" "b"])
+                               :ns-arr (long-array [1 2 3])})))))
+    (testing "`clara.rules/defrule` supports primitive and Clojure 1.12 array hints"
+      (try
+        (binding [*ns* (the-ns 'clara.test-dsl)]
+          (eval '(clara.rules/defrule hinted-defrule
+                   [:in/a [{:keys [v xs]}]
+                    (= ?v (inc ^long v))
+                    (= ?xs-len (alength ^String/1 xs))]
+                   =>
+                   (clara.rules/insert! {:type :out :v ?v :xs-len ?xs-len}))))
+        (let [rule ((ns-resolve 'clara.test-dsl 'hinted-defrule))]
+          (is (= #{{:type :out :v 2 :xs-len 2}}
+                 (fire-out rule {:type :in/a :v 1 :xs (into-array String ["a" "b"])}))))
+        (finally
+          (ns-unmap 'clara.test-dsl 'hinted-defrule))))))
+
 (defrecord RecordWithDash [test-field])
 
 (def-rules-test test-record-with-dash-in-field

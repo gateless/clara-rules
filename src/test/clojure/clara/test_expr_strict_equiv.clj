@@ -1,8 +1,9 @@
 (ns clara.test-expr-strict-equiv
   (:require [clara.rules :as r]
             [clara.rules.compiler :as com]
-            [clara.rules.engine :as eng]
             [clara.rules.compiler.expr :as expr]
+            [clara.rules.dsl :as dsl]
+            [clara.rules.engine :as eng]
             [clojure.core.cache.wrapped :as cache]
             [clojure.test :refer [deftest is testing]]
             [ham-fisted.api :as hf]
@@ -286,3 +287,63 @@
       (is (= {:alpha 2 :beta 4}
              (count-nodes productions))
           "By default the pair keeps its own nodes."))))
+
+(def ^:private dedupe-out-query
+  (dsl/parse-query [] [[?out <- :out]]))
+
+(def ^:private string-length-rule
+  (dsl/parse-rule [[:in/a [{:keys [s]}] (= ?n (.length ^String s))]]
+                  (r/insert! {:type :out :n ?n})))
+
+(def ^:private char-sequence-length-rule
+  ;; `=` to `string-length-rule`, but not strictly equivalent: only the type hint differs.
+  (dsl/parse-rule [[:in/a [{:keys [s]}] (= ?n (.length ^CharSequence s))]]
+                  (r/insert! {:type :out :n ?n})))
+
+(defn- build-dedupe-session
+  [productions & options]
+  (com/mk-session (into [productions :fact-type-fn :type :cache false] options)))
+
+(defn- get-production-count
+  [session]
+  (-> session eng/components :rulebase :productions count))
+
+(defn- fire-dedupe-query-results
+  "The `?out` of each result of `dedupe-out-query`, duplicates kept, after `facts` are inserted and
+  fired."
+  [session & facts]
+  (mapv :?out (-> session (r/insert-all facts) r/fire-rules (r/query dedupe-out-query))))
+
+(deftest test-productions-are-deduped-by-strict-equivalence
+  (testing "strictly equivalent productions are one production, whatever their source position"
+    (let [moved-rule (update string-length-rule :rhs vary-meta assoc :line 1000)
+          session (build-dedupe-session [string-length-rule moved-rule dedupe-out-query])]
+      (is (= 2 (get-production-count session)))
+      (is (= [{:type :out :n 3}]
+             (fire-dedupe-query-results session {:type :in/a :s "abc"})))))
+  (testing "productions that only `=` equates are kept apart, since they compile differently"
+    (let [session (build-dedupe-session [string-length-rule char-sequence-length-rule dedupe-out-query])]
+      (is (= 3 (get-production-count session)))
+      (is (= [{:type :out :n 3} {:type :out :n 3}]
+             (fire-dedupe-query-results session {:type :in/a :s "abc"})))))
+  (testing "`:compile-equiv-fn` `:form` dedupes by `=`, as earlier versions did"
+    (let [session (build-dedupe-session [string-length-rule char-sequence-length-rule dedupe-out-query]
+                                        :compile-equiv-fn :form)]
+      (is (= 2 (get-production-count session)))))
+  (testing "named productions that only `=` equates have non-unique names"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Non-unique production names"
+                          (build-dedupe-session [(assoc string-length-rule :name "dup")
+                                                 (assoc char-sequence-length-rule :name "dup")])))))
+
+;; Defined at the top level: in a `let`, `dsl/parse-query` would capture the locals as an `:env`.
+(def ^:private string-length-query
+  (dsl/parse-query [] [[?out <- :out (= 3 (.length ^String (:s this)))]]))
+
+(def ^:private char-sequence-length-query
+  (dsl/parse-query [] [[?out <- :out (= 3 (.length ^CharSequence (:s this)))]]))
+
+(deftest test-ambiguous-query-maps-throw
+  (is (= string-length-query char-sequence-length-query))
+  (is (thrown-with-msg? clojure.lang.ExceptionInfo #"ambiguous"
+                        (build-dedupe-session [string-length-query char-sequence-length-query]))
+      "two query nodes, which a query by the map cannot tell apart"))

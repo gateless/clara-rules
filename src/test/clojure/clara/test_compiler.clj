@@ -97,11 +97,18 @@
         "a type with no fields uses none")))
 
 (deftest test-non-equality-unifications
-  (let [constraints '[(= ?x (:x this))
+  (let [constraints '[;; Locally binds `?x`; alpha node evaluates it and hash-joins if needed.
+                      (= ?x (:x this))
+                      ;; Non-equality form, but `?x` is bound locally in this condition.
                       (> (:y this) ?x)
+                      ;; Non-equality form referencing ancestor variable `?z`.
                       (> (:y this) ?z)
+                      ;; Top-level `=`, but ancestor variable `?z` is nested inside non-equality
+                      ;; `(inc ?z)`, so the alpha node cannot bind or hash-join on `?z`.
                       (= ?w (inc ?z))
+                      ;; `=` nested inside non-equality `not`, so `?q` is not bound locally.
                       (not (= ?q (:q this)))
+                      ;; Ancestor variable `?m` nested inside non-seq collections within `contains?`.
                       (contains? #{[?m]} (:m this))
                       (= ?v 1)]]
     (is (= '#{(> (:y this) ?z)

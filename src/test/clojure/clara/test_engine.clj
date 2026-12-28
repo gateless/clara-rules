@@ -5,7 +5,6 @@
   {:author "Jose Gomez"
    :salience 1000}
   (:require [clara.rules :refer [mk-session
-                                 fire-rules
                                  fire-rules-async
                                  query
                                  defrule defquery
