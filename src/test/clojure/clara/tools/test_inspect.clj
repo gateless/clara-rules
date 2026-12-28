@@ -7,6 +7,8 @@
                                          without-full-logging]]
             #_{:clj-kondo/ignore [:unused-referred-var]}
             [clara.rules :refer [insert fire-rules insert! insert-unconditional! retract query]]
+            [clara.rules.compiler :as com]
+            [clara.rules.dsl :as dsl]
             [clara.rules.engine :as eng]
             [clara.rules.accumulators :as acc]
             [schema.test :as st]
@@ -642,3 +644,27 @@
     (is (empty?  (-> fired-no-listening inspect :rule-matches (get cold-rule))))
     (is (empty?  (-> fired-with-listening inspect :rule-matches (get cold-rule))))
     (is (empty?  (-> fired-disabled-listening inspect :rule-matches (get cold-rule))))))
+
+(def ^:private string-length-rule
+  (dsl/parse-rule [[:in [{:keys [s]}] (= ?n (.length ^String s))]]
+                  (insert! {:type :out :n ?n})))
+
+(def ^:private char-sequence-length-rule
+  ;; `=` to `string-length-rule`, but not strictly equivalent: only the type hint differs.
+  (dsl/parse-rule [[:in [{:keys [s]}] (= ?n (.length ^CharSequence s))]]
+                  (insert! {:type :out :n ?n})))
+
+(deftest test-inspect-unnamed-rules-that-only-=-equates
+  ;; The rules have nodes of their own, and one key in each map that `inspect` returns.
+  (let [session (-> (com/mk-session [[string-length-rule char-sequence-length-rule]
+                                     :fact-type-fn :type
+                                     :cache false])
+                    with-full-logging
+                    (insert {:type :in :s "abc"})
+                    fire-rules)
+        {:keys [rule-matches insertions fact->explanations unfiltered-rule-matches]} (inspect session)]
+    (is (= string-length-rule char-sequence-length-rule))
+    (is (= 2 (count (get rule-matches string-length-rule))))
+    (is (= 2 (count (get insertions string-length-rule))))
+    (is (= 2 (count (get fact->explanations {:type :out :n 3}))))
+    (is (= 2 (count (get unfiltered-rule-matches string-length-rule))))))

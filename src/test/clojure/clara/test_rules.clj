@@ -2,34 +2,34 @@
   (:require [clara.sample-ruleset :as sample]
             [clara.other-ruleset :as other]
             [clara.rules.test-rules-data :as rules-data]
-            [clara.rules :refer :all]
-            [clojure.test :refer :all]
-            [clara.rules.testfacts :refer :all]
+            [clara.rules :refer [mk-session defsession defhierarchy
+                                 defrule defquery fire-rules query
+                                 insert insert-all retract
+                                 retract! insert! insert-unconditional!]]
+            [clojure.test :refer [deftest testing is use-fixtures]]
+            [clara.rules.testfacts :refer [->Cold ->Hot ->Temperature ->TemperatureHistory
+                                           ->WindSpeed ->LousyWeather ->ColdAndWindy
+                                           ->First ->Second ->Third ->Fourth]]
             [clara.rules.engine :as eng]
             [clara.rules.compiler :as com]
             [clara.rules.accumulators :as acc]
             [clara.rules.dsl :as dsl]
             [clara.tools.tracing :as t]
-            [clojure.set :as s]
             [clojure.edn :as edn]
-            [clojure.walk :as walk]
             [clara.sample-ruleset-seq :as srs]
             [clara.order-ruleset :as order-rules]
             [clojure.core.cache :refer [CacheProtocol]]
             [clojure.core.cache.wrapped :as cache]
             [schema.test]
-            [schema.core :as sc]
-            [clara.tools.testing-utils :as tu :refer [assert-ex-data]]
-            [clara.rules.platform :as platform])
+            [clara.tools.testing-utils :as tu :refer [assert-ex-data]])
   (:import [clara.rules.testfacts Temperature WindSpeed Cold Hot TemperatureHistory
-            ColdAndWindy LousyWeather First Second Third Fourth FlexibleFields]
+            ColdAndWindy LousyWeather First Second Third Fourth]
            [clara.rules.engine
-            ISession
-            ISystemFact]
-           [java.util TimeZone]
+            ISession]
            [clara.tools.tracing
             PersistentTracingListener]
            [java.util
+            #_{:clj-kondo/ignore [:unused-import]}
             List
             LinkedList
             ArrayList]))
@@ -55,7 +55,7 @@
 
 (defn identity-retract
   "Retract function that does nothing for testing purposes."
-  [state retracted]
+  [state _retracted]
   state)
 
 (defn average-value
@@ -814,8 +814,7 @@
 
 (deftest test-no-temp
 
-  (let [rule-output (atom nil)
-        ;; Insert a new fact and ensure it exists.
+  (let [;; Insert a new fact and ensure it exists.
 
         temp-query (dsl/parse-query [] [[Temperature (= ?t temperature)]])
 
@@ -917,7 +916,7 @@
   (let [special-ancestor-query (dsl/parse-query [] [[?result <- :my-ancestor]])
         type-ancestor-query (dsl/parse-query [] [[?result <- Object]])
 
-        session (-> (mk-session [special-ancestor-query type-ancestor-query] :ancestors-fn (fn [type] [:my-ancestor]))
+        session (-> (mk-session [special-ancestor-query type-ancestor-query] :ancestors-fn (fn [_type] [:my-ancestor]))
                     (insert (->Temperature 15 "MCI"))
                     (insert (->Temperature 10 "MCI"))
                     (insert (->Temperature 80 "MCI"))
@@ -992,6 +991,56 @@
     ;; The above rules should share a root condition, so there are
     ;; only two distinct conditions in our network, plus the root node.
     (is (= 3 (count (:id-to-condition-node beta-graph))))))
+
+(deftest test-shared-condition-after-or
+  ;; A condition after an :or has a parent for each branch. Queries with the same :or and the same
+  ;; condition after it share that node, while the same condition after one branch alone has other
+  ;; parents and gets its own node, see https://github.com/oracle-samples/clara-rules/issues/433.
+  (let [windy-query-1 (dsl/parse-query [] [[:or
+                                            [Temperature (< temperature 20)]
+                                            [Temperature (> temperature 80)]]
+                                           [?w <- WindSpeed (> windspeed 25)]])
+        windy-query-2 (dsl/parse-query [] [[:or
+                                            [Temperature (< temperature 20)]
+                                            [Temperature (> temperature 80)]]
+                                           [?w <- WindSpeed (> windspeed 25)]])
+        cold-windy-query (dsl/parse-query [] [[Temperature (< temperature 20)]
+                                              [?w <- WindSpeed (> windspeed 25)]])
+        queries [windy-query-1 windy-query-2 cold-windy-query]
+        beta-graph (com/to-beta-graph (set queries) (let [x (atom 0)]
+                                                      (fn []
+                                                        (swap! x inc))))
+        windy-parents (->> (:id-to-condition-node beta-graph)
+                           (keep (fn [[id node]]
+                                   (when (= WindSpeed (-> node :condition :type))
+                                     (get (:backward-edges beta-graph) id))))
+                           (map count)
+                           sort)]
+    (testing "the two queries with the :or share one WindSpeed node with both branches as parents"
+      (is (= [1 2] windy-parents)))
+    (testing "the returned graph omits the sharing keys used while building it"
+      (is (not (contains? beta-graph :sharing-key-to-condition-id))))
+    (testing "every query still matches"
+      (let [session (-> (mk-session queries :cache false)
+                        (insert (->Temperature 10 "MCI") (->WindSpeed 30 "MCI"))
+                        (fire-rules))]
+        (doseq [q queries]
+          (is (= [{:?w (->WindSpeed 30 "MCI")}]
+                 (query session q))))))))
+
+(deftest test-beta-node-ids-must-increase
+  ;; Building the network's nodes relies on every child having a larger id than its parents, so an
+  ;; id fn that does not return larger ids is rejected while the beta graph is built.
+  (let [cold-windy-query (dsl/parse-query [] [[Temperature (< temperature 20)]
+                                              [?w <- WindSpeed (> windspeed 25)]])
+        increasing-id-fn (let [x (atom 0)] #(swap! x inc))
+        decreasing-id-fn (let [x (atom 100)] #(swap! x dec))]
+    (testing "increasing ids build the graph"
+      (is (some? (com/to-beta-graph #{cold-windy-query} increasing-id-fn))))
+    (testing "decreasing ids are rejected"
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo
+                            #"is not larger than the ids of its parents"
+                            (com/to-beta-graph #{cold-windy-query} decreasing-id-fn))))))
 
 (def external-type :temperature)
 
@@ -1115,7 +1164,7 @@
 
       ;; Ensure the rule output reflects the salience-defined order.
       ;; independently of the order of the rules.
-      (dotimes [n 10]
+      (dotimes [_n 10]
 
         (reset! salience-rule-output [])
 
@@ -1276,15 +1325,16 @@
                (fire-rules)
                (query q2))))))
 
-#_{:clj-kondo/ignore [:unresolved-symbol]}
 (deftest test-unmatched-nested-binding
   ;; This should throw an exception because ?w may not be bound. There is no
   ;; ancestor of the constraint that includes ?w, so there isn't a consitent value
   ;; that can be associated with ?w, therefore we throw an exception when
   ;; compiling the rules.
-  (let [same-wind-and-temp (dsl/parse-query []
-                                            [[WindSpeed (or (= "MCI" location)
-                                                            (= ?w windspeed))]])]
+  (let [same-wind-and-temp
+        #_{:clj-kondo/ignore [:unresolved-symbol]}
+        (dsl/parse-query []
+                         [[WindSpeed (or (= "MCI" location)
+                                         (= ?w windspeed))]])]
 
     (assert-ex-data {:variables #{'?w}}
                     (mk-session [same-wind-and-temp]))))
@@ -1353,31 +1403,32 @@
     (assert-ex-data {:variables #{'?unbound}}
                     (mk-session [negation-equality-unbound]))))
 
-(deftest test-capture-env-bindings
-  (let [foo 100
-        bar 200
-        zulu 300
-        test-capture-env-rule1 (dsl/parse-rule [[:bar]]
-                                               (insert! :thing {:foo foo}
-                                                        :bar bar))
-        test-capture-env-query1 (dsl/parse-query [] [[?result <- :bar [{:keys [a-foo a-bar]}]
-                                                      (= a-foo foo) (= a-bar bar)]])]
-    (defrule test-capture-env-rule2
-      [:bar]
-      =>
-      (insert! :thing {:foo foo
-                       :bar bar}))
-    (defquery test-capture-env-query2
-      []
-      [?result <- :bar [{:keys [a-foo a-bar]}]
-       (= a-foo foo) (= a-bar bar)])
+(let [foo 100
+      bar 200]
 
-    (is (= {:foo 100
-            :bar 200}
-           (:env test-capture-env-rule1)
-           (:env (test-capture-env-rule2))
-           (:env test-capture-env-query1)
-           (:env test-capture-env-query2)))))
+  (defrule test-capture-env-rule2
+    [:bar]
+    =>
+    (insert! :thing {:foo foo
+                     :bar bar}))
+  (defquery test-capture-env-query2
+    []
+    [?result <- :bar [{:keys [a-foo a-bar]}]
+     (= a-foo foo) (= a-bar bar)])
+
+  (deftest test-capture-env-bindings
+    (let [_zulu 300
+          test-capture-env-rule1 (dsl/parse-rule [[:bar]]
+                                                 (insert! :thing {:foo foo}
+                                                          :bar bar))
+          test-capture-env-query1 (dsl/parse-query [] [[?result <- :bar [{:keys [a-foo a-bar]}]
+                                                        (= a-foo foo) (= a-bar bar)]])]
+      (is (= {:foo 100
+              :bar 200}
+             (:env test-capture-env-rule1)
+             (:env (test-capture-env-rule2))
+             (:env test-capture-env-query1)
+             (:env test-capture-env-query2))))))
 
 ;; Test for: https://github.com/cerner/clara-rules/issues/96
 (deftest test-destructured-binding
@@ -1496,7 +1547,7 @@
         to-int-rule (dsl/parse-rule [[?s <- String]]
                                     (try
                                       (reset! int-value (Integer/parseInt ?s))
-                                      (catch NumberFormatException e
+                                      (catch NumberFormatException _e
                                         (reset! int-value -1))))]
 
     ;; Test successful integer parse.
@@ -1517,8 +1568,8 @@
   (let [q (dsl/parse-query []
                            ;; Make two conditions that are very similar, but differ
                            ;; where a nil will be compared to something else.
-                           [[(acc/accum {:retract-fn identity-retract :reduce-fn (fn [x y] nil)}) :from [Temperature]]
-                            [(acc/accum {:retract-fn identity-retract :reduce-fn (fn [x y] 10)}) :from [Temperature]]])
+                           [[(acc/accum {:retract-fn identity-retract :reduce-fn (fn [_x _y] nil)}) :from [Temperature]]
+                            [(acc/accum {:retract-fn identity-retract :reduce-fn (fn [_x _y] 10)}) :from [Temperature]]])
         s (mk-session [q])]
 
     ;; Mostly just ensuring the rulebase was compiled successfully.
@@ -1733,7 +1784,6 @@
       (is (= distinct-sessions
              [s1 s2 s5 s6 s8])))))
 
-#_{:clj-kondo/ignore [:unresolved-symbol]}
 (deftest test-try-eval-failures-includes-compile-ctx
   (let [q1 (dsl/parse-query [] [[:not [Temperature (= ?t temperature)]]])
         q2 (dsl/parse-query [] [[First (= ?b bogus)]])]
@@ -2049,7 +2099,6 @@
       (is (= [:hot :cold] holder2)))))
 
 ;; TODO: Move this to test-dsl once a strategy for replicating assert-ex-data is determined and implemented.
-#_{:clj-kondo/ignore [:unresolved-symbol]}
 (deftest test-reused-var-in-constraints
   (let [q (dsl/parse-query [] [[Temperature (= ?t (+ 5 temperature)) (< ?t 10)]])
 
@@ -2115,9 +2164,9 @@
               :rhs `(do (reset! ~'rule-output ~'?__token__))
               :env {:rule-output rule-output}}
 
-        session (-> (mk-session [rule])
-                    (insert (->Temperature 10 "MCI"))
-                    (fire-rules))]
+        _session (-> (mk-session [rule])
+                     (insert (->Temperature 10 "MCI"))
+                     (fire-rules))]
 
     (is (has-fact? @rule-output (->Temperature 10 "MCI")))))
 
@@ -2133,9 +2182,8 @@
                          :reduce-fn conj
                          :retract-fn (fn [items retracted] (remove #{retracted} items))
                          :convert-return-fn (fn [items]
-                                              (do
-                                                (swap! accum-state conj items)
-                                                items))})
+                                              (swap! accum-state conj items)
+                                              items)})
 
         common-ancestor-rule (dsl/parse-rule [[?lists <- stateful-accum :from [List]]]
                                              ;; don't care about whats inserted
@@ -2144,9 +2192,9 @@
         array-list (ArrayList.)
         linked-list (LinkedList.)
 
-        ses (-> (mk-session [common-ancestor-rule])
-                (insert-all [array-list linked-list])
-                (fire-rules))]
+        _ses (-> (mk-session [common-ancestor-rule])
+                 (insert-all [array-list linked-list])
+                 (fire-rules))]
 
     (is (not-any? #(= 1 (count %)) @accum-state)
         "Facts with common ancestors should be batched together, expected either the initial accumulator value or a vector containing both lists but never a vector containing one list.")))
@@ -2324,10 +2372,10 @@
                                     (retract (->Cold 0))
                                     fire-rules)
 
-        single-ops-retract-fire-insertion (-> empty-session
-                                              (retract (->Cold 0))
-                                              fire-rules
-                                              (insert (->Cold 0)))
+        _single-ops-retract-fire-insertion (-> empty-session
+                                               (retract (->Cold 0))
+                                               fire-rules
+                                               (insert (->Cold 0)))
 
         two-cold-one-retracted-first (-> empty-session
                                          (insert (->Cold -10))
@@ -2486,17 +2534,17 @@
 (deftest test-local-scope-visible-in-join-filter
   (let [check-exception (dsl/parse-query [] [[WindSpeed (= ?w windspeed)]
                                              [Temperature (= ?t temperature)
-                                              (> ?t ?w)]])]
+                                              (> ?t ?w)]])
+        e (try
+            (-> (mk-session [check-exception])
+                (insert (->WindSpeed 10 "MCI") (->Temperature nil "MCI"))
+                (fire-rules)
+                (query check-exception))
+            (is false "Scope binding test is expected to throw an exception.")
+            (catch Exception e e))]
 
-    (let [e (try
-              (-> (mk-session [check-exception])
-                  (insert (->WindSpeed 10 "MCI") (->Temperature nil "MCI"))
-                  (fire-rules)
-                  (query check-exception))
-              (is false "Scope binding test is expected to throw an exception.")
-              (catch Exception e e))]
-      (is (= {:?w 10, :?t nil}
-             (-> e (ex-data) :bindings))))))
+    (is (= {:?w 10, :?t nil}
+           (-> e (ex-data) :bindings)))))
 
 (deftest test-include-details-when-exception-is-thrown-in-test-filter
   (testing "when a condition exception is thrown ensure it contains the necessary details and text"
@@ -2542,7 +2590,6 @@
                                                               :lhs  []
                                                               :rhs  '(println "I have no meaning outside of this test")}))) {})))
 
-#_{:clj-kondo/ignore [:unresolved-symbol]}
 (deftest test-negation-multiple-children-exception
   (let [not-rule (dsl/parse-rule [[:not
                                    [Hot (= ?t temperature)]

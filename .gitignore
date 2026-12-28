@@ -15,7 +15,8 @@ figwheel_server.log
 *.*~
 .idea/*
 *.iml
-.clj-kondo
+.clj-kondo/.cache
+.clj-kondo/imports
 .lsp
 .cpcache
 node_modules/*

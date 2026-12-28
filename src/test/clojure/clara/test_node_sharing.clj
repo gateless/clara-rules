@@ -1,28 +1,24 @@
 (ns clara.test-node-sharing
   (:require [clara.tools.testing-utils :refer [def-rules-test] :as tu]
+            #_{:clj-kondo/ignore [:unused-referred-var]}
             [clara.rules :refer [fire-rules
                                  insert
-                                 insert-all
-                                 insert-unconditional!
                                  insert!
-                                 retract
                                  query]]
-
-            [clara.rules.testfacts :refer [->Temperature ->Cold ->WindSpeed
-                                           ->ColdAndWindy]]
-            [clojure.test :refer [is deftest run-tests testing use-fixtures]]
+            [clara.rules.testfacts :refer [->Cold ->WindSpeed ->ColdAndWindy]]
+            [clojure.test :refer [is use-fixtures]]
             [clara.rules.accumulators]
             [schema.test :as st])
+  #_{:clj-kondo/ignore [:unused-import]}
   (:import [clara.rules.testfacts
             Temperature
             Cold
-            WindSpeed
             ColdAndWindy
             WindSpeed]))
 
 (use-fixtures :once st/validate-schemas tu/opts-fixture tu/side-effect-holder-fixture)
 
-;; See issue 433 for more information
+;; See https://github.com/oracle-samples/clara-rules/issues/433 for more information
 (def-rules-test test-or-sharing-same-condition
   {:rules [or-rule [[[:or
                       [::a]

@@ -571,11 +571,10 @@
              (:query-results (session-test (d/assemble-restored-session restored-rb {}))))))))
 
 (deftest test-deserialize-without-compiler-cache
-  (testing "a serialized :cache-key does not break deserialization when the compiler cache is off"
+  (testing "deserialization works when the compiler cache is off"
     (let [rule (dsl/parse-rule [[Temperature (< temperature 20) (= ?t temperature)]]
                                (insert! (->Cold ?t)))
           cold-query (dsl/parse-query [] [[?c <- Cold]])
-          ;; The default compiler cache adds a :cache-key to the ctx of the eval'd rule.
           s (com/mk-session [[rule cold-query] :cache false])
           restored (d/assemble-restored-session (rb-serde s {:compiler-cache false}) {})]
       (is (= [{:?c (->Cold 10)}]
