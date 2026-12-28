@@ -5,7 +5,6 @@
   {:author "Jose Gomez"
    :salience 1000}
   (:require [clara.rules :refer [mk-session
-                                 fire-rules
                                  fire-rules-async
                                  query
                                  defrule defquery
@@ -80,20 +79,16 @@
             :cache true}           ; :cache set at the rule level
            (:props (test-override-rule))))))
 
-(deftest test-build-rule-prop-merge
+(deftest test-rule-prop-merge
   (testing ":cache is an allowed namespace property"
     (is (contains? dsl/allowed-ns-props-set :cache)))
   (testing "rule props override namespace props, and disjoint ns props are kept"
-    ;; The deprecated `dsl/build-rule` still merges extra properties, e.g. the namespace
-    ;; properties, beneath the rule's own.
-    (let [rule
-          #_{:clj-kondo/ignore [:deprecated-var]}
-          (dsl/build-rule 'r
-                          '[{:salience 10 :cache true}
-                            [:number (= value ?value)]
-                            => (do nil)]
-                          {} nil
-                          {:salience 999 :author "ns" :cache false})]
+    (let [rule (#'dsl/rule-body->rule-map 'r
+                                          '[{:salience 10 :cache true}
+                                            [:number (= value ?value)]
+                                            => (do nil)]
+                                          {} nil
+                                          {:salience 999 :author "ns" :cache false})]
       (is (= {:salience 10 :author "ns" :cache true}
              (:props rule))))))
 

@@ -18,32 +18,32 @@
 
      `(transform-rhs-fn rhs {:keys [production compile-phase]})`
 
-    with the RHS form of a rule, the rule (`production`, see `clara.rules.schema/Rule`), and the
+  with the RHS form of a rule, the rule (`production`, see `clara.rules.schema/Rule`), and the
   `compile-phase` (`:definition` or `:session`), that returns the RHS form to compile instead. It
   must return a form, not nil or false, which throws. Returning `rhs` itself when it changes nothing
   is not required, but is cheaper/preferred.
 
-     It is called at up to two compile phases:
+  It can be called in these compile phases:
 
-     - `:definition` - called by `clara.rules/defrule` before precompiling the RHS into the rule's
-  var, only for `defrule` forms expanded while the transform is set. It is not called at
-  `:definition` for rules defined before the transform was set or rules built without
+  * `:definition` - called by `clara.rules/defrule` before precompiling the RHS into the rule's var,
+  only for `defrule` forms expanded while the transform is set. It is not called at `:definition`
+  for rules defined before the transform was set or rules built in a way that does not align with
   `clara.rules/defrule` (see: `clara.rules.dsl/rule-body->rule-def-form`). At `:definition`,
   rule-body `:props` and `:env` values are unevaluated forms (e.g. the symbols of locals) and
   `production` has no `:handler`.
 
-     - `:session` - called by `clara.rules.compiler/mk-session` on every rule passed to it while the
+  * `:session` - called by `clara.rules.compiler/mk-session` on every rule passed to it while the
   transform is set, covering rules already transformed at `:definition`, rules defined before the
   transform was set, and non-`defrule` rules. At `:session`, `:props` and `:env` values are
   evaluated and a `defrule` rule holds its `:handler`. The `:default-rule-props` of
-  `clara.rules.compiler/mk-session` are never merged into `production`.
+  `clara.rules.compiler/mk-session` are not merged into `production`.
 
-     A transform that rewrites at both phases must be deterministic and idempotent so that a rule
-  already transformed at `:definition` produces a strictly equivalent RHS at `:session` and keeps
-  its precompiled `:handler`. A caller may also branch on `:compile-phase`: returning `rhs`
-  unchanged at `:definition` defers rewriting to `:session` (where a changed RHS drops `:handler`
-  and is compiled at session time); returning `rhs` unchanged at `:session` keeps any
-  `:definition`-time rewrite and leaves rules not transformed at `:definition` unchanged."
+  A transform that rewrites at both phases must be deterministic and idempotent so that a rule
+  already transformed at `:definition` produces an equivalent RHS at `:session` and keeps its
+  precompiled `:handler`. A caller may also branch on `:compile-phase`: returning `rhs` unchanged at
+  `:definition` defers rewriting to `:session` (where a changed RHS drops `:handler` and is compiled
+  at session time); returning `rhs` unchanged at `:session` keeps any `:definition`-time rewrite and
+  leaves rules not transformed at `:definition` unchanged."
   [transform-opts]
   (reset! global-transform-opts (or transform-opts {}))
   nil)
@@ -54,14 +54,14 @@
   @global-transform-opts)
 
 (defn- rhs-changed?
-  "Returns true when `transformed-rhs` is not strictly equivalent to `rhs`, as the default
-   `:compile-equiv-fn` of `clara.rules/mk-session` compares them, so their compiled code can
-   differ."
+  "Returns true when `transformed-rhs` is not strictly equivalent to `rhs`, as
+   `expr/default-compile-equiv-fn` compares them, so their compiled code can differ."
   [rhs transformed-rhs]
+  ;; Intentionally uses strict equivalence rather than a session's `:compile-equiv-fn`: this is an
+  ;; internal soundness check on the transform, not a pluggable sharing option.
   (and (not (identical? rhs transformed-rhs))
-       (let [compile-equiv-fn (expr/get-compile-equiv-fn {})]
-         (not= (expr/->sharing-key compile-equiv-fn rhs)
-               (expr/->sharing-key compile-equiv-fn transformed-rhs)))))
+       (not= (expr/->sharing-key expr/default-compile-equiv-fn rhs)
+             (expr/->sharing-key expr/default-compile-equiv-fn transformed-rhs))))
 
 (def ^:private source-position-meta-keys
   "The metadata keys of a form that locate it in its source file."
@@ -82,12 +82,11 @@
   "Returns `production` with its `:rhs` replaced by what `transform-rhs-fn` returns for it at
    `compile-phase` (`:definition` or `:session`), or `production` itself when it is a query, or the
    RHS returned is strictly equivalent to its own, see `rhs-changed?`. The RHS returned keeps the
-   source position metadata of the RHS it replaces, see `preserve-rhs-position-meta`. Throws when the
-   RHS returned is nil or false, which would make the rule a query."
-  [transform-rhs-fn production compile-phase]
-  (if (contains? production :rhs)
-    (let [rhs (:rhs production)
-          transformed-rhs (transform-rhs-fn rhs {:production production
+   source position metadata of the RHS it replaces, see `preserve-rhs-position-meta`. Throws when
+   the RHS returned is nil or false, which would make the rule a query."
+  [transform-rhs-fn {:keys [rhs] :as production} compile-phase]
+  (if rhs
+    (let [transformed-rhs (transform-rhs-fn rhs {:production production
                                                  :compile-phase compile-phase})]
       (when-not transformed-rhs
         (throw (ex-info (format "The :transform-rhs-fn returned %s for the RHS of the rule %s; it must return a form."

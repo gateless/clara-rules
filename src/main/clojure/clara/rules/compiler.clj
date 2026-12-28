@@ -139,45 +139,6 @@
                         edata
                         e))))))
 
-(def effective-type
-  "Returns the class the fact type `type` names when it is a symbol, else `type` itself. Memoized."
-  expr/effective-type)
-
-(def get-fields
-  "Returns a map of each field name of the fact type `type` to the symbol of its accessor: a record's
-   fields, by `.-field`, or a Java bean's properties, by their read method, with underscores in the
-   name replaced by dashes. Empty for any other type. Memoized."
-  expr/get-fields)
-
-(defn flatten-expression
-  "Flattens `expression` as `clojure.core/flatten` does, except that it flattens any collection,
-   not only sequential ones."
-  [expression]
-  (expr/flatten-expression expression))
-
-(defn variables-as-keywords
-  "Returns the set of variables in the s-expression `expression`, the symbols that start with `?`,
-   as keywords."
-  [expression]
-  (expr/variables-as-keywords expression))
-
-(defn field-name->accessors-used
-  "Returns a map of the field names of the fact type `type` that `constraints` use to the symbols
-   of their accessors, see `get-fields`."
-  [type constraints]
-  (expr/field-name->accessors-used type constraints))
-
-(defn mk-node-fn-name
-  "Returns the name of a generated node fn, for a consistent naming pattern across the rulebase.
-
-   * `node-type` - one of the node types of `clara.rules.engine`, a key of
-     `eng/node-type->abbreviated-type`.
-   * `node-id` - the node's id, reported when `node-type` is unknown.
-   * `fn-type` - what the fn is for the node, since a node can have more than one fn, e.g. an
-     accumulate node with a join filter."
-  [node-type node-id fn-type]
-  (expr/mk-node-fn-name node-type node-id fn-type))
-
 (defn- expr-type [expression]
   (if (map? expression)
     :condition
@@ -341,7 +302,7 @@
                (->> (rest constraint)
                     ;; We already have checked this level symbols for bound variables.
                     (remove symbol?)
-                    flatten-expression
+                    expr/flatten-expression
                     (filter expr/is-variable?)
                     ;; Variables previously bound in an expression are not free.
                     (remove bound-variables)
@@ -350,7 +311,7 @@
               ;; Binding forms are not supported nested within other forms, so
               ;; any variables that occur now are considered "free" variables.
               [bound-variables
-               (->> (flatten-expression constraint)
+               (->> (expr/flatten-expression constraint)
                     (filterv expr/is-variable?)
                     ;; Variables previously bound in an expression are not free.
                     (remove bound-variables)
@@ -596,7 +557,7 @@
                     condition)
 
         ;; Variables used in the constraints this node keeps.
-        constraint-bindings (variables-as-keywords (:constraints condition))
+        constraint-bindings (expr/variables-as-keywords (:constraints condition))
 
         ;; Variables used in the condition.
         cond-bindings (if (:fact-binding condition)
@@ -606,7 +567,7 @@
         ;; Variables used in the constraints moved to the join filter. Its :args are fact
         ;; destructuring locals, not logic variables.
         join-filter-bindings (when join-filter-expressions
-                               (variables-as-keywords (:constraints join-filter-expressions)))]
+                               (expr/variables-as-keywords (:constraints join-filter-expressions)))]
 
     (cond-> {:node-type node-type
              :condition condition
@@ -655,7 +616,7 @@
           ;; See https://github.com/cerner/clara-rules/issues/304 for more details
           ;; and a case that behaves incorrectly without this check.
           ancestor-bindings-in-negation-expr (set/intersection
-                                              (variables-as-keywords negation-expr)
+                                              (expr/variables-as-keywords negation-expr)
                                               ancestor-bindings)
 
           ancestor-bindings-insertion-form (into {}
@@ -893,8 +854,8 @@
    node that has its parents and its node description, compared by `compile-equiv-fn`, or else
    adds it; see `->condition-sharing-key`.
 
-   Returns `:new-ids`, the id of the chain's last node, and `:bindings`, `ancestor-bindings` with the
-   bindings the conjuncts add."
+   Returns `:new-ids`, the id of the chain's last node, and `:bindings`, `ancestor-bindings` with
+   the bindings the conjuncts add."
   [{:keys [conjuncts parent-ids env ancestor-bindings] :as build-ctx}
    :- (assoc BetaGraphBuildCtx
              :conjuncts [schema/Condition]
@@ -1058,20 +1019,26 @@
   (= #{0} (get backward-edges node-id)))
 
 (defn ^:internal ->compile-expr-opts
-  "Returns the `compile-expr-opts` that the node expression generators take, see
-   `expr/compile-condition`, from `options`, the options of `mk-session`, with their defaults:
+  "Returns `compile-expr-opts`, the map of options for the node expression generators of
+  `clara.rules.compiler.expr` that use them (`expr/->alpha-node-expr` and
+  `expr/->join-filter-expr-form`). The options decide how a node expression is built, rather than
+  what its fn computes. It is built from `options`, the options of `mk-session`, with their
+  defaults:
 
-   * `:unroll-fact-destructuring` - default true."
+   * `:unroll-fact-destructuring` - default true. When true, a condition's `{:keys [...]}` fact
+  destructuring is unrolled into keyword lookups on the fact, and a condition that only binds
+  variables to them gets an expr spec rather than a form. See the option of
+  `clara.rules/mk-session`."
   [options]
   {:unroll-fact-destructuring (get options :unroll-fact-destructuring true)})
 
 (defn- add-extracted-expr!
-  [{:keys [node-expr-lookup id expr-node-type s-expr compilation-ctx]}]
+  [{:keys [node-expr-lookup id expr-node-type node-expr compilation-ctx]}]
   ;; clj-kondo 2026.08.04 infers a numeric key from ham-fisted's assoc!, so ignore it.
   #_{:clj-kondo/ignore [:type-mismatch]}
   (hf/assoc! node-expr-lookup
              [id expr-node-type]
-             [s-expr (assoc compilation-ctx expr-node-type s-expr)])
+             [node-expr (assoc compilation-ctx expr-node-type node-expr)])
   node-expr-lookup)
 
 (defn- add-join-filter-expr!
@@ -1080,16 +1047,16 @@
   (add-extracted-expr! {:node-expr-lookup node-expr-lookup
                         :id id
                         :expr-node-type :join-filter-expr
-                        :s-expr (expr/compile-join-filter
-                                 {:type (:type join-filter-expressions)
-                                  :node-id id
-                                  :node-type node-type
-                                  :destructured-fact (first (:args join-filter-expressions))
-                                  :constraints (:constraints join-filter-expressions)
-                                  :ancestor-bindings join-filter-join-bindings
-                                  :element-bindings new-bindings
-                                  :env env}
-                                 compile-expr-opts)
+                        :node-expr (expr/->join-filter-expr-form
+                                    {:type (:type join-filter-expressions)
+                                     :node-id id
+                                     :node-type node-type
+                                     :destructured-fact (first (:args join-filter-expressions))
+                                     :constraints (:constraints join-filter-expressions)
+                                     :ancestor-bindings join-filter-join-bindings
+                                     :element-bindings new-bindings
+                                     :env env}
+                                    compile-expr-opts)
                         :compilation-ctx {:compile-ctx {:condition condition
                                                         :join-filter-expressions join-filter-expressions
                                                         :env env
@@ -1099,41 +1066,45 @@
   [{:keys [node-expr-lookup alpha-node compile-expr-opts]}]
   (let [{:keys [id condition env]} alpha-node
         {:keys [type constraints fact-binding args]} condition
-        cmeta (meta condition)]
+        cmeta (meta condition)
+        alpha-expr-input {:type type
+                          :node-id id
+                          :destructured-fact (first args)
+                          :constraints constraints
+                          :result-binding fact-binding
+                          :env env}
+
+        ;; An expr spec, for a condition that only binds variables, or a form to eval.
+        alpha-expr (expr/->alpha-node-expr alpha-expr-input compile-expr-opts)
+        node-expr (if (schema/expr-spec? alpha-expr)
+                    alpha-expr
+                    ;; Remove all metadata but file and line number to protect from evaluating
+                    ;; unsafe metadata. For more, see:
+                    ;; https://github.com/oracle-samples/clara-rules/pull/243
+                    (with-meta alpha-expr (select-keys cmeta [:line :file])))
+        compilation-ctx {:file (or (:file cmeta) *file*)
+                         :compile-ctx {:condition condition
+                                       :env env
+                                       :msg "compiling alpha node"}}]
     (add-extracted-expr! {:node-expr-lookup node-expr-lookup
                           :id id
                           :expr-node-type :alpha-expr
-                          :s-expr (with-meta (expr/compile-condition
-                                              {:type type
-                                               :node-id id
-                                               :destructured-fact (first args)
-                                               :constraints constraints
-                                               :result-binding fact-binding
-                                               :env env}
-                                              compile-expr-opts)
-                                    ;; Remove all metadata but file and line number
-                                    ;; to protect from evaluating unsafe metadata
-                                    ;; See PR 243 for more detailed discussion
-                                    (select-keys cmeta [:line :file]))
-                          :compilation-ctx {:file (or (:file cmeta) *file*)
-                                            :compile-ctx {:condition condition
-                                                          :env env
-                                                          :msg "compiling alpha node"}}})))
+                          :node-expr node-expr
+                          :compilation-ctx compilation-ctx})))
 
 (defn- extract-exprs-from-production-node!
-  [{:keys [node-expr-lookup id production-node compile-expr-opts]}]
+  [{:keys [node-expr-lookup id production-node]}]
   (let [{:keys [production bindings]} production-node
         {:keys [rhs env] p-ns-name :ns-name} production]
     (add-extracted-expr! {:node-expr-lookup node-expr-lookup
                           :id id
                           :expr-node-type :action-expr
-                          :s-expr (with-meta (expr/compile-action
-                                              {:action-name (mk-node-fn-name "ProductionNode" id "AE")
-                                               :binding-keys bindings
-                                               :rhs rhs
-                                               :env env}
-                                              compile-expr-opts)
-                                    (meta rhs))
+                          :node-expr (with-meta (expr/->action-expr-form
+                                                 {:action-name (expr/mk-node-fn-name "ProductionNode" id "AE")
+                                                  :binding-keys bindings
+                                                  :rhs rhs
+                                                  :env env})
+                                       (meta rhs))
                           ;; ProductionNode expressions can be arbitrary code, therefore we need the
                           ;; ns where the production was defined so that we can compile the expression
                           ;; later.
@@ -1181,10 +1152,9 @@
       :test (add-extracted-expr! {:node-expr-lookup node-expr-lookup
                                   :id id
                                   :expr-node-type :test-expr
-                                  :s-expr (expr/compile-test {:node-id id
-                                                              :constraints (:constraints condition)
-                                                              :env env}
-                                                             compile-expr-opts)
+                                  :node-expr (expr/->test-expr-form {:node-id id
+                                                                     :constraints (:constraints condition)
+                                                                     :env env})
                                   :compilation-ctx {:compile-ctx {:condition condition
                                                                   :env env
                                                                   :msg "compiling test node"}}})
@@ -1192,14 +1162,13 @@
                      (add-extracted-expr! {:node-expr-lookup node-expr-lookup
                                            :id id
                                            :expr-node-type :accum-expr
-                                           :s-expr (expr/compile-accum
-                                                    {:node-id id
-                                                     :node-type (if join-filter?
-                                                                  "AccumulateWithJoinFilterNode"
-                                                                  "AccumulateNode")
-                                                     :accum accumulator
-                                                     :env env}
-                                                    compile-expr-opts)
+                                           :node-expr (expr/->accum-expr-form
+                                                       {:node-id id
+                                                        :node-type (if join-filter?
+                                                                     "AccumulateWithJoinFilterNode"
+                                                                     "AccumulateNode")
+                                                        :accum accumulator
+                                                        :env env})
                                            :compilation-ctx {:compile-ctx {:condition condition
                                                                            :accumulator accumulator
                                                                            :env env
@@ -1222,15 +1191,14 @@
 
 (sc/defn extract-exprs :- schema/NodeExprLookup
   "Walks the alpha and beta graphs and extracts the expressions the final network is built from.
-   Returns a map of `[node-id expr-node-type]` to `[s-expr compilation-ctx]`, so each compiled fn can
-   be found by its key.
+   Returns a map of `[node-id expr-node-type]` to `[node-expr compilation-ctx]`, `node-expr` a form
+   or an expr spec, see `schema/NodeExpr`, so each compiled fn can be found by its key.
 
    The compilation-ctx holds what evaluation may use: the compile context, and the file and ns when
    known. It is kept beside the expression, not on it, because it holds forms that would fail to
    eval.
 
-   `compile-expr-opts`, from `->compile-expr-opts`, decides how the expressions are generated,
-   see `expr/compile-condition`."
+   `compile-expr-opts`, from `->compile-expr-opts`, decides how the expressions are generated."
   ([beta-graph :- schema/BetaGraph
     alpha-graph :- [schema/AlphaNode]]
    (extract-exprs beta-graph alpha-graph (->compile-expr-opts {})))
@@ -1247,8 +1215,7 @@
      (doseq [[id production-node] id-to-production-node]
        (extract-exprs-from-production-node! {:node-expr-lookup node-expr-lookup
                                              :id id
-                                             :production-node production-node
-                                             :compile-expr-opts compile-expr-opts}))
+                                             :production-node production-node}))
 
      (doseq [[id beta-node] id-to-condition-node]
        (extract-exprs-from-beta-node! {:node-expr-lookup node-expr-lookup
@@ -1300,9 +1267,10 @@
     (try-eval expr)))
 
 (defn- wrap-node-fns
-  "Returns `node-fn-lookup`, a map of `[node-id expr-kind]` to `[node-fn compilation-ctx]`, with each
-   `node-fn` replaced by `(node-fn-wrapper {:node-id :expr-kind :compilation-ctx} node-fn)`, the fn
-   the node uses instead. `node-fn-wrapper` is the `:node-fn-wrapper` option of `mk-session`."
+  "Returns `node-fn-lookup`, a map of `[node-id expr-kind]` to `[node-fn compilation-ctx]`, with
+   each `node-fn` replaced by `(node-fn-wrapper {:node-id :expr-kind :compilation-ctx} node-fn)`,
+   the fn the node uses instead. `node-fn-wrapper` is the `:node-fn-wrapper` option of
+   `mk-session`."
   [node-fn-wrapper node-fn-lookup]
   (into (hf/hash-map)
         (map (fn wrap-node-fn [[[node-id expr-kind :as node-expr-key] [node-fn compilation-ctx]]]
@@ -1532,7 +1500,7 @@
   (vec
    (for [{:keys [id condition beta-children env] :as _node} alpha-nodes]
      (cond-> {:id id
-              :type (effective-type (:type condition))
+              :type (expr/effective-type (:type condition))
               :alpha-fn (first (safe-get expr-fn-lookup [id :alpha-expr]))
               :children beta-children}
        env (assoc :env env)))))
@@ -1645,10 +1613,10 @@
       (or ancestors-fn hierarchy-fn ancestors))))
 
 (defn- add-query-node!
-  "Adds `node` under `query-key` to `query-nodes`, a mutable map, and returns it. Throws when another
-   query node is under a key `=` to it already: queries that only `=` equates, such as two unnamed
-   queries whose conditions differ only by a type hint, are different productions with their own
-   nodes, see `dedupe-productions`, which a query given by its map cannot tell apart."
+  "Adds `node` under `query-key` to `query-nodes`, a mutable map, and returns it. Throws when
+   another query node is under a key `=` to it already: queries that only `=` equates, such as two
+   unnamed queries whose conditions differ only by a type hint, are different productions with their
+   own nodes, see `dedupe-productions`, which a query given by its map cannot tell apart."
   [query-nodes [query-key node]]
   (let [other-node (get query-nodes query-key)]
     (cond

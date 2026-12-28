@@ -1,9 +1,10 @@
 (ns clara.rules.compiler.eval
-  "Gets the compiled fn of each node expression: from the precompiled RHS var, the expression cache,
-  or a batched eval.
+  "Gets the compiled fn of each node expression: from its expr spec, the precompiled RHS var, the
+  expression cache, or a batched eval.
 
    This namespace is for internal use and may change without notice."
   (:require [clara.rules.compiler.expr :as expr]
+            [clara.rules.schema :as schema]
             [clojure.core.cache.wrapped :as cache]
             [ham-fisted.api :as hf])
   (:import [clojure.lang Var]))
@@ -52,11 +53,32 @@
   (when-some [form-key (expr/->sharing-key compile-equiv-fn expr)]
     [expr-kind ns form-key]))
 
+(defn- expr-spec->fn
+  "Returns the fn that `expr-spec`, the node expression of `node-expr-key` given as an expr spec,
+  describes (see `schema/expr-spec?`). The expr specs form a closed set, each chosen by its expr
+  kind and its `:clara.rules.compiler/expr-spec` kind together, and a serialized rulebase stores
+  them as they are, so a kind cannot be renamed or removed without breaking the rulebases that hold
+  it. Throws for one it does not know.
+
+   * `[:alpha-expr clara.rules.compiler.expr-spec-kind/fact-lookup-bindings]` - see
+  `expr/->fact-lookup-bindings-fn`."
+  [[_node-id expr-kind :as node-expr-key] expr-spec]
+  (let [spec-kind (:clara.rules.compiler/expr-spec expr-spec)]
+    (case [expr-kind spec-kind]
+      [:alpha-expr clara.rules.compiler.expr-spec-kind/fact-lookup-bindings]
+      (expr/->fact-lookup-bindings-fn expr-spec)
+      (throw (ex-info (format "Unsupported expr spec %s for the expr kind %s." spec-kind expr-kind)
+                      {:node-expr-key node-expr-key
+                       :expr-spec expr-spec})))))
+
 (defn- prepare-expr
   "Returns `[:compiled [node-expr-key [fn compilation-ctx]]]` for an expression that needs no eval,
   checked in this order:
 
   * a read-only session's, which is replaced by `read-only-expr`;
+
+  * an expr spec, see `schema/expr-spec?`, whose fn is built from it by `expr-spec->fn`. It does not
+  use the `expr-cache`, since building the fn costs less than its cache key would.
 
   * an RHS whose `:handler` var resolves, see `resolve-precompiled-rhs-handler` (does not use the
   `expr-cache`). The var is used for normal var semantics, and is not cached since it already
@@ -66,7 +88,7 @@
 
   Else returns `[:prepared prepared-expr]`, `prepared-expr` a map of `:node-expr-key`, `:expr`,
   `:compilation-ctx`, `:cache-key` and `:dedupe-key` for `eval-prepared-exprs`. A key is computed
-  for every expression but one of the first two kinds listed above."
+  for every expression but one of the first three kinds listed above."
   [{:keys [read-only? read-only-expr expr-cache compile-equiv-fn]}
    [node-expr-key [expr compilation-ctx]]]
   (let [;; Older rulebases may have stored this here. It was stale and unused information that does
@@ -74,15 +96,18 @@
         ;; compilation-ctx does not consider it in any new hashing passes since it is recomputed
         ;; where applicable.
         compilation-ctx (dissoc compilation-ctx :cache-key)
-        handler-sym (when-not read-only?
+        expr-spec? (and (not read-only?)
+                        (schema/expr-spec? expr))
+        handler-sym (when-not (or read-only? expr-spec?)
                       (get-rhs-handler-sym compilation-ctx))
         precompiled-handler (some-> handler-sym resolve-precompiled-rhs-handler)
-        cache-key (when-not (or read-only? precompiled-handler)
+        cache-key (when-not (or read-only? expr-spec? precompiled-handler)
                     (build-cache-key compile-equiv-fn (second node-expr-key) expr compilation-ctx))
         compilation-ctx (cond-> compilation-ctx
                           precompiled-handler (assoc :handler handler-sym))
         compiled-expr (cond
                         read-only? read-only-expr
+                        expr-spec? (expr-spec->fn node-expr-key expr)
                         precompiled-handler precompiled-handler
                         (and expr-cache cache-key) (cache/lookup expr-cache cache-key))]
     (if compiled-expr
