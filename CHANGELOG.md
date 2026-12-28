@@ -13,12 +13,12 @@ This is a history of changes to gateless/clara-rules.
   * A condition that only binds variables, to the fact or to the values its `{:keys [...]}` destructuring looks up, e.g. `[:a [{:keys [v]}] (= ?v v)]` or `[?a <- :a]`, needs no eval: its node expression is data that describes its fn, see `clara.rules.schema/expr-spec?`. An earlier version throws when it restores a rulebase serialized with such data. With `:unroll-fact-destructuring` `false`, only a condition with no constraints, e.g. `[?a <- :a]`, gets one.
 * **Breaking:** Remove the node expression generators `compile-condition`, `compile-test-handler`, `compile-test`, `compile-action-handler`, `compile-action`, `compile-accum` and `compile-join-filter` from `clara.rules.compiler`.
 * Add a `:node-fn-wrapper` option to `clara.rules/mk-session` and rulebase deserialization, a function that returns the fn a node uses in place of its compiled fn, e.g. to instrument the nodes. The expression cache holds the fns before they are wrapped, and wrapped fns are not serialized.
-* **Breaking:** `clara.tools.testing-utils/opts-fixture` runs every RHS as an async action, including a `defrule` rule's RHS. `clara.tools.testing-utils/test-compile-async-action` is removed.
+* **Breaking:** `clara.tools.testing-utils/test-compile-async-action` is removed.
 * Requires Clojure 1.12 or later.
-* Deprecate `clara.rules.dsl/build-rule`, `clara.rules.dsl/build-rule-action` and `clara.rules.dsl/parse-rule-action*`. Use `clara.rules/defrule`, `clara.rules.dsl/parse-rule` or `clara.rules.dsl/parse-rule*`.
+* Deprecate `clara.rules.dsl/build-rule`, `clara.rules.dsl/build-rule-action`, and `clara.rules.dsl/parse-rule-action*`. Use `clara.rules/defrule`, `clara.rules.dsl/parse-rule`, or `clara.rules.dsl/parse-rule*`.
 * A primitive type hint, e.g. `^long`, in a `defrule` or `parse-rule` condition no longer throws.
-* A condition no longer qualifies these symbols as vars when they have the name of a var that resolves in the production's namespace, other than a `clojure.core` var. The condition read the var instead.
-  * The destructured symbols of a fact condition nested in a `:not`, `:and`, `:or`, `:exists`, or an accumulator's `:from`. Its fact destructuring is now checked when the production is parsed, as a top-level condition's was.
+* A condition no longer qualifies shadowed destructured symbols as vars when they have the name of a var that resolves in the production's namespace. This was a defect in parsing affecting "nested" conditions, eg. in a `:not`, `:or`, `:exists`, or an accumulator's `:from`. This includes:
+  * The destructured symbols of a fact with nested condition is now checked when the production is parsed, as a top-level condition's already does.
   * The locals of the macro that parses the production, e.g. `clara.rules.dsl/parse-rule` in a `let`, which the production's `:env` holds.
 * Every expression without a namespace is eval'd in a fixed namespace that refers only `clojure.core`, rather than in the compiling thread's `*ns*`: every LHS expression, and the RHS of a production without an `:ns-name`.
 
