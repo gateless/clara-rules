@@ -178,11 +178,12 @@
         "Equal code shares a key; 1N and a type hint each get their own.")
     (is (= 3 (count (into #{} (map ->expr-strict-equiv) conditions))))))
 
-;; Rules whose conditions = equates but whose code behaves differently. For an Order with amount 1:
-;; (pr-str (+ 1 1)) is "2" but (pr-str (+ 1 1N)) is "2N", and (str [status amount]) is "[:open 1]"
-;; but (str (status amount)) calls the keyword :open on 1 and gives "".
+(def fired (atom #{}))
 
 (defn- ->order-rule
+  "Returns a rule named `rule-name` matching `:order` (`status` and `amount`) with `constraint`,
+   optionally preceded by a `:customer` condition when `:parent?` is true, whose RHS records
+   `rule-name` in `fired`."
   [rule-name constraint & {:keys [parent?]}]
   {:name rule-name
    :ns-name (ns-name *ns*)
@@ -194,23 +195,26 @@
                           :args '[{:keys [id]}]}]))
    :rhs (list 'swap! `fired 'conj rule-name)})
 
-(def fired (atom #{}))
-
 (def ^:private order {:type :order :status :open :amount 1})
 (def ^:private customer {:type :customer :id 7})
 
 (defn- fire
   [productions]
   (reset! fired #{})
-  (-> (com/mk-session [productions
-                       :fact-type-fn :type
-                       :cache false
-                       :compiler-cache (cache/basic-cache-factory {})])
+  (-> [productions
+       :fact-type-fn :type
+       :cache false
+       :compiler-cache (cache/basic-cache-factory {})]
+      com/mk-session
       (r/insert order customer)
       r/fire-rules)
   @fired)
 
 (deftest test-node-sharing-tells-apart-equal-forms
+  ;; Rules whose conditions `=` equates but whose code behaves differently. For `order` (status
+  ;; `:open`, amount `1`): `(pr-str (+ 1 1))` is `"2"` while `(pr-str (+ 1 1N))` is `"2N"`, and
+  ;; `(str [status amount])` is `"[:open 1]"` while `(str (status amount))` calls `:open` on `1`
+  ;; and gives `""`.
   (testing "Conditions under the same parents share neither beta nor alpha nodes"
     (is (= #{"long"} (fire [(->order-rule "long" '(= "2" (pr-str (+ amount 1))))
                             (->order-rule "big" '(= "2" (pr-str (+ amount 1N))))])))
