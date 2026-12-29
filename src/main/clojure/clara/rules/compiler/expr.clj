@@ -331,7 +331,7 @@
     (boolean (or (#{'= '== 'clojure.core/= 'clojure.core/==} op)
                  (#{'clojure.core/= 'clojure.core/==} (qualify-when-sym op))))))
 
-(defn- reduce-leaves
+(defn ^:internal reduce-leaves
   "Reduces `f` over the leaves of `form`, every value at any depth within it that is not a
    collection, in the order `(tree-seq coll? seq form)` visits them. `form` itself is its only leaf
    when it is not a collection.
@@ -591,55 +591,63 @@
               (rseq enclosing-scope)))
       {:kind :expr}))
 
-(defn- ->analyzed-constraint
-  "Returns the analysis of `constraint`, a map of `:form`, the constraint itself, and `:kind`:
+(defn ^:internal classify-constraint
+  "Syntactically classifies `constraint` against `bound-variables`, the set of ?variable symbols
+  already bound before `constraint`:
 
-  * `:unification` - an equality, see `equality-expression?`, with ?variables not in
-  `bound-variables`. It binds `:variables`, those ?variables in order, to the first of `:values`. It
-  also checks that `:values` are equal when it has more than one. Each value is a map of its `:form`
-  and its `:source`, see `resolve-value-source` for `enclosing-scope`.
+  * `{:kind :unification :variables [...] :value-forms [...]}` - a top-level equality, see
+    `equality-expression?`, binding one or more unbound ?variables to `:value-forms`.
 
-  * `:empty` - an empty constraint, which checks nothing.
+  * `{:kind :empty}` - an empty constraint, which checks nothing.
 
-  * `:check` - any other constraint, which checks that it is truthy. That includes an equality whose
-  ?variables are all bound already, which compares them.
+  * `{:kind :check}` - any other constraint, including an equality whose ?variables are all already
+    in `bound-variables`.
 
-  A ?variable in `bound-variables` is a value like any other arg. With `?x` bound, `(= ?y ?x v)`
-  binds `?y` to `?x`, and checks that `?x` and `v` are equal.
-
-  Throws for a unification with no values, e.g. `(= ?a ?b)` with neither bound."
-  [{:keys [bound-variables enclosing-scope]} constraint]
-  (let [variables (when (equality-expression? constraint)
+  Throws `ex-info` with `:reason :malformed-variable-binding` for a unification with no value forms,
+  e.g. `(= ?a ?b)` with neither bound."
+  [constraint bound-variables]
+  (let [variables (when (and (seq? constraint) (equality-expression? constraint))
                     (into []
                           (comp (filter is-variable?)
                                 (remove bound-variables)
                                 (distinct))
-                          constraint))]
+                          (rest constraint)))]
     (cond
       (seq variables)
       (let [variable-set (set variables)
-            values (into []
-                         (comp (remove variable-set)
-                               (map (fn [value]
-                                      {:form value
-                                       :source (resolve-value-source enclosing-scope value)})))
-                         (rest constraint))]
-        (when (empty? values)
+            value-forms (into [] (remove variable-set) (rest constraint))]
+        (when (empty? value-forms)
           (throw (ex-info (format "Malformed variable binding for %s. No associated value."
                                   variables)
-                          {:variables (mapv keyword variables)})))
-        {:form constraint
-         :kind :unification
+                          {:reason :malformed-variable-binding
+                           :variables (mapv keyword variables)})))
+        {:kind :unification
          :variables variables
-         :values values})
+         :value-forms value-forms})
 
       (empty? constraint)
-      {:form constraint
-       :kind :empty}
+      {:kind :empty}
 
       :else
+      {:kind :check})))
+
+(defn- ->analyzed-constraint
+  "Returns the analysis of `constraint`, a map of `:form`, the constraint itself, and `:kind`,
+  extending `classify-constraint` with each unification value's `:source` from `enclosing-scope`.
+
+  See: `classify-constraint`, `resolve-value-source`."
+  [{:keys [bound-variables enclosing-scope]} constraint]
+  (let [{:keys [kind variables value-forms]} (classify-constraint constraint bound-variables)]
+    (if (= :unification kind)
       {:form constraint
-       :kind :check})))
+       :kind :unification
+       :variables variables
+       :values (mapv (fn [value]
+                       {:form value
+                        :source (resolve-value-source enclosing-scope value)})
+                     value-forms)}
+      {:form constraint
+       :kind kind})))
 
 (defn- put-output-entry
   "Returns `output` with `entry` in place of the entry of its `:variable-key`, or added last when it

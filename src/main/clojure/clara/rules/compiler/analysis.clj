@@ -21,6 +21,7 @@
           :illegal-negation
           :illegal-exists
           :unknown-condition-type
+          :malformed-variable-binding
           :self-fact-binding
           :self-result-binding
           :exists-fact-binding
@@ -29,6 +30,14 @@
           :path-dependent-variable
           :path-dependent-accumulator
           :nested-compound-negation))
+
+(def ^:private ConstraintAnalysis
+  {:bound-vars #{s/Symbol}
+   :free-vars #{s/Symbol}
+   :alpha-constraints [schema/SExpr]
+   :join-filter-constraints [schema/SExpr]
+   :alpha-var-keys #{s/Keyword}
+   :join-filter-var-keys #{s/Keyword}})
 
 (def ^:private LeafKind
   (s/enum :fact :test :accumulator :exists :not-fact :not-test :not-compound))
@@ -47,6 +56,7 @@
    :unbound #{s/Symbol}
    :neg-locals #{s/Symbol}
    :is-accumulator s/Bool
+   (s/optional-key :constraint-analysis) ConstraintAnalysis
    (s/optional-key :inner-units) [(s/recursive #'AnalyzedUnit)]
    (s/optional-key :ancestor-bindings-at-leaf) #{s/Keyword}})
 

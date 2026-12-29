@@ -31,6 +31,7 @@
     :illegal-negation
     :illegal-exists
     :unknown-condition-type
+    :malformed-variable-binding
     :self-fact-binding
     :self-result-binding
     :exists-fact-binding
@@ -393,6 +394,8 @@
     (gen/return [[:exists (->fact-cond :A ['(= ?x f1)] :?f)]])
     ;; Negated test with unbound variable
     (gen/return [[:not (->test-cond ['(= ?z 1)])]])
+    ;; Malformed variable-only equality with no value
+    (gen/return [(->fact-cond :A ['(= ?x ?y)])])
     ;; Empty boolean conditions and illegal :not arity
     (gen/elements [[[:and]]
                    [[:or]]

@@ -127,7 +127,11 @@
 
 (defn- eval-alpha-constraint
   [fact bindings constraint]
-  (if (and (seq? constraint) (= '= (first constraint)))
+  (cond
+    (empty? constraint)
+    bindings
+
+    (and (seq? constraint) (= '= (first constraint)))
     (let [[_ lhs rhs] constraint
           l-var? (var-sym? lhs)
           r-var? (var-sym? rhs)
@@ -156,6 +160,8 @@
         bindings
 
         :else nil))
+
+    :else
     (when (eval-pred fact bindings constraint)
       bindings)))
 

@@ -550,6 +550,19 @@
         :params #{}
         :lhs [[:not (->test ['(= ?x 1)])]]})))
 
+  (testing "malformed variable-only equality with no associated value is rejected"
+    (assert-error-reason
+     :malformed-variable-binding
+     #(analysis/analyze-lhs
+       {:name "malformed-var-only-eq"
+        :params #{}
+        :lhs [(->fact :A ['(= ?x ?y)])]})))
+
+  (testing "empty constraint is treated as a no-op"
+    (let [lhs [(->fact :A ['() '(= ?x f1)])]
+          {:keys [projected]} (analyze-and-eval lhs [{:type :A :f1 1 :f2 0}])]
+      (is (= {{:?x 1} 1} projected))))
+
   (testing ":exists exports its equality group bindings to later tests"
     (let [lhs [(->test ['(= ?x 1)])
                [:exists (->fact :A ['(= ?x f1)])]]
