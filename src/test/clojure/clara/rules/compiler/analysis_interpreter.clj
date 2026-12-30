@@ -1,11 +1,10 @@
 (ns clara.rules.compiler.analysis-interpreter
-  "Pure-Clojure relational token interpreter and independent conjunctive-path
-  reference evaluator for verifying `clara.rules.compiler.analysis`.
+  "Pure-Clojure relational token interpreter and independent conjunctive-path reference evaluator
+  for verifying `clara.rules.compiler.analysis`.
 
-  Reuses the production single-condition constraint helpers from
-  `clara.rules.compiler` and `clara.rules.compiler.expr` while keeping
-  disjunction expansion and single-path sorting completely independent of
-  `clara.rules.compiler.analysis`."
+  Reuses the production single-condition constraint helpers from `clara.rules.compiler` and
+  `clara.rules.compiler.expr` while keeping disjunction expansion and single-path sorting
+  independent of `clara.rules.compiler.analysis`."
   (:require [clara.rules :as r]
             [clara.rules.accumulators :as acc]
             [clara.rules.compiler :as com]
@@ -109,9 +108,9 @@
         bindings))))
 
 (defn- match-alpha-facts
-  "Matches facts of `(:type condition)` in `working-memory`, returning
+  "Matches facts of `(:type condition)` in `facts`, returning
   `[fact element-bindings]` pairs."
-  [{:keys [type fact-binding]} alpha-constraints working-memory]
+  [{:keys [type fact-binding]} alpha-constraints facts]
   (let [initial-bindings (fn [fact]
                            (if fact-binding
                              {fact-binding fact}
@@ -129,7 +128,7 @@
                                                 (initial-bindings fact)
                                                 alpha-constraints)]
                       [fact bindings]))))
-          working-memory)))
+          facts)))
 
 (defn- join-filter-matches?
   [{:keys [fact token element-bindings join-filter-constraints]}]
@@ -144,9 +143,9 @@
     (case condition-type
       (:fact :accumulator :test :exists) condition-type
       :not (case (schema/condition-type (second condition))
-             :fact :not-fact
-             :test :not-test
-             :not-compound)
+             :fact :fact-negation
+             :test :test-negation
+             :complex-negation)
       (throw (ex-info (format "Unexpected leaf condition: %s" (pr-str condition))
                       {:type ::unexpected-leaf
                        :condition condition})))))
@@ -166,10 +165,10 @@
 ;;; ---------------------------------------------------------------------------
 
 (defn- evaluate-fact-leaf
-  [{:keys [condition tokens ancestor-bindings working-memory]}]
+  [{:keys [condition tokens ancestor-bindings facts]}]
   (let [{:keys [alpha-constraints join-filter-constraints]}
         (partition-fact-constraints (:constraints condition))
-        matched-elements (match-alpha-facts condition alpha-constraints working-memory)
+        matched-elements (match-alpha-facts condition alpha-constraints facts)
         element-keys (extract-alpha-binding-keys condition)
         join-keys (set/intersection element-keys ancestor-bindings)
         elements-by-join-key (group-by #(select-keys (second %) join-keys) matched-elements)]
@@ -183,11 +182,11 @@
              (merge token element-bindings)))
      (set/union ancestor-bindings element-keys)]))
 
-(defn- evaluate-negated-fact-leaf
-  [{:keys [condition tokens ancestor-bindings working-memory]}]
+(defn- evaluate-fact-negation-leaf
+  [{:keys [condition tokens ancestor-bindings facts]}]
   (let [{:keys [alpha-constraints join-filter-constraints]}
         (partition-fact-constraints (:constraints condition))
-        matched-elements (match-alpha-facts condition alpha-constraints working-memory)
+        matched-elements (match-alpha-facts condition alpha-constraints facts)
         element-keys (extract-alpha-binding-keys condition)
         join-keys (set/intersection element-keys ancestor-bindings)
         elements-by-join-key (group-by #(select-keys (second %) join-keys) matched-elements)]
@@ -233,7 +232,7 @@
       :else [(assoc merged result-binding-key result-value)])))
 
 (defn- evaluate-accumulator-or-exists-leaf
-  [{:keys [leaf-kind condition tokens ancestor-bindings working-memory]}]
+  [{:keys [leaf-kind condition tokens ancestor-bindings facts]}]
   (let [exists? (= :exists leaf-kind)
         from-condition (if exists? (second condition) (:from condition))
         accumulator-form (when-not exists? (:accumulator condition))
@@ -241,7 +240,7 @@
         initial-value (when (= accumulator-form `(acc/count)) 0)
         {:keys [alpha-constraints join-filter-constraints]}
         (partition-fact-constraints (:constraints from-condition))
-        matched-elements (match-alpha-facts from-condition alpha-constraints working-memory)
+        matched-elements (match-alpha-facts from-condition alpha-constraints facts)
         from-keys (extract-alpha-binding-keys from-condition)
         join-keys (set/intersection from-keys ancestor-bindings)
         group-keys (set/difference from-keys ancestor-bindings)
@@ -280,7 +279,7 @@
        result-binding-key (conj result-binding-key))]))
 
 (defn- evaluate-leaf
-  [{:keys [leaf tokens ancestor-bindings working-memory evaluate-compound-fn]}]
+  [{:keys [leaf tokens ancestor-bindings facts evaluate-complex-negation-fn]}]
   (assert-ancestor-bindings! tokens ancestor-bindings leaf)
   (let [analyzed? (and (map? leaf) (contains? leaf :leaf-kind))
         raw-condition (if analyzed? (:condition leaf) leaf)
@@ -292,7 +291,7 @@
                 tokens)
        ancestor-bindings]
 
-      :not-test
+      :test-negation
       [(filterv (fn [token]
                   (not (every? #(evaluate-predicate nil token %)
                                (:constraints (second raw-condition)))))
@@ -303,27 +302,27 @@
       (evaluate-fact-leaf {:condition raw-condition
                            :tokens tokens
                            :ancestor-bindings ancestor-bindings
-                           :working-memory working-memory})
+                           :facts facts})
 
-      :not-fact
-      (evaluate-negated-fact-leaf {:condition (second raw-condition)
-                                   :tokens tokens
-                                   :ancestor-bindings ancestor-bindings
-                                   :working-memory working-memory})
+      :fact-negation
+      (evaluate-fact-negation-leaf {:condition (second raw-condition)
+                                    :tokens tokens
+                                    :ancestor-bindings ancestor-bindings
+                                    :facts facts})
 
       (:accumulator :exists)
       (evaluate-accumulator-or-exists-leaf {:leaf-kind leaf-kind
                                             :condition raw-condition
                                             :tokens tokens
                                             :ancestor-bindings ancestor-bindings
-                                            :working-memory working-memory})
+                                            :facts facts})
 
-      :not-compound
+      :complex-negation
       [(filterv (fn [token]
-                  (empty? (evaluate-compound-fn {:leaf leaf
-                                                 :token token
-                                                 :ancestor-bindings ancestor-bindings
-                                                 :working-memory working-memory})))
+                  (empty? (evaluate-complex-negation-fn {:leaf leaf
+                                                         :token token
+                                                         :ancestor-bindings ancestor-bindings
+                                                         :facts facts})))
                 tokens)
        ancestor-bindings])))
 
@@ -334,23 +333,23 @@
 (declare evaluate-analyzed-units)
 
 (defn- evaluate-analyzed-clause
-  [{:keys [leaves tokens ancestor-bindings working-memory]}]
+  [{:keys [leaves tokens ancestor-bindings facts]}]
   (reduce (fn [[current-tokens current-bindings] leaf]
             (evaluate-leaf
              {:leaf leaf
               :tokens current-tokens
               :ancestor-bindings current-bindings
-              :working-memory working-memory
-              :evaluate-compound-fn
-              (fn [{:keys [leaf token ancestor-bindings working-memory]}]
+              :facts facts
+              :evaluate-complex-negation-fn
+              (fn [{:keys [leaf token ancestor-bindings facts]}]
                 (when-not (contains? leaf :inner-units)
-                  (throw (ex-info "Analyzed :not-compound leaf missing :inner-units."
+                  (throw (ex-info "Analyzed :complex-negation leaf missing :inner-units."
                                   {:type ::missing-inner-units
                                    :leaf leaf})))
                 (first (evaluate-analyzed-units {:units (:inner-units leaf)
                                                  :tokens [token]
                                                  :ancestor-bindings ancestor-bindings
-                                                 :working-memory working-memory})))}))
+                                                 :facts facts})))}))
           [tokens ancestor-bindings]
           leaves))
 
@@ -364,7 +363,7 @@
                      :unit unit}))))
 
 (defn- evaluate-analyzed-units
-  [{:keys [units tokens ancestor-bindings working-memory]}]
+  [{:keys [units tokens ancestor-bindings facts]}]
   (reduce (fn [[current-tokens current-bindings] unit]
             (assert-expected-bindings! "Unit :ancestor-bindings-before"
                                        (:ancestor-bindings-before unit)
@@ -377,7 +376,7 @@
                                             {:leaves leaves
                                              :tokens current-tokens
                                              :ancestor-bindings current-bindings
-                                             :working-memory working-memory})))
+                                             :facts facts})))
                                        clauses)
                   out-tokens (into [] (mapcat first) clause-results)
                   out-bindings (if (= 1 (count clause-results))
@@ -393,12 +392,12 @@
 
 (defn evaluate-analyzed-lhs
   "Evaluates an analyzed LHS plan from `clara.rules.compiler.analysis/analyze-lhs`
-  over `working-memory`."
-  [{:keys [units ancestor-bindings]} working-memory]
+  over `facts`."
+  [{:keys [units ancestor-bindings]} facts]
   (let [[out-tokens out-bindings] (evaluate-analyzed-units {:units units
                                                             :tokens [{}]
                                                             :ancestor-bindings #{}
-                                                            :working-memory working-memory})]
+                                                            :facts facts})]
     (assert-expected-bindings! "Top-level :ancestor-bindings"
                                ancestor-bindings
                                out-bindings
@@ -411,8 +410,8 @@
 ;;; ---------------------------------------------------------------------------
 
 (defn expand-condition-paths
-  "Expands a condition into flat conjunctive leaf vectors by Cartesian product
-  for `:and` and concatenation for `:or`, keeping compound negations opaque."
+  "Expands a condition into flat conjunctive leaf vectors by Cartesian product for `:and` and
+  concatenation for `:or`, keeping complex negations opaque."
   [condition]
   (case (schema/condition-type condition)
     :and
@@ -446,7 +445,7 @@
 
 (declare summarize-conjunctive-leaf)
 
-(defn- summarize-compound-negation-paths
+(defn- summarize-complex-negation-paths
   [inner-condition]
   (let [inner-paths (expand-condition-paths inner-condition)
         path-summaries (mapv (fn [path]
@@ -503,21 +502,21 @@
                :bound bound-variables
                :unbound free-variables))
 
-      :not-fact
+      :fact-negation
       (let [{:keys [bound unbound]} (summarize-fact-variables (second leaf))]
         (assoc base
                :unbound unbound
                :negation-locals bound))
 
-      :not-test
+      :test-negation
       (assoc base :unbound (collect-variable-symbols (:constraints (second leaf))))
 
-      :not-compound
-      (merge base (summarize-compound-negation-paths (second leaf))))))
+      :complex-negation
+      (merge base (summarize-complex-negation-paths (second leaf))))))
 
 (defn sort-conjunctive-path
-  "Sorts a flat conjunctive path of leaves: needs bound, negation locals wait
-  for remaining binders, accumulators deferred, ties keep written order."
+  "Sorts a flat conjunctive path of leaves: needs bound, negation locals wait for remaining binders,
+  accumulators deferred, ties keep written order."
   [seed-symbols leaves]
   (let [summarized (mapv summarize-conjunctive-leaf leaves)]
     (loop [sorted []
@@ -546,90 +545,100 @@
 (declare evaluate-expanded-paths-from-tokens)
 
 (defn- evaluate-conjunctive-path
-  [{:keys [leaves tokens ancestor-bindings working-memory]}]
-  (let [seed-symbols (into #{} (map keyword->symbol) ancestor-bindings)
-        sorted-leaves (sort-conjunctive-path seed-symbols leaves)]
+  [{:keys [leaves tokens ancestor-bindings facts]}]
+  (let [seed-symbols (into #{}
+                           (map keyword->symbol)
+                           ancestor-bindings)
+        sorted-leaves (sort-conjunctive-path seed-symbols leaves)
+        evaluate-complex-negation-fn
+        (fn [{:keys [leaf token ancestor-bindings facts]}]
+          (evaluate-expanded-paths-from-tokens
+           {:lhs [(second leaf)]
+            :tokens [token]
+            :ancestor-bindings ancestor-bindings
+            :facts facts}))]
     (reduce (fn [[current-tokens current-bindings] raw-leaf]
-              (evaluate-leaf
-               {:leaf raw-leaf
-                :tokens current-tokens
-                :ancestor-bindings current-bindings
-                :working-memory working-memory
-                :evaluate-compound-fn
-                (fn [{:keys [leaf token ancestor-bindings working-memory]}]
-                  (evaluate-expanded-paths-from-tokens
-                   {:lhs [(second leaf)]
-                    :tokens [token]
-                    :ancestor-bindings ancestor-bindings
-                    :working-memory working-memory}))}))
+              (evaluate-leaf {:leaf raw-leaf
+                              :tokens current-tokens
+                              :ancestor-bindings current-bindings
+                              :facts facts
+                              :evaluate-complex-negation-fn evaluate-complex-negation-fn}))
             [tokens ancestor-bindings]
             sorted-leaves)))
 
 (defn- evaluate-expanded-paths-from-tokens
-  [{:keys [lhs tokens ancestor-bindings working-memory]}]
-  (into []
-        (mapcat (fn [path]
-                  (first (evaluate-conjunctive-path {:leaves path
-                                                     :tokens tokens
-                                                     :ancestor-bindings ancestor-bindings
-                                                     :working-memory working-memory}))))
-        (expand-lhs-paths lhs)))
+  [{:keys [lhs tokens ancestor-bindings facts]}]
+  (->> lhs
+       expand-lhs-paths
+       (into []
+             (mapcat #(-> {:leaves %
+                           :tokens tokens
+                           :ancestor-bindings ancestor-bindings
+                           :facts facts}
+                          evaluate-conjunctive-path
+                          first)))))
 
 (defn evaluate-expanded-paths
-  "Reference evaluator: expands `lhs` into flat conjunctive paths, sorts and
-  evaluates each path independently, and concatenates the output token bags."
-  [lhs working-memory]
+  "Reference evaluator: expands `lhs` into flat conjunctive paths, sorts and evaluates each path
+  independently, and concatenates the output token bags."
+  [lhs facts]
   (evaluate-expanded-paths-from-tokens {:lhs lhs
                                         :tokens [{}]
                                         :ancestor-bindings #{}
-                                        :working-memory working-memory}))
+                                        :facts facts}))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Multiset comparison & real `r/mk-session` helpers
 ;;; ---------------------------------------------------------------------------
 
 (defn project-rhs-bindings
-  "Projects `tokens` onto `rhs-bindings` (defaulting absent keys to `nil`) and
-  returns a `frequencies` multiset."
+  "Projects `tokens` onto `rhs-bindings` (defaulting absent keys to `nil`) and returns a
+  `frequencies` multiset."
   [tokens rhs-bindings]
-  (frequencies
-   (map (fn [token]
-          (into {} (map (fn [k] [k (get token k)])) rhs-bindings))
-        tokens)))
+  (letfn [(->token-bindings [token]
+            (into {}
+                  (map (fn [k] [k (get token k)]))
+                  rhs-bindings))]
+    (->> tokens
+         (map ->token-bindings)
+         frequencies)))
+
+(defmacro mk-session
+  [productions]
+  `(r/mk-session ~productions
+                 :fact-type-fn :type
+                 :cache false
+                 :compiler-cache false))
 
 (defn run-lhs-in-session
-  "Compiles `lhs` as a Clara query with `:fact-type-fn :type`, inserts
-  `working-memory`, fires rules, and returns query result `frequencies`."
-  ([lhs working-memory]
-   (run-lhs-in-session lhs #{} working-memory))
-  ([lhs params working-memory]
-   (let [query {:name "verification-query"
-                :lhs (vec lhs)
-                :params (set params)}
-         session (-> (r/mk-session [query]
-                                   :fact-type-fn :type
-                                   :cache false
-                                   :compiler-cache false)
-                     (r/insert-all working-memory)
-                     (r/fire-rules))]
-     (frequencies (r/query session "verification-query")))))
+  "Compiles `lhs` as a Clara query with `:fact-type-fn :type`, inserts `facts`, fires rules, and
+  returns query result `frequencies`."
+  [lhs {:keys [params facts]
+        :or {params #{}
+             facts []}}]
+  (let [query {:name "verification-query"
+               :lhs (vec lhs)
+               :params (set params)}
+        session (-> (mk-session [query])
+                    (r/insert-all facts)
+                    r/fire-rules)]
+    (-> session
+        (r/query "verification-query")
+        frequencies)))
 
 (defn run-expanded-paths-in-session
-  "Expands `lhs` into flat conjunctive sub-queries, runs each through
-  `r/mk-session`, and returns the projected RHS `frequencies`."
-  [lhs rhs-bindings working-memory]
+  "Expands `lhs` into flat conjunctive sub-queries, runs each through `r/mk-session`, and returns
+  the projected RHS `frequencies`."
+  [lhs rhs-bindings facts]
   (let [paths (expand-lhs-paths lhs)
         all-tokens (into []
                          (mapcat (fn [path]
                                    (let [query {:name "expanded-path-query"
                                                 :lhs path
-                                                :params #{}}
-                                         session (-> (r/mk-session [query]
-                                                                   :fact-type-fn :type
-                                                                   :cache false
-                                                                   :compiler-cache false)
-                                                     (r/insert-all working-memory)
-                                                     (r/fire-rules))]
-                                     (r/query session "expanded-path-query"))))
+                                                :params #{}}]
+                                     (-> (mk-session [query])
+                                         (r/insert-all facts)
+                                         r/fire-rules
+                                         (r/query "expanded-path-query")))))
                          paths)]
     (project-rhs-bindings all-tokens rhs-bindings)))

@@ -29,7 +29,7 @@
           :wait-cycle
           :path-dependent-variable
           :path-dependent-accumulator
-          :nested-compound-negation))
+          :nested-complex-negation))
 
 (def ^:private ConditionConstraintAnalysis
   {:bound-variables #{s/Symbol}
@@ -40,7 +40,7 @@
    :join-filter-variable-keys #{s/Keyword}})
 
 (def ^:private LeafKind
-  (s/enum :fact :test :accumulator :exists :not-fact :not-test :not-compound))
+  (s/enum :fact :test :accumulator :exists :fact-negation :test-negation :complex-negation))
 
 (def ^:private TaggedCondition
   {:condition schema/Condition
@@ -83,7 +83,7 @@
 
 (def ^:private AnalyzeLhsOpts
   {(s/optional-key :seed-bindings) #{s/Keyword}
-   (s/optional-key :allow-nested-compound-negations?) s/Bool})
+   (s/optional-key :allow-nested-complex-negations?) s/Bool})
 
 (def ^:private AnalyzedLhs
   {:units [AnalyzedUnit]
@@ -106,11 +106,11 @@
 ;;; ---------------------------------------------------------------------------
 
 #_{:clj-kondo/ignore [:unused-private-var]}
-(s/defn ^:private compound-negation? :- s/Bool
+(s/defn ^:private complex-negation? :- s/Bool
   "Returns true when `condition` is a `[:not child]` whose child is not a plain
   `:fact` or `:test` leaf."
   [condition :- schema/Condition]
-  (throw-not-implemented! `compound-negation? {:condition condition}))
+  (throw-not-implemented! `complex-negation? {:condition condition}))
 
 #_{:clj-kondo/ignore [:unused-private-var]}
 (s/defn ^:private flatten-top-level-and :- [TaggedCondition]
@@ -120,7 +120,7 @@
 
 #_{:clj-kondo/ignore [:unused-private-var]}
 (s/defn ^:private ->dnf-clauses :- [[schema/Condition]]
-  "Converts `condition` to order-preserving DNF clauses, keeping compound
+  "Converts `condition` to order-preserving DNF clauses, keeping complex
   negations opaque."
   [condition :- schema/Condition]
   (throw-not-implemented! `->dnf-clauses {:condition condition}))
@@ -176,7 +176,7 @@
 
 (s/defn ^:internal analyze-lhs :- AnalyzedLhs
   "Analyzes `production` into sorted units, sorted clauses, ancestor/RHS
-  binding sets, and recursive compound-negation sub-plans.  Throws `ex-info`
+  binding sets, and recursive complex-negation sub-plans.  Throws `ex-info`
   with `:reason` matching `ErrorReason` on invalid LHS conditions."
   ([production :- schema/Production]
    (analyze-lhs production {}))

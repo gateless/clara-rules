@@ -2,17 +2,17 @@
   "Deterministic unit tests for `clara.rules.compiler.analysis` and calibration
   checks for `clara.rules.compiler.analysis-interpreter`."
   (:require [clara.rules.accumulators :as acc]
-            [clara.rules.compiler.analysis :as analysis]
-            [clara.rules.compiler.analysis-interpreter :as interp]
+            [clara.rules.compiler.analysis :as ana]
+            [clara.rules.compiler.analysis-interpreter :as int]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [schema.test :as st]))
 
 (use-fixtures :once st/validate-schemas)
 
-(def ^:private compound-negation? "Exposed for testing." #'analysis/compound-negation?)
-(def ^:private ->dnf-clauses "Exposed for testing." #'analysis/->dnf-clauses)
-(def ^:private ->dnf-clauses-with-origins "Exposed for testing." #'analysis/->dnf-clauses-with-origins)
-(def ^:private flatten-top-level-and "Exposed for testing." #'analysis/flatten-top-level-and)
+(def ^:private complex-negation? "Exposed for testing." #'ana/complex-negation?)
+(def ^:private ->dnf-clauses "Exposed for testing." #'ana/->dnf-clauses)
+(def ^:private ->dnf-clauses-with-origins "Exposed for testing." #'ana/->dnf-clauses-with-origins)
+(def ^:private flatten-top-level-and "Exposed for testing." #'ana/flatten-top-level-and)
 
 ;;; ---------------------------------------------------------------------------
 ;;; Test helpers
@@ -67,16 +67,16 @@
                   (ex-message caught))))))
 
 (defn- analyze-and-evaluate
-  ([lhs working-memory]
-   (analyze-and-evaluate lhs #{} working-memory))
-  ([lhs params working-memory]
-   (let [plan (analysis/analyze-lhs {:name "test-prod"
-                                     :lhs lhs
-                                     :params (set params)})
-         {:keys [tokens]} (interp/evaluate-analyzed-lhs plan working-memory)]
+  ([lhs facts]
+   (analyze-and-evaluate lhs #{} facts))
+  ([lhs params facts]
+   (let [plan (ana/analyze-lhs {:name "test-prod"
+                                :lhs lhs
+                                :params (set params)})
+         {:keys [tokens]} (int/evaluate-analyzed-lhs plan facts)]
      {:plan plan
       :tokens tokens
-      :projected (interp/project-rhs-bindings tokens (:rhs-bindings plan))})))
+      :projected (int/project-rhs-bindings tokens (:rhs-bindings plan))})))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Interpreter calibration against real `clara.rules/mk-session`
@@ -150,10 +150,10 @@
            [:not (->fact-condition :A ['(= f1 1)] :?f)]]
           [{:type :A :f1 1 :f2 0}
            {:type :A :f1 2 :f2 0}]]]]
-    (doseq [[label lhs working-memory] cases]
+    (doseq [[label lhs facts] cases]
       (testing label
-        (is (= (interp/run-lhs-in-session lhs working-memory)
-               (frequencies (interp/evaluate-expanded-paths lhs working-memory))))))))
+        (is (= (int/run-lhs-in-session lhs {:facts facts})
+               (frequencies (int/evaluate-expanded-paths lhs facts))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; DNF clauses, top-level `:and` flattening, and origin paths
@@ -172,18 +172,18 @@
       (is (= [[a c] [a d] [b c] [b d]]
              (->dnf-clauses [:and [:or a b] [:or c d]]))))
 
-    (testing "keeps compound negations opaque without applying DeMorgan"
+    (testing "keeps complex negations opaque without applying DeMorgan"
       (doseq [cn [[:not [:and a b]]
                   [:not [:or a b]]
                   [:not [:not a]]
                   [:not [:exists a]]
                   [:not (->count-accumulator a :?n)]]]
-        (is (true? (compound-negation? cn)))
+        (is (true? (complex-negation? cn)))
         (is (= [[cn]] (->dnf-clauses cn)))))
 
-    (testing "plain fact and test negations are not compound negations"
-      (is (false? (compound-negation? [:not a])))
-      (is (false? (compound-negation? [:not (->test-condition ['(= ?x 1)])]))))
+    (testing "plain fact and test negations are not complex negations"
+      (is (false? (complex-negation? [:not a])))
+      (is (false? (complex-negation? [:not (->test-condition ['(= ?x 1)])]))))
 
     (testing "origin paths stay identical across copies created by distribution"
       (is (= [[{:condition a :origin-path [1 0 0]}
@@ -265,7 +265,7 @@
   (testing "partially-bound :or variable referenced by a test is rejected"
     (assert-error-reason
      :path-dependent-variable
-     #(analysis/analyze-lhs
+     #(ana/analyze-lhs
        {:name "partial-or-test"
         :params #{}
         :lhs [[:or (->fact-condition :A ['(= ?x f1)]) (->fact-condition :B [])]
@@ -274,7 +274,7 @@
   (testing "partially-bound :or variable referenced by a later negation is rejected"
     (assert-error-reason
      :path-dependent-variable
-     #(analysis/analyze-lhs
+     #(ana/analyze-lhs
        {:name "partial-or-later-neg"
         :params #{}
         :lhs [[:or (->fact-condition :A ['(= ?x f1)]) (->fact-condition :B [])]
@@ -283,7 +283,7 @@
   (testing "partially-bound :or variable referenced by an earlier negation is rejected"
     (assert-error-reason
      :path-dependent-variable
-     #(analysis/analyze-lhs
+     #(ana/analyze-lhs
        {:name "partial-or-earlier-neg"
         :params #{}
         :lhs [[:not (->fact-condition :C ['(= ?x f1) '(> ?x 100)])]
@@ -292,7 +292,7 @@
   (testing "partially-bound :or does not wait for an accumulator and rejects the reference"
     (assert-error-reason
      :path-dependent-variable
-     #(analysis/analyze-lhs
+     #(ana/analyze-lhs
        {:name "partial-or-acc"
         :params #{}
         :lhs [[:or (->fact-condition :A ['(= ?x f1)]) (->fact-condition :B [])]
@@ -301,7 +301,7 @@
   (testing "query :params referencing a path-dependent variable is rejected"
     (assert-error-reason
      :path-dependent-variable
-     #(analysis/analyze-lhs
+     #(ana/analyze-lhs
        {:name "partial-or-query-param"
         :params #{:?x}
         :lhs [[:or (->fact-condition :A ['(= ?x f1)]) (->fact-condition :B [])]]})))
@@ -337,10 +337,10 @@
       (is (= {{:?c nil} 1} projected)))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Negation scope and compound negations
+;;; Negation scope and complex negations
 ;;; ---------------------------------------------------------------------------
 
-(deftest test-negation-scope-and-compound-negations
+(deftest test-negation-scope-and-complex-negations
   (testing "negation-local equality variable is valid at top level and not exported"
     (let [lhs [(->fact-condition :B [])
                [:not (->fact-condition :A ['(= ?y f1) '(> ?y 100)])]]
@@ -364,7 +364,7 @@
   (testing "negation :fact-binding is local and not exported to later conditions"
     (assert-error-reason
      :unbound-variable
-     #(analysis/analyze-lhs
+     #(ana/analyze-lhs
        {:name "negation-fact-binding-local"
         :params #{}
         :lhs [[:not (->fact-condition :A [] :?t)]
@@ -380,7 +380,7 @@
                                                          {:type :C :f1 80 :f2 0}])]
       (is (= {} projected))))
 
-  (testing "negated :exists and negated accumulators behave as compound negations"
+  (testing "negated :exists and negated accumulators behave as complex negations"
     (is (= {} (:projected (analyze-and-evaluate [[:not [:exists (->fact-condition :A [])]]]
                                                 [{:type :A :f1 10 :f2 0}]))))
     (is (= {{} 1} (:projected (analyze-and-evaluate [[:not [:exists (->fact-condition :A [])]]]
@@ -391,11 +391,11 @@
     (is (= {} (:projected (analyze-and-evaluate
                            [[:not (->count-accumulator (->fact-condition :A []) :?n)]]
                            [])))
-        "count emits initial value 0 on empty working memory, blocking [:not count]")
+        "count emits initial value 0 on empty facts, blocking [:not count]")
     (is (= {{} 1} (:projected (analyze-and-evaluate
                                [[:not (->max-accumulator (->fact-condition :A []) :?m)]]
                                [])))
-        "max emits nothing on empty working memory, allowing [:not max]"))
+        "max emits nothing on empty facts, allowing [:not max]"))
 
   (testing "nested negated conjunction with shared local variable preserves existential scope"
     (let [lhs [[:or
@@ -417,18 +417,18 @@
                                                          {:type :A :f1 2 :f2 0}])]
       (is (= {{} 1} projected))))
 
-  (testing "compound negation unbound needs are computed recursively per clause"
+  (testing "complex negation unbound needs are computed recursively per clause"
     (assert-error-reason
      :unbound-variable
-     #(analysis/analyze-lhs
-       {:name "compound-neg-or-unbound"
+     #(ana/analyze-lhs
+       {:name "complex-neg-or-unbound"
         :params #{}
         :lhs [[:not [:or (->fact-condition :A ['(= ?x f1)])
                      (->fact-condition :B ['(> f2 ?x)])]]]}))
     (assert-error-reason
      :unbound-variable
-     #(analysis/analyze-lhs
-       {:name "compound-neg-test-and-not-unbound"
+     #(ana/analyze-lhs
+       {:name "complex-neg-test-and-not-unbound"
         :params #{}
         :lhs [[:not [:and (->test-condition ['(> ?x 5)])
                      [:not (->fact-condition :B ['(= ?x f1)])]]]]}))
@@ -439,17 +439,17 @@
                                                          {:type :B :f1 0 :f2 5}])]
       (is (= {{:?x 10} 1} projected))))
 
-  (testing "nested compound negations can be disallowed via option"
+  (testing "nested complex negations can be disallowed via option"
     (assert-error-reason
-     :nested-compound-negation
-     #(analysis/analyze-lhs
+     :nested-complex-negation
+     #(ana/analyze-lhs
        {:name "disallow-nested-cn"
         :params #{}
         :lhs [[:or
                [:not [:and (->fact-condition :A ['(= ?l f1)])
                       (->fact-condition :B ['(= ?l f1)])]]
                (->fact-condition :C [])]]}
-       {:allow-nested-compound-negations? false}))))
+       {:allow-nested-complex-negations? false}))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Wait cycles, accumulator roles, and condition validation
@@ -459,7 +459,7 @@
   (testing "wait cycles report :wait-cycle rather than :unbound-variable"
     (assert-error-reason
      :wait-cycle
-     #(analysis/analyze-lhs
+     #(ana/analyze-lhs
        {:name "wait-cycle-with-binder"
         :params #{}
         :lhs [[:or (->fact-condition :A ['(= ?x f1) '(= ?k f2)])
@@ -467,7 +467,7 @@
               (->fact-condition :C ['(= ?x f1) '(> f2 ?k)])]}))
     (assert-error-reason
      :wait-cycle
-     #(analysis/analyze-lhs
+     #(ana/analyze-lhs
        {:name "wait-cycle-mutual-or"
         :params #{}
         :lhs [[:or (->fact-condition :A ['(= ?x f1) '(= ?y f2)])
@@ -478,7 +478,7 @@
   (testing "mixed-accumulator :or sharing a variable with another accumulator"
     (assert-error-reason
      :path-dependent-accumulator
-     #(analysis/analyze-lhs
+     #(ana/analyze-lhs
        {:name "mixed-acc-rejected"
         :params #{}
         :lhs [(->count-accumulator (->fact-condition :D ['(= ?x f1)]) :?m)
@@ -499,7 +499,7 @@
   (testing "intra-clause cyclic dependency is rejected without an outer binder and resolved with one"
     (assert-error-reason
      :unbound-variable
-     #(analysis/analyze-lhs
+     #(ana/analyze-lhs
        {:name "intra-clause-cycle"
         :params #{}
         :lhs [[:or
@@ -522,19 +522,19 @@
   (testing ":fact-binding referenced inside its own condition constraints is rejected"
     (assert-error-reason
      :self-fact-binding
-     #(analysis/analyze-lhs
+     #(ana/analyze-lhs
        {:name "self-fact-binding-fact"
         :params #{}
         :lhs [(->fact-condition :A ['(> (:f1 ?t) 100)] :?t)]}))
     (assert-error-reason
      :self-fact-binding
-     #(analysis/analyze-lhs
+     #(ana/analyze-lhs
        {:name "self-fact-binding-neg"
         :params #{}
         :lhs [[:not (->fact-condition :A ['(> (:f1 ?t) 100)] :?t)]]}))
     (assert-error-reason
      :self-fact-binding
-     #(analysis/analyze-lhs
+     #(ana/analyze-lhs
        {:name "self-fact-binding-acc-from"
         :params #{}
         :lhs [(->count-accumulator (->fact-condition :A ['(> (:f1 ?t) 100)] :?t) :?n)]})))
@@ -542,7 +542,7 @@
   (testing "accumulator :result-binding referenced inside its own :from is rejected"
     (assert-error-reason
      :self-result-binding
-     #(analysis/analyze-lhs
+     #(ana/analyze-lhs
        {:name "self-result-binding"
         :params #{}
         :lhs [(->count-accumulator (->fact-condition :A ['(not= f1 ?n)]) :?n)]})))
@@ -550,7 +550,7 @@
   (testing ":fact-binding on :exists is rejected"
     (assert-error-reason
      :exists-fact-binding
-     #(analysis/analyze-lhs
+     #(ana/analyze-lhs
        {:name "exists-fact-binding"
         :params #{}
         :lhs [[:exists (->fact-condition :A ['(= ?l f1)] :?t)]]})))
@@ -558,7 +558,7 @@
   (testing "negated test with an unbound variable is rejected"
     (assert-error-reason
      :unbound-variable
-     #(analysis/analyze-lhs
+     #(ana/analyze-lhs
        {:name "not-test-unbound"
         :params #{}
         :lhs [[:not (->test-condition ['(= ?x 1)])]]})))
@@ -566,7 +566,7 @@
   (testing "malformed variable-only equality with no associated value is rejected"
     (assert-error-reason
      :malformed-variable-binding
-     #(analysis/analyze-lhs
+     #(ana/analyze-lhs
        {:name "malformed-var-only-eq"
         :params #{}
         :lhs [(->fact-condition :A ['(= ?x ?y)])]})))
