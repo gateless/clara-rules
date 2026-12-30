@@ -7,39 +7,43 @@
   independent of the implementation under test."
   (:require [clara.rules :as r]
             [clara.rules.accumulators :as acc]
+            [clara.rules.compiler.expr :as expr]
+            [clara.rules.schema :as schema]
             [clojure.set :as set]))
+
+(def ^:private collect-variables "Exposed for testing." #'expr/collect-variables)
 
 ;;; ---------------------------------------------------------------------------
 ;;; Micro-domain expression evaluation (closed grammar, no eval)
 ;;; ---------------------------------------------------------------------------
 
-(defn- var-sym?
-  [x]
-  (and (symbol? x) (String/.startsWith (name x) "?")))
-
 (defn- keyword->symbol
   [k]
-  (when k
-    (-> k name symbol)))
+  (some-> k name symbol))
 
-(defn- fetch-var
+(defn- get-variable-val
   [env sym]
-  (let [k (keyword sym)]
-    (when-not (contains? env k)
+  (let [k (keyword sym)
+        [_ v :as entry] (find env k)]
+    (when-not (some? entry)
       (throw (ex-info (format "Unbound variable %s read during interpretation." k)
                       {:type ::unbound-read
                        :var k
                        :env env})))
-    (get env k)))
+    v))
 
 (defn- eval-arg
   [fact env form]
   (cond
     (= 'this form) fact
     (#{'f1 'f2} form) (get fact (keyword form))
-    (var-sym? form) (fetch-var env form)
-    (and (seq? form) (= 2 (count form)) (keyword? (first form)))
-    (get (eval-arg fact env (second form)) (first form))
+    (expr/is-variable? form) (get-variable-val env form)
+    (and (seq? form)
+         (= 2 (count form))
+         (keyword? (first form)))
+    (let [[k v] form
+          v' (eval-arg fact env v)]
+      (get v' k))
     :else form))
 
 (defn- eval-pred
@@ -63,55 +67,45 @@
                        :op op
                        :constraint constraint})))))
 
-(defn- collect-vars
-  "Returns the set of `?`-prefixed variable symbols anywhere in `form`."
+(defn- collect-variable-symbols
   [form]
-  (into #{} (filter var-sym?) (tree-seq coll? seq form)))
-
-(defn- classify-equality-constraint
-  [{:keys [eq-vars free-vars alpha-cs join-filter-cs]} constraint]
-  (let [top-vars (into #{}
-                       (comp (filter var-sym?)
-                             (remove free-vars))
-                       (rest constraint))
-        nested-vars (into #{}
-                          (comp (remove symbol?)
-                                (mapcat collect-vars)
-                                (remove eq-vars))
-                          (rest constraint))
-        next-eq (set/union eq-vars top-vars)
-        next-free (set/union free-vars nested-vars)]
-    (if (seq nested-vars)
-      {:eq-vars next-eq
-       :free-vars next-free
-       :alpha-cs alpha-cs
-       :join-filter-cs (conj join-filter-cs constraint)}
-      {:eq-vars next-eq
-       :free-vars next-free
-       :alpha-cs (conj alpha-cs constraint)
-       :join-filter-cs join-filter-cs})))
-
-(defn- classify-non-equality-constraint
-  [{:keys [eq-vars free-vars alpha-cs join-filter-cs]} constraint]
-  (let [new-free (set/difference (collect-vars constraint) eq-vars)]
-    (if (empty? new-free)
-      {:eq-vars eq-vars
-       :free-vars free-vars
-       :alpha-cs (conj alpha-cs constraint)
-       :join-filter-cs join-filter-cs}
-      {:eq-vars eq-vars
-       :free-vars (set/union free-vars new-free)
-       :alpha-cs alpha-cs
-       :join-filter-cs (conj join-filter-cs constraint)})))
+  (collect-variables identity form))
 
 (defn- split-constraints
   "Splits a fact condition's constraints into alpha vs. join-filter constraints
-  and equality-bound vs. free variable symbols."
+  and equality-bound vs. free variable symbols using `expr/classify-constraint`."
   [constraints]
-  (reduce (fn [acc constraint]
-            (if (and (seq? constraint) (= '= (first constraint)))
-              (classify-equality-constraint acc constraint)
-              (classify-non-equality-constraint acc constraint)))
+  (reduce (fn [{:keys [eq-vars free-vars alpha-cs join-filter-cs]} constraint]
+            (let [{:keys [kind variables value-forms]} (expr/classify-constraint constraint eq-vars)]
+              (case kind
+                :empty
+                {:eq-vars eq-vars
+                 :free-vars free-vars
+                 :alpha-cs (conj alpha-cs constraint)
+                 :join-filter-cs join-filter-cs}
+
+                :unification
+                (let [new-eq (into eq-vars (remove free-vars) variables)
+                      nested-free (into #{}
+                                        (comp (remove symbol?)
+                                              (mapcat collect-variable-symbols)
+                                              (remove new-eq))
+                                        value-forms)]
+                  {:eq-vars new-eq
+                   :free-vars (set/union free-vars nested-free)
+                   :alpha-cs (if (seq nested-free) alpha-cs (conj alpha-cs constraint))
+                   :join-filter-cs (if (seq nested-free)
+                                     (conj join-filter-cs constraint)
+                                     join-filter-cs)})
+
+                :check
+                (let [new-free (set/difference (collect-variable-symbols constraint) eq-vars)]
+                  {:eq-vars eq-vars
+                   :free-vars (set/union free-vars new-free)
+                   :alpha-cs (if (seq new-free) alpha-cs (conj alpha-cs constraint))
+                   :join-filter-cs (if (seq new-free)
+                                     (conj join-filter-cs constraint)
+                                     join-filter-cs)}))))
           {:eq-vars #{}
            :free-vars #{}
            :alpha-cs []
@@ -127,43 +121,23 @@
 
 (defn- eval-alpha-constraint
   [fact bindings constraint]
-  (cond
-    (empty? constraint)
-    bindings
+  (let [bound-syms (into #{} (map keyword->symbol) (keys bindings))
+        {:keys [kind variables value-forms]} (expr/classify-constraint constraint bound-syms)]
+    (case kind
+      :empty
+      bindings
 
-    (and (seq? constraint) (= '= (first constraint)))
-    (let [[_ lhs rhs] constraint
-          l-var? (var-sym? lhs)
-          r-var? (var-sym? rhs)
-          l-key (when l-var? (keyword lhs))
-          r-key (when r-var? (keyword rhs))]
-      (cond
-        (and l-var?
-             (not (contains? bindings l-key))
-             (or (not r-var?) (contains? bindings r-key)))
-        (assoc bindings l-key (eval-arg fact bindings rhs))
+      :unification
+      (let [evaluated (mapv #(eval-arg fact bindings %) value-forms)
+            first-val (first evaluated)]
+        (when (every? #(= first-val %) (rest evaluated))
+          (reduce (fn [b v] (assoc b (keyword v) first-val))
+                  bindings
+                  variables)))
 
-        (and r-var?
-             (not (contains? bindings r-key))
-             (or (not l-var?) (contains? bindings l-key)))
-        (assoc bindings r-key (eval-arg fact bindings lhs))
-
-        (and l-var?
-             r-var?
-             (not (contains? bindings l-key))
-             (not (contains? bindings r-key)))
-        (throw (ex-info (format "Malformed variable binding for #{%s %s}." lhs rhs)
-                        {:type ::malformed-alpha-binding
-                         :constraint constraint}))
-
-        (= (eval-arg fact bindings lhs) (eval-arg fact bindings rhs))
-        bindings
-
-        :else nil))
-
-    :else
-    (when (eval-pred fact bindings constraint)
-      bindings)))
+      :check
+      (when (eval-pred fact bindings constraint)
+        bindings))))
 
 (defn- eval-alpha
   "Matches facts of `(:type cond-map)` in `wm`, returning `[fact elem-bindings]`
@@ -195,27 +169,16 @@
 
 (defn- classify-raw-leaf-kind
   [condition]
-  (cond
-    (map? condition)
-    (cond
-      (:type condition) :fact
-      (:accumulator condition) :accumulator
-      :else :test)
-
-    (and (sequential? condition) (= :exists (first condition)))
-    :exists
-
-    (and (sequential? condition) (= :not (first condition)))
-    (let [child (second condition)]
-      (cond
-        (and (map? child) (:type child)) :not-fact
-        (and (map? child) (not (:accumulator child))) :not-test
-        :else :not-compound))
-
-    :else
-    (throw (ex-info (format "Unexpected leaf condition: %s" (pr-str condition))
-                    {:type ::unexpected-leaf
-                     :condition condition}))))
+  (let [ctype (schema/condition-type condition)]
+    (case ctype
+      (:fact :accumulator :test :exists) ctype
+      :not (case (schema/condition-type (second condition))
+             :fact :not-fact
+             :test :not-test
+             :not-compound)
+      (throw (ex-info (format "Unexpected leaf condition: %s" (pr-str condition))
+                      {:type ::unexpected-leaf
+                       :condition condition})))))
 
 (defn- assert-ancestor-bindings!
   [tokens ancestor-bindings leaf]
@@ -539,7 +502,7 @@
     {:condition leaf
      :leaf-kind :test
      :bound #{}
-     :unbound (collect-vars (:constraints leaf))
+     :unbound (collect-variable-symbols (:constraints leaf))
      :neg-locals #{}
      :is-accumulator false}
 
@@ -579,7 +542,7 @@
     {:condition leaf
      :leaf-kind :not-test
      :bound #{}
-     :unbound (collect-vars (:constraints (second leaf)))
+     :unbound (collect-variable-symbols (:constraints (second leaf)))
      :neg-locals #{}
      :is-accumulator false}
 

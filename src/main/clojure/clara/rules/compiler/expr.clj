@@ -355,16 +355,20 @@
        persistent!
        sequence))
 
-(defn ^:internal variables-as-keywords
-  "Returns the set of the ?variables in `expression`, as keywords."
-  [expression]
+(defn- collect-variables
+  [transform-fn expression]
   (->> expression
        (reduce-leaves (fn add-variable [variables leaf]
                         (if (is-variable? leaf)
-                          (conj! variables (keyword leaf))
+                          (conj! variables (transform-fn leaf))
                           variables))
                       (transient #{}))
        persistent!))
+
+(defn ^:internal variables-as-keywords
+  "Returns the set of the ?variables in `expression`, as keywords."
+  [expression]
+  (collect-variables keyword expression))
 
 (defn ^:internal field-name->accessors-used
   "Returns the entries of `get-fields` for `type` whose field names `constraints` use."

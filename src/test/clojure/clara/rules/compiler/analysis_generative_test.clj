@@ -5,6 +5,7 @@
             [clara.rules.accumulators :as acc]
             [clara.rules.compiler.analysis :as analysis]
             [clara.rules.compiler.analysis-interpreter :as interp]
+            [clara.rules.compiler.expr :as expr]
             [clara.tools.inspect :as inspect]
             [clojure.set :as set]
             [clojure.test :refer [deftest is]]
@@ -134,16 +135,10 @@
 ;;; Constraint & leaf generators
 ;;; ---------------------------------------------------------------------------
 
-(defn- var-sym?
-  [x]
-  (and (symbol? x) (String/.startsWith (name x) "?")))
-
 (defn- extract-eq-vars
   [constraints]
   (into #{}
-        (comp (filter #(and (seq? %) (= '= (first %))))
-              (mapcat rest)
-              (filter var-sym?))
+        (mapcat #(-> % (expr/classify-constraint #{}) :variables))
         constraints))
 
 (defn- gen-eq-constraint
