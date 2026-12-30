@@ -331,7 +331,7 @@
     (boolean (or (#{'= '== 'clojure.core/= 'clojure.core/==} op)
                  (#{'clojure.core/= 'clojure.core/==} (qualify-when-sym op))))))
 
-(defn ^:internal reduce-leaves
+(defn- reduce-leaves
   "Reduces `f` over the leaves of `form`, every value at any depth within it that is not a
    collection, in the order `(tree-seq coll? seq form)` visits them. `form` itself is its only leaf
    when it is not a collection.
@@ -595,7 +595,7 @@
               (rseq enclosing-scope)))
       {:kind :expr}))
 
-(defn ^:internal classify-constraint
+(defn- classify-constraint
   "Syntactically classifies `constraint` against `bound-variables`, the set of ?variable symbols
   already bound before `constraint`:
 

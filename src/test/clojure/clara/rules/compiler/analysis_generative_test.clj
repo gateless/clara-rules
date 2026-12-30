@@ -13,6 +13,8 @@
             [clojure.test.check.generators :as gen]
             [clojure.test.check.properties :as prop]))
 
+(def ^:private classify-constraint "Exposed for testing." #'expr/classify-constraint)
+
 ;;; ---------------------------------------------------------------------------
 ;;; Configuration & assertion helper
 ;;; ---------------------------------------------------------------------------
@@ -43,18 +45,18 @@
     :nested-compound-negation})
 
 (defn- assert-quick-check!
-  [prop-name num-tests property]
-  (let [res (tc/quick-check num-tests property)]
-    (is (true? (:pass? res))
+  [property-name num-tests property]
+  (let [result (tc/quick-check num-tests property)]
+    (is (true? (:pass? result))
         (format "%s failed (seed %s, after %s/%s tests).\nShrunk: %s\nResult: %s"
-                prop-name
-                (:seed res)
-                (:num-tests res)
+                property-name
+                (:seed result)
+                (:num-tests result)
                 num-tests
-                (pr-str (get-in res [:shrunk :smallest]))
-                (pr-str (or (get-in res [:shrunk :result-data])
-                            (:result-data res)
-                            (:result res)))))))
+                (pr-str (get-in result [:shrunk :smallest]))
+                (pr-str (or (get-in result [:shrunk :result-data])
+                            (:result-data result)
+                            (:result result)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Shared micro-domain constructors & working-memory generators
@@ -62,39 +64,39 @@
 
 (def ^:private fact-types [:A :B :C :D])
 (def ^:private value-domain [0 1 2 nil])
-(def ^:private var-pool ['?x '?y '?z '?w])
-(def ^:private fact-args '[{:keys [f1 f2]}])
+(def ^:private variable-pool ['?x '?y '?z '?w])
+(def ^:private fact-destructuring-args '[{:keys [f1 f2]}])
 
-(defn- ->fact-cond
+(defn- ->fact-condition
   ([fact-type constraints]
-   (->fact-cond fact-type constraints nil))
+   (->fact-condition fact-type constraints nil))
   ([fact-type constraints fact-binding]
    (cond-> {:type fact-type
-            :args fact-args
+            :args fact-destructuring-args
             :constraints (vec constraints)}
      fact-binding (assoc :fact-binding fact-binding))))
 
-(defn- ->test-cond
+(defn- ->test-condition
   [constraints]
   {:constraints (vec constraints)})
 
-(defn- ->count-acc
-  ([from-cond]
-   (->count-acc from-cond nil))
-  ([from-cond result-binding]
+(defn- ->count-accumulator
+  ([from-condition]
+   (->count-accumulator from-condition nil))
+  ([from-condition result-binding]
    (cond-> {:accumulator `(acc/count)
-            :from from-cond}
+            :from from-condition}
      result-binding (assoc :result-binding result-binding))))
 
-(defn- ->max-acc
+(defn- ->max-accumulator
   "Builds an `acc/max` condition over `:f1`, guarded with `(number? f1)` so nil
   `:f1` values do not throw NPE while preserving nil-initial-value semantics."
-  ([from-cond]
-   (->max-acc from-cond nil))
-  ([from-cond result-binding]
-   (let [guarded-from (update from-cond
+  ([from-condition]
+   (->max-accumulator from-condition nil))
+  ([from-condition result-binding]
+   (let [guarded-from (update from-condition
                               :constraints
-                              (fn [cs] (into ['(number? f1)] cs)))]
+                              (fn [constraints] (into ['(number? f1)] constraints)))]
      (cond-> {:accumulator `(acc/max :f1)
               :from guarded-from}
        result-binding (assoc :result-binding result-binding)))))
@@ -124,286 +126,299 @@
   [lhs random-count]
   (let [types (collect-fact-types lhs)
         gen-one-fact (gen/bind (gen/elements types) gen-fact-of-type)
-        gen-rand-wm (gen/vector gen-one-fact 1 7)
-        gen-dup-wm (gen/let [base (gen/vector gen-one-fact 1 3)]
-                     (into base base))]
-    (gen/let [rand-wms (gen/vector gen-rand-wm random-count)
-              dup-wm gen-dup-wm]
-      (into [[] dup-wm] rand-wms))))
+        gen-random-memory (gen/vector gen-one-fact 1 7)
+        gen-duplicate-memory (gen/let [base (gen/vector gen-one-fact 1 3)]
+                               (into base base))]
+    (gen/let [random-memories (gen/vector gen-random-memory random-count)
+              duplicate-memory gen-duplicate-memory]
+      (into [[] duplicate-memory] random-memories))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Constraint & leaf generators
 ;;; ---------------------------------------------------------------------------
 
-(defn- extract-eq-vars
+(defn- extract-equality-variables
   [constraints]
   (into #{}
-        (mapcat #(-> % (expr/classify-constraint #{}) :variables))
+        (mapcat #(:variables (classify-constraint % #{})))
         constraints))
 
-(defn- gen-eq-constraint
-  [var-sym]
-  (gen/let [field-or-const (gen/elements ['f1 'f2 0 1])
+(defn- gen-equality-constraint
+  [variable-symbol]
+  (gen/let [field-or-constant (gen/elements ['f1 'f2 0 1])
             flip? gen/boolean]
     (if flip?
-      (list '= field-or-const var-sym)
-      (list '= var-sym field-or-const))))
+      (list '= field-or-constant variable-symbol)
+      (list '= variable-symbol field-or-constant))))
 
 (defn- gen-join-filter-constraint
-  [var-sym]
-  (gen/elements [(list 'not= 'f1 var-sym)
-                 (list 'not= 'f2 var-sym)
-                 (list 'and '(number? f1) (list 'number? var-sym) (list '< 'f1 var-sym))]))
+  [variable-symbol]
+  (gen/elements [(list 'not= 'f1 variable-symbol)
+                 (list 'not= 'f2 variable-symbol)
+                 (list 'and '(number? f1) (list 'number? variable-symbol) (list '< 'f1 variable-symbol))]))
 
-(def ^:private gen-alpha-const-constraint
+(def ^:private gen-alpha-constant-constraint
   (gen/elements ['(= f1 0) '(= f2 1) '(not= f1 2) '(some? f1)]))
 
 (defn- gen-fact-leaf
-  [eq-var-pool jf-var-pool {:keys [allow-fact-binding?]}]
-  (gen/let [t (gen/elements fact-types)
-            eq-vars (if (seq eq-var-pool)
-                      (gen/vector-distinct (gen/elements eq-var-pool)
-                                           {:min-elements 0
-                                            :max-elements 2})
-                      (gen/return []))
-            eq-cs (apply gen/tuple (map gen-eq-constraint eq-vars))
-            add-const? gen/boolean
-            const-c gen-alpha-const-constraint
-            jf-vars (if (seq jf-var-pool)
-                      (gen/vector-distinct (gen/elements jf-var-pool)
-                                           {:min-elements 0
-                                            :max-elements 1})
-                      (gen/return []))
-            jf-cs (apply gen/tuple (map gen-join-filter-constraint jf-vars))
-            use-fb? (if allow-fact-binding?
-                      (gen/frequency [[1 (gen/return true)] [4 (gen/return false)]])
-                      (gen/return false))
-            fb-sym (if (and use-fb? (seq eq-var-pool))
-                     (gen/elements (or (seq (remove (set eq-vars) var-pool)) var-pool))
-                     (gen/return nil))]
-    (let [cs (cond-> (vec eq-cs)
-               add-const? (conj const-c)
-               true (into jf-cs))]
-      (->fact-cond t cs (when (and use-fb? fb-sym) (keyword fb-sym))))))
+  [equality-variable-pool join-filter-variable-pool {:keys [allow-fact-binding?]}]
+  (gen/let [fact-type (gen/elements fact-types)
+            equality-variables (if (seq equality-variable-pool)
+                                 (gen/vector-distinct (gen/elements equality-variable-pool)
+                                                      {:min-elements 0
+                                                       :max-elements 2})
+                                 (gen/return []))
+            equality-constraints (apply gen/tuple (map gen-equality-constraint equality-variables))
+            add-constant? gen/boolean
+            constant-constraint gen-alpha-constant-constraint
+            join-filter-variables (if (seq join-filter-variable-pool)
+                                    (gen/vector-distinct (gen/elements join-filter-variable-pool)
+                                                         {:min-elements 0
+                                                          :max-elements 1})
+                                    (gen/return []))
+            join-filter-constraints (apply gen/tuple
+                                           (map gen-join-filter-constraint join-filter-variables))
+            use-fact-binding? (if allow-fact-binding?
+                                (gen/frequency [[1 (gen/return true)] [4 (gen/return false)]])
+                                (gen/return false))
+            fact-binding-symbol (if (and use-fact-binding? (seq equality-variable-pool))
+                                  (gen/elements (or (seq (remove (set equality-variables)
+                                                                 variable-pool))
+                                                    variable-pool))
+                                  (gen/return nil))]
+    (let [constraints (cond-> (vec equality-constraints)
+                        add-constant? (conj constant-constraint)
+                        true (into join-filter-constraints))]
+      (->fact-condition fact-type
+                        constraints
+                        (when (and use-fact-binding? fact-binding-symbol)
+                          (keyword fact-binding-symbol))))))
 
 (defn- gen-test-leaf
-  [bound-vars]
-  (gen/let [v1 (gen/elements bound-vars)
-            v2 (gen/elements bound-vars)
-            c (gen/elements [(list '= v1 0)
-                             (list 'not= v1 1)
-                             (list 'nil? v1)
-                             (list 'some? v1)
-                             (list 'not= v1 v2)])]
-    (->test-cond [c])))
+  [bound-variables]
+  (gen/let [v1 (gen/elements bound-variables)
+            v2 (gen/elements bound-variables)
+            constraint (gen/elements [(list '= v1 0)
+                                      (list 'not= v1 1)
+                                      (list 'nil? v1)
+                                      (list 'some? v1)
+                                      (list 'not= v1 v2)])]
+    (->test-condition [constraint])))
 
 (defn- gen-accumulator-leaf
-  [eq-var-pool jf-var-pool res-var-pool]
-  (gen/let [from-cond (gen-fact-leaf eq-var-pool jf-var-pool {:allow-fact-binding? false})
-            acc-kind (gen/elements [:count :max])
-            has-res? (gen/frequency [[4 (gen/return true)] [1 (gen/return false)]])
-            res-candidates (let [from-eq-vars (extract-eq-vars (:constraints from-cond))]
-                             (gen/return (into [] (remove from-eq-vars) res-var-pool)))
-            res-sym (if (and has-res? (seq res-candidates))
-                      (gen/elements res-candidates)
-                      (gen/return nil))]
-    (let [rb (when res-sym (keyword res-sym))]
-      (case acc-kind
-        :count (->count-acc from-cond rb)
-        :max   (->max-acc from-cond rb)))))
+  [equality-variable-pool join-filter-variable-pool result-variable-pool]
+  (gen/let [from-condition (gen-fact-leaf equality-variable-pool
+                                          join-filter-variable-pool
+                                          {:allow-fact-binding? false})
+            accumulator-kind (gen/elements [:count :max])
+            has-result-binding? (gen/frequency [[4 (gen/return true)] [1 (gen/return false)]])
+            result-candidates (let [from-eq-vars (extract-equality-variables
+                                                  (:constraints from-condition))]
+                                (gen/return (into [] (remove from-eq-vars) result-variable-pool)))
+            result-symbol (if (and has-result-binding? (seq result-candidates))
+                            (gen/elements result-candidates)
+                            (gen/return nil))]
+    (let [result-binding (when result-symbol (keyword result-symbol))]
+      (case accumulator-kind
+        :count (->count-accumulator from-condition result-binding)
+        :max   (->max-accumulator from-condition result-binding)))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Generators
 ;;; ---------------------------------------------------------------------------
 
 (defn- gen-calibration-backbone
-  [v]
-  (gen/let [t (gen/elements fact-types)
-            eq-c (gen-eq-constraint v)
-            use-fb? (gen/frequency [[1 (gen/return true)] [5 (gen/return false)]])]
-    (->fact-cond t [eq-c] (when (and use-fb? (= v '?x)) :?w))))
+  [variable-symbol]
+  (gen/let [fact-type (gen/elements fact-types)
+            equality-constraint (gen-equality-constraint variable-symbol)
+            use-fact-binding? (gen/frequency [[1 (gen/return true)] [5 (gen/return false)]])]
+    (->fact-condition fact-type
+                      [equality-constraint]
+                      (when (and use-fact-binding? (= variable-symbol '?x)) :?w))))
 
-(def gen-calibration-case
+(def gen-calibration-lhs-case
   "Single-path conjunctive rules (no `:or`) valid in `r/mk-session`, used to
   calibrate `clara.rules.compiler.analysis-interpreter` against the live engine."
-  (gen/let [backbone-vars (gen/vector-distinct (gen/elements ['?x '?y])
-                                               {:min-elements 1
-                                                :max-elements 2})
-            backbone-facts (apply gen/tuple (map gen-calibration-backbone backbone-vars))
-            all-vars (gen/return (vec (distinct
-                                       (cond-> backbone-vars
-                                         (some :fact-binding backbone-facts) (conj '?w)))))
+  (gen/let [backbone-variables (gen/vector-distinct (gen/elements ['?x '?y])
+                                                    {:min-elements 1
+                                                     :max-elements 2})
+            backbone-facts (apply gen/tuple (map gen-calibration-backbone backbone-variables))
+            all-variables (gen/return (vec (distinct
+                                            (cond-> backbone-variables
+                                              (some :fact-binding backbone-facts) (conj '?w)))))
             extra-count (gen/choose 0 3)
             extras (gen/vector
                     (gen/frequency
-                     [[3 (gen-fact-leaf var-pool backbone-vars {:allow-fact-binding? false})]
-                      [2 (gen-test-leaf all-vars)]
-                      [1 (gen/fmap (fn [t] [:not t]) (gen-test-leaf all-vars))]
-                      [2 (gen/fmap (fn [f] [:not f])
-                                   (gen-fact-leaf backbone-vars
-                                                  backbone-vars
+                     [[3 (gen-fact-leaf variable-pool
+                                        backbone-variables
+                                        {:allow-fact-binding? false})]
+                      [2 (gen-test-leaf all-variables)]
+                      [1 (gen/fmap (fn [test-cond] [:not test-cond]) (gen-test-leaf all-variables))]
+                      [2 (gen/fmap (fn [fact-cond] [:not fact-cond])
+                                   (gen-fact-leaf backbone-variables
+                                                  backbone-variables
                                                   {:allow-fact-binding? false}))]
-                      [2 (gen/fmap (fn [f] [:exists f])
-                                   (gen-fact-leaf (conj backbone-vars '?z)
+                      [2 (gen/fmap (fn [fact-cond] [:exists fact-cond])
+                                   (gen-fact-leaf (conj backbone-variables '?z)
                                                   []
                                                   {:allow-fact-binding? false}))]
-                      [3 (gen-accumulator-leaf (conj backbone-vars '?z)
-                                               backbone-vars
-                                               var-pool)]])
+                      [3 (gen-accumulator-leaf (conj backbone-variables '?z)
+                                               backbone-variables
+                                               variable-pool)]])
                     extra-count)
             lhs (gen/shuffle (into (vec backbone-facts) extras))
-            wms (gen-working-memories lhs 3)]
+            working-memories (gen-working-memories lhs 3)]
     {:lhs lhs
-     :wms wms}))
+     :working-memories working-memories}))
 
 (defn- gen-simple-unit
-  [backbone-vars]
-  (let [local-vars (into [] (remove (set backbone-vars)) var-pool)]
+  [backbone-variables]
+  (let [local-variables (into [] (remove (set backbone-variables)) variable-pool)]
     (gen/frequency
-     [[4 (gen-fact-leaf var-pool backbone-vars {:allow-fact-binding? true})]
-      [2 (gen-test-leaf backbone-vars)]
-      [1 (gen/fmap (fn [t] [:not t]) (gen-test-leaf backbone-vars))]
-      [3 (gen/fmap (fn [f] [:not f])
-                   (gen-fact-leaf (into backbone-vars (take 1 local-vars))
-                                  backbone-vars
+     [[4 (gen-fact-leaf variable-pool backbone-variables {:allow-fact-binding? true})]
+      [2 (gen-test-leaf backbone-variables)]
+      [1 (gen/fmap (fn [test-cond] [:not test-cond]) (gen-test-leaf backbone-variables))]
+      [3 (gen/fmap (fn [fact-cond] [:not fact-cond])
+                   (gen-fact-leaf (into backbone-variables (take 1 local-variables))
+                                  backbone-variables
                                   {:allow-fact-binding? true}))]
-      [2 (gen/fmap (fn [f] [:exists f])
-                   (gen-fact-leaf var-pool backbone-vars {:allow-fact-binding? false}))]
-      [3 (gen-accumulator-leaf var-pool backbone-vars var-pool)]])))
+      [2 (gen/fmap (fn [fact-cond] [:exists fact-cond])
+                   (gen-fact-leaf variable-pool backbone-variables {:allow-fact-binding? false}))]
+      [3 (gen-accumulator-leaf variable-pool backbone-variables variable-pool)]])))
 
 (defn- gen-clause-branch
-  [backbone-vars]
+  [backbone-variables]
   (gen/frequency
-   [[4 (gen-simple-unit backbone-vars)]
-    [3 (gen/let [n (gen/choose 2 3)
-                 leaves (gen/vector (gen-simple-unit backbone-vars) n)
+   [[4 (gen-simple-unit backbone-variables)]
+    [3 (gen/let [branch-size (gen/choose 2 3)
+                 leaves (gen/vector (gen-simple-unit backbone-variables) branch-size)
                  shuffled (gen/shuffle leaves)]
          (into [:and] shuffled))]]))
 
-(defn- gen-or-unit
-  [backbone-vars]
-  (gen/let [n (gen/choose 2 3)
-            branches (gen/vector (gen-clause-branch backbone-vars) n)]
+(defn- gen-disjunction-unit
+  [backbone-variables]
+  (gen/let [branch-count (gen/choose 2 3)
+            branches (gen/vector (gen-clause-branch backbone-variables) branch-count)]
     (into [:or] branches)))
 
-(defn- gen-distributing-and-unit
-  [backbone-vars]
-  (gen/let [or-u (gen-or-unit backbone-vars)
-            side (gen-simple-unit backbone-vars)
+(defn- gen-distributing-conjunction-unit
+  [backbone-variables]
+  (gen/let [disjunction (gen-disjunction-unit backbone-variables)
+            side-unit (gen-simple-unit backbone-variables)
             flip? gen/boolean]
     (if flip?
-      [:and side or-u]
-      [:and or-u side])))
+      [:and side-unit disjunction]
+      [:and disjunction side-unit])))
 
 (defn- gen-compound-negation
-  [backbone-vars depth]
+  [backbone-variables depth]
   (gen/frequency
-   [[3 (gen/let [l1 (gen-simple-unit backbone-vars)
-                 l2 (gen-simple-unit backbone-vars)]
-         [:not [:and l1 l2]])]
-    [2 (gen/fmap (fn [u] [:not u]) (gen-or-unit backbone-vars))]
-    [1 (gen/fmap (fn [f] [:not [:not f]])
-                 (gen-fact-leaf var-pool backbone-vars {:allow-fact-binding? false}))]
-    [1 (gen/fmap (fn [f] [:not [:exists f]])
-                 (gen-fact-leaf var-pool backbone-vars {:allow-fact-binding? false}))]
-    [1 (gen/fmap (fn [a] [:not a])
-                 (gen-accumulator-leaf var-pool backbone-vars var-pool))]
+   [[3 (gen/let [left-unit (gen-simple-unit backbone-variables)
+                 right-unit (gen-simple-unit backbone-variables)]
+         [:not [:and left-unit right-unit]])]
+    [2 (gen/fmap (fn [disjunction] [:not disjunction]) (gen-disjunction-unit backbone-variables))]
+    [1 (gen/fmap (fn [fact-cond] [:not [:not fact-cond]])
+                 (gen-fact-leaf variable-pool backbone-variables {:allow-fact-binding? false}))]
+    [1 (gen/fmap (fn [fact-cond] [:not [:exists fact-cond]])
+                 (gen-fact-leaf variable-pool backbone-variables {:allow-fact-binding? false}))]
+    [1 (gen/fmap (fn [accum-cond] [:not accum-cond])
+                 (gen-accumulator-leaf variable-pool backbone-variables variable-pool))]
     [(if (pos? depth) 1 0)
-     (gen/let [l1 (gen-simple-unit backbone-vars)
-               inner-cn (gen-compound-negation backbone-vars (dec depth))]
-       [:not [:and l1 inner-cn]])]]))
+     (gen/let [outer-leaf (gen-simple-unit backbone-variables)
+               inner-negation (gen-compound-negation backbone-variables (dec depth))]
+       [:not [:and outer-leaf inner-negation]])]]))
 
 (defn- gen-structured-backbone
-  [v]
-  (gen/let [t (gen/elements fact-types)
-            eq-c (gen-eq-constraint v)
+  [variable-symbol]
+  (gen/let [fact-type (gen/elements fact-types)
+            equality-constraint (gen-equality-constraint variable-symbol)
             use-exists? (gen/frequency [[1 (gen/return true)] [4 (gen/return false)]])]
-    (let [f (->fact-cond t [eq-c])]
-      (if use-exists? [:exists f] f))))
+    (let [fact-cond (->fact-condition fact-type [equality-constraint])]
+      (if use-exists? [:exists fact-cond] fact-cond))))
 
 (def gen-structured-lhs
   "Structured, mostly-valid LHS vectors with scrambled unit and clause order,
   covering `:or`, distributing `:and`, negation locals, `:exists`, accumulators,
   and top-level/nested/recursive compound negations."
-  (gen/let [backbone-vars (gen/vector-distinct (gen/elements ['?x '?y])
-                                               {:min-elements 1
-                                                :max-elements 2})
-            backbone-units (apply gen/tuple (map gen-structured-backbone backbone-vars))
+  (gen/let [backbone-variables (gen/vector-distinct (gen/elements ['?x '?y])
+                                                    {:min-elements 1
+                                                     :max-elements 2})
+            backbone-units (apply gen/tuple (map gen-structured-backbone backbone-variables))
             extra-count (gen/choose 1 4)
             extras (gen/vector
                     (gen/frequency
-                     [[4 (gen-simple-unit backbone-vars)]
-                      [4 (gen-or-unit backbone-vars)]
-                      [2 (gen-distributing-and-unit backbone-vars)]
-                      [2 (gen-compound-negation backbone-vars 1)]
-                      [2 (gen/let [cn (gen-compound-negation backbone-vars 0)
-                                   alt (gen-simple-unit backbone-vars)]
-                           [:or cn alt])]])
+                     [[4 (gen-simple-unit backbone-variables)]
+                      [4 (gen-disjunction-unit backbone-variables)]
+                      [2 (gen-distributing-conjunction-unit backbone-variables)]
+                      [2 (gen-compound-negation backbone-variables 1)]
+                      [2 (gen/let [compound-negation (gen-compound-negation backbone-variables 0)
+                                   alternative (gen-simple-unit backbone-variables)]
+                           [:or compound-negation alternative])]])
                     extra-count)
             lhs (gen/shuffle (into (vec backbone-units) extras))
-            wms (gen-working-memories lhs 4)]
+            working-memories (gen-working-memories lhs 4)]
     {:lhs lhs
-     :wms wms}))
+     :working-memories working-memories}))
 
 (def gen-adversarial-lhs
   "LHS vectors containing targeted invalid binding, ordering, or structural
   patterns to verify rejection soundness."
   (gen/one-of
    [;; Path-dependent :or variable referenced by later test
-    (gen/return [[:or (->fact-cond :A ['(= ?x f1)]) (->fact-cond :B [])]
-                 (->test-cond ['(some? ?x)])])
+    (gen/return [[:or (->fact-condition :A ['(= ?x f1)]) (->fact-condition :B [])]
+                 (->test-condition ['(some? ?x)])])
     ;; Partially-bound :or whose only other binder is an accumulator
-    (gen/return [[:or (->fact-cond :A ['(= ?x f1)]) (->fact-cond :B [])]
-                 (->count-acc (->fact-cond :C ['(= ?x f1)]) :?n)])
+    (gen/return [[:or (->fact-condition :A ['(= ?x f1)]) (->fact-condition :B [])]
+                 (->count-accumulator (->fact-condition :C ['(= ?x f1)]) :?n)])
     ;; Two mutually-waiting :or units
     (gen/return [[:or
-                  (->fact-cond :A ['(= ?x f1) '(= ?y f2)])
-                  (->fact-cond :B ['(= ?y f2)])]
+                  (->fact-condition :A ['(= ?x f1) '(= ?y f2)])
+                  (->fact-condition :B ['(= ?y f2)])]
                  [:or
-                  (->fact-cond :C ['(= ?y f1) '(= ?x f2)])
-                  (->fact-cond :D ['(= ?x f2)])]])
+                  (->fact-condition :C ['(= ?y f1) '(= ?x f2)])
+                  (->fact-condition :D ['(= ?x f2)])]])
     ;; Wait cycle between :or and outer binder needing :or's variable
     (gen/return [[:or
-                  (->fact-cond :A ['(= ?x f1) '(= ?y f2)])
-                  (->fact-cond :B ['(= ?y f2)])]
-                 (->fact-cond :C ['(= ?x f1) '(not= f2 ?y)])])
+                  (->fact-condition :A ['(= ?x f1) '(= ?y f2)])
+                  (->fact-condition :B ['(= ?y f2)])]
+                 (->fact-condition :C ['(= ?x f1) '(not= f2 ?y)])])
     ;; Intra-clause cyclic dependency
     (gen/return [[:or
                   [:and
-                   (->fact-cond :A ['(= ?x f1) '(not= f2 ?y)])
-                   (->fact-cond :B ['(= ?y f1) '(not= f2 ?x)])]
-                  (->fact-cond :C [])]])
+                   (->fact-condition :A ['(= ?x f1) '(not= f2 ?y)])
+                   (->fact-condition :B ['(= ?y f1) '(not= f2 ?x)])]
+                  (->fact-condition :C [])]])
     ;; Earlier negation referencing a path-dependent :or variable
-    (gen/return [[:not (->fact-cond :C ['(= ?x f1) '(not= ?x 0)])]
-                 [:or (->fact-cond :A ['(= ?x f1)]) (->fact-cond :B [])]])
+    (gen/return [[:not (->fact-condition :C ['(= ?x f1) '(not= ?x 0)])]
+                 [:or (->fact-condition :A ['(= ?x f1)]) (->fact-condition :B [])]])
     ;; Mixed-accumulator :or sharing a bound variable with another accumulator
-    (gen/return [(->count-acc (->fact-cond :D ['(= ?x f1)]) :?m)
+    (gen/return [(->count-accumulator (->fact-condition :D ['(= ?x f1)]) :?m)
                  [:or
-                  (->count-acc (->fact-cond :C ['(= ?x f1)]) :?n)
-                  (->fact-cond :B ['(= ?x f1)])]])
+                  (->count-accumulator (->fact-condition :C ['(= ?x f1)]) :?n)
+                  (->fact-condition :B ['(= ?x f1)])]])
     ;; Self-referencing :fact-binding
-    (gen/return [(->fact-cond :A ['(= (:f1 ?f) 1)] :?f)])
+    (gen/return [(->fact-condition :A ['(= (:f1 ?f) 1)] :?f)])
     ;; Accumulator :result-binding referenced inside its own :from
-    (gen/return [(->count-acc (->fact-cond :A ['(not= f1 ?n)]) :?n)])
+    (gen/return [(->count-accumulator (->fact-condition :A ['(not= f1 ?n)]) :?n)])
     ;; :fact-binding on :exists
-    (gen/return [[:exists (->fact-cond :A ['(= ?x f1)] :?f)]])
+    (gen/return [[:exists (->fact-condition :A ['(= ?x f1)] :?f)]])
     ;; Negated test with unbound variable
-    (gen/return [[:not (->test-cond ['(= ?z 1)])]])
+    (gen/return [[:not (->test-condition ['(= ?z 1)])]])
     ;; Malformed variable-only equality with no value
-    (gen/return [(->fact-cond :A ['(= ?x ?y)])])
+    (gen/return [(->fact-condition :A ['(= ?x ?y)])])
     ;; Empty boolean conditions and illegal :not arity
     (gen/elements [[[:and]]
                    [[:or]]
-                   [[:and (->fact-cond :A []) [:and]]]
+                   [[:and (->fact-condition :A []) [:and]]]
                    [[:not]]
-                   [[:not (->fact-cond :A []) (->fact-cond :B [])]]])
+                   [[:not (->fact-condition :A []) (->fact-condition :B [])]]])
     ;; Structured LHS with a random invalid condition appended
     (gen/let [{:keys [lhs]} gen-structured-lhs
               hazard (gen/elements [[:or]
                                     [:and]
-                                    [:exists (->fact-cond :A ['(= ?x f1)] :?f)]
-                                    (->fact-cond :A ['(= (:f1 ?f) 0)] :?f)
-                                    [:not (->test-cond ['(= ?unbound 1)])]])]
+                                    [:exists (->fact-condition :A ['(= ?x f1)] :?f)]
+                                    (->fact-condition :A ['(= (:f1 ?f) 0)] :?f)
+                                    [:not (->test-condition ['(= ?unbound 1)])]])]
       (conj lhs hazard))]))
 
 ;;; ---------------------------------------------------------------------------
@@ -411,9 +426,9 @@
 ;;; ---------------------------------------------------------------------------
 
 (defn- condition-has-accumulator?
-  [c]
+  [condition]
   (boolean (some #(and (map? %) (contains? % :accumulator))
-                 (tree-seq coll? seq c))))
+                 (tree-seq coll? seq condition))))
 
 (defn- permute-preserving-accumulator-order
   "Shuffles `items` while preserving the relative order of items containing
@@ -440,25 +455,25 @@
           (recur (inc idx) (subvec accs 1) non-accs (conj out (first accs)))
           (recur (inc idx) accs (subvec non-accs 1) (conj out (first non-accs))))))))
 
-(defn- scramble-and-branches
-  [cond-form keys-seq]
+(defn- scramble-conjunction-branches
+  [condition keys-seq]
   (cond
-    (map? cond-form) cond-form
+    (map? condition) condition
 
-    (and (sequential? cond-form) (= :and (first cond-form)))
-    (let [children (mapv #(scramble-and-branches % keys-seq) (rest cond-form))]
+    (and (sequential? condition) (= :and (first condition)))
+    (let [children (mapv #(scramble-conjunction-branches % keys-seq) (rest condition))]
       (into [:and] (permute-preserving-accumulator-order children keys-seq)))
 
-    (and (sequential? cond-form) (contains? #{:or :not :exists} (first cond-form)))
-    (into [(first cond-form)]
-          (map #(scramble-and-branches % keys-seq))
-          (rest cond-form))
+    (and (sequential? condition) (contains? #{:or :not :exists} (first condition)))
+    (into [(first condition)]
+          (map #(scramble-conjunction-branches % keys-seq))
+          (rest condition))
 
-    :else cond-form))
+    :else condition))
 
 (defn- permute-lhs
   [lhs perm-keys]
-  (-> (mapv #(scramble-and-branches % perm-keys) lhs)
+  (-> (mapv #(scramble-conjunction-branches % perm-keys) lhs)
       (permute-preserving-accumulator-order perm-keys)))
 
 (defn- resolve-origin-path
@@ -491,13 +506,13 @@
 
               :else #{path}))]
     (into #{}
-          (mapcat (fn [[i c]] (walk [i] c)))
+          (mapcat (fn [[i condition]] (walk [i] condition)))
           (map-indexed vector lhs))))
 
 (defn- collect-plan-leaves
   [units]
   (into []
-        (mapcat (fn [u]
+        (mapcat (fn [unit]
                   (mapcat (fn [clause]
                             (let [leaves (if (map? clause) (:leaves clause) clause)]
                               (mapcat (fn [leaf]
@@ -505,7 +520,7 @@
                                           (into [leaf] (collect-plan-leaves (:inner-units leaf)))
                                           [leaf]))
                                       leaves)))
-                          (:clauses u))))
+                          (:clauses unit))))
         units))
 
 (defn- try-analyze-lhs
@@ -529,62 +544,70 @@
   (assert-quick-check!
    "Interpreter calibration vs. real mk-session"
    *calibration-trials*
-   (prop/for-all [{:keys [lhs wms]} gen-calibration-case]
-                 (every? (fn [wm]
-                           (let [real-res (interp/run-lhs-in-mk-session lhs wm)
-                                 interp-res (frequencies (interp/eval-expanded-paths lhs wm))]
-                             (= real-res interp-res)))
-                         wms))))
+   (prop/for-all [{:keys [lhs working-memories]} gen-calibration-lhs-case]
+                 (every? (fn [working-memory]
+                           (let [real-result (interp/run-lhs-in-session lhs working-memory)
+                                 interp-result (frequencies
+                                                (interp/evaluate-expanded-paths lhs working-memory))]
+                             (= real-result interp-result)))
+                         working-memories))))
 
 (deftest ^:generative test-analysis-matches-expanded-paths
   (assert-quick-check!
    "Analyzed LHS equivalence against expanded conjunctive paths"
    *equivalence-trials*
-   (prop/for-all [{:keys [lhs wms]} gen-structured-lhs]
-                 (let [res (try-analyze-lhs {:name "gen-equiv"
-                                             :lhs lhs
-                                             :params #{}})]
-                   (if (:rejected res)
+   (prop/for-all [{:keys [lhs working-memories]} gen-structured-lhs]
+                 (let [result (try-analyze-lhs {:name "gen-equiv"
+                                                :lhs lhs
+                                                :params #{}})]
+                   (if (:rejected result)
                      true
-                     (let [{:keys [ancestor-bindings rhs-bindings] :as plan} (:ok res)]
-                       (every? (fn [wm]
-                                 (let [{analyzed-tokens :tokens} (interp/eval-analyzed-lhs plan wm)
-                                       ref-tokens (interp/eval-expanded-paths lhs wm)
-                                       proj-analyzed (interp/project-rhs analyzed-tokens rhs-bindings)
-                                       proj-ref (interp/project-rhs ref-tokens rhs-bindings)]
+                     (let [{:keys [ancestor-bindings rhs-bindings] :as plan} (:ok result)]
+                       (every? (fn [working-memory]
+                                 (let [{analyzed-tokens :tokens}
+                                       (interp/evaluate-analyzed-lhs plan working-memory)
+                                       ref-tokens (interp/evaluate-expanded-paths lhs working-memory)
+                                       proj-analyzed (interp/project-rhs-bindings analyzed-tokens
+                                                                                  rhs-bindings)
+                                       proj-ref (interp/project-rhs-bindings ref-tokens
+                                                                             rhs-bindings)]
                                    (and (= proj-analyzed proj-ref)
                                         (or (not= ancestor-bindings rhs-bindings)
                                             (= (frequencies analyzed-tokens)
                                                (frequencies ref-tokens))))))
-                               wms)))))))
+                               working-memories)))))))
 
 (deftest ^:generative test-analysis-is-order-invariant
   (assert-quick-check!
    "Order invariance across top-level unit and :and clause permutations"
    *order-invariance-trials*
-   (prop/for-all [{:keys [lhs wms]} gen-structured-lhs
+   (prop/for-all [{:keys [lhs working-memories]} gen-structured-lhs
                   perm-keys (gen/vector gen/small-integer 20)]
-                 (let [res1 (try-analyze-lhs {:name "gen-order-orig"
-                                              :lhs lhs
-                                              :params #{}})]
-                   (if (:rejected res1)
+                 (let [result-original (try-analyze-lhs {:name "gen-order-orig"
+                                                         :lhs lhs
+                                                         :params #{}})]
+                   (if (:rejected result-original)
                      true
                      (let [permuted-lhs (permute-lhs lhs perm-keys)
-                           res2 (try-analyze-lhs {:name "gen-order-perm"
-                                                  :lhs permuted-lhs
-                                                  :params #{}})]
-                       (and (some? (:ok res2))
-                            (let [plan1 (:ok res1)
-                                  plan2 (:ok res2)
-                                  rhs-b (:rhs-bindings plan1)]
-                              (and (= rhs-b (:rhs-bindings plan2))
+                           result-permuted (try-analyze-lhs {:name "gen-order-perm"
+                                                             :lhs permuted-lhs
+                                                             :params #{}})]
+                       (and (some? (:ok result-permuted))
+                            (let [plan-original (:ok result-original)
+                                  plan-permuted (:ok result-permuted)
+                                  rhs-bindings (:rhs-bindings plan-original)]
+                              (and (= rhs-bindings (:rhs-bindings plan-permuted))
                                    (every?
-                                    (fn [wm]
-                                      (let [t1 (:tokens (interp/eval-analyzed-lhs plan1 wm))
-                                            t2 (:tokens (interp/eval-analyzed-lhs plan2 wm))]
-                                        (= (interp/project-rhs t1 rhs-b)
-                                           (interp/project-rhs t2 rhs-b))))
-                                    wms))))))))))
+                                    (fn [working-memory]
+                                      (let [tokens-orig (:tokens (interp/evaluate-analyzed-lhs
+                                                                  plan-original
+                                                                  working-memory))
+                                            tokens-perm (:tokens (interp/evaluate-analyzed-lhs
+                                                                  plan-permuted
+                                                                  working-memory))]
+                                        (= (interp/project-rhs-bindings tokens-orig rhs-bindings)
+                                           (interp/project-rhs-bindings tokens-perm rhs-bindings))))
+                                    working-memories))))))))))
 
 (deftest ^:generative test-analysis-rejection-soundness
   (assert-quick-check!
@@ -592,55 +615,59 @@
    *rejection-trials*
    (prop/for-all [lhs (gen/one-of [gen-adversarial-lhs
                                    (gen/fmap :lhs gen-structured-lhs)])]
-                 (let [res (try-analyze-lhs {:name "gen-reject"
-                                             :lhs lhs
-                                             :params #{}})]
-                   (or (map? (:ok res))
-                       (contains? valid-error-reasons (:rejected res)))))))
+                 (let [result (try-analyze-lhs {:name "gen-reject"
+                                                :lhs lhs
+                                                :params #{}})]
+                   (or (map? (:ok result))
+                       (contains? valid-error-reasons (:rejected result)))))))
 
 (deftest ^:generative test-query-params-soundness
   (assert-quick-check!
    "Query :params must be bound on every path"
    *query-params-trials*
-   (prop/for-all [{:keys [lhs wms]} gen-structured-lhs
+   (prop/for-all [{:keys [lhs working-memories]} gen-structured-lhs
                   params (gen/set (gen/elements [:?x :?y :?z]) {:max-elements 2})]
-                 (let [no-param-res (try-analyze-lhs {:name "gen-params-base"
+                 (let [base-result (try-analyze-lhs {:name "gen-params-base"
+                                                     :lhs lhs
+                                                     :params #{}})
+                       param-result (try-analyze-lhs {:name "gen-params"
                                                       :lhs lhs
-                                                      :params #{}})
-                       with-param-res (try-analyze-lhs {:name "gen-params"
-                                                        :lhs lhs
-                                                        :params params})]
+                                                      :params params})]
                    (cond
-                     (:rejected no-param-res)
-                     (boolean (:rejected with-param-res))
+                     (:rejected base-result)
+                     (boolean (:rejected param-result))
 
-                     (:ok with-param-res)
-                     (let [{:keys [ancestor-bindings] :as plan} (:ok with-param-res)]
+                     (:ok param-result)
+                     (let [{:keys [ancestor-bindings] :as plan} (:ok param-result)]
                        (and (set/subset? params ancestor-bindings)
-                            (every? (fn [wm]
-                                      (let [{:keys [tokens]} (interp/eval-analyzed-lhs plan wm)]
-                                        (every? (fn [t] (every? #(contains? t %) params)) tokens)))
-                                    wms)))
+                            (every? (fn [working-memory]
+                                      (let [{:keys [tokens]} (interp/evaluate-analyzed-lhs
+                                                              plan
+                                                              working-memory)]
+                                        (every? (fn [token]
+                                                  (every? #(contains? token %) params))
+                                                tokens)))
+                                    working-memories)))
 
                      :else
-                     (let [{:keys [ancestor-bindings rhs-bindings]} (:ok no-param-res)
-                           path-dep (set/difference rhs-bindings ancestor-bindings)]
-                       (if (seq (set/intersection params path-dep))
-                         (= :path-dependent-variable (:rejected with-param-res))
+                     (let [{:keys [ancestor-bindings rhs-bindings]} (:ok base-result)
+                           path-dependent (set/difference rhs-bindings ancestor-bindings)]
+                       (if (seq (set/intersection params path-dependent))
+                         (= :path-dependent-variable (:rejected param-result))
                          (contains? #{:unbound-variable :path-dependent-variable}
-                                    (:rejected with-param-res)))))))))
+                                    (:rejected param-result)))))))))
 
 (deftest ^:generative test-origin-path-integrity
   (assert-quick-check!
    "Every analyzed leaf resolves back to its written LHS leaf via :origin-path"
    *origin-path-trials*
    (prop/for-all [{:keys [lhs]} gen-structured-lhs]
-                 (let [res (try-analyze-lhs {:name "gen-origin"
-                                             :lhs lhs
-                                             :params #{}})]
-                   (if (:rejected res)
+                 (let [result (try-analyze-lhs {:name "gen-origin"
+                                                :lhs lhs
+                                                :params #{}})]
+                   (if (:rejected result)
                      true
-                     (let [plan-leaves (collect-plan-leaves (:units (:ok res)))
+                     (let [plan-leaves (collect-plan-leaves (:units (:ok result)))
                            written-paths (collect-written-leaf-paths lhs)
                            emitted-paths (into #{} (map :origin-path) plan-leaves)]
                        (and (every? (fn [{:keys [origin-path condition]}]
@@ -654,32 +681,32 @@
   (assert-quick-check!
    "Compiled mk-session matches expanded conjunctive sub-queries and inspect"
    *session-equivalence-trials*
-   (prop/for-all [{:keys [lhs wms]} gen-structured-lhs]
-                 (let [res (try-analyze-lhs {:name "gen-session"
-                                             :lhs lhs
-                                             :params #{}})]
-                   (if (:rejected res)
+   (prop/for-all [{:keys [lhs working-memories]} gen-structured-lhs]
+                 (let [result (try-analyze-lhs {:name "gen-session"
+                                                :lhs lhs
+                                                :params #{}})]
+                   (if (:rejected result)
                      true
-                     (let [{:keys [rhs-bindings]} (:ok res)
-                           q {:name "gen-session-q"
-                              :lhs lhs
-                              :params #{}}
-                           base-session (r/mk-session [q]
+                     (let [{:keys [rhs-bindings]} (:ok result)
+                           query {:name "gen-session-q"
+                                  :lhs lhs
+                                  :params #{}}
+                           base-session (r/mk-session [query]
                                                       :fact-type-fn :type
                                                       :cache false
                                                       :compiler-cache false)]
                        (and (map? (inspect/inspect base-session))
                             (every?
-                             (fn [wm]
+                             (fn [working-memory]
                                (let [session (-> base-session
-                                                 (r/insert-all wm)
+                                                 (r/insert-all working-memory)
                                                  (r/fire-rules))
-                                     compiled-res (interp/project-rhs
-                                                   (r/query session "gen-session-q")
-                                                   rhs-bindings)
-                                     ref-res (interp/run-expanded-paths-in-mk-session
-                                              lhs
-                                              rhs-bindings
-                                              wm)]
-                                 (= compiled-res ref-res)))
-                             wms))))))))
+                                     compiled-result (interp/project-rhs-bindings
+                                                      (r/query session "gen-session-q")
+                                                      rhs-bindings)
+                                     ref-result (interp/run-expanded-paths-in-session
+                                                 lhs
+                                                 rhs-bindings
+                                                 working-memory)]
+                                 (= compiled-result ref-result)))
+                             working-memories))))))))

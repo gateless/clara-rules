@@ -31,13 +31,13 @@
           :path-dependent-accumulator
           :nested-compound-negation))
 
-(def ^:private ConstraintAnalysis
-  {:bound-vars #{s/Symbol}
-   :free-vars #{s/Symbol}
+(def ^:private ConditionConstraintAnalysis
+  {:bound-variables #{s/Symbol}
+   :free-variables #{s/Symbol}
    :alpha-constraints [schema/SExpr]
    :join-filter-constraints [schema/SExpr]
-   :alpha-var-keys #{s/Keyword}
-   :join-filter-var-keys #{s/Keyword}})
+   :alpha-variable-keys #{s/Keyword}
+   :join-filter-variable-keys #{s/Keyword}})
 
 (def ^:private LeafKind
   (s/enum :fact :test :accumulator :exists :not-fact :not-test :not-compound))
@@ -54,9 +54,9 @@
    (s/optional-key :origin-path) (s/maybe OriginPath)
    :bound #{s/Symbol}
    :unbound #{s/Symbol}
-   :neg-locals #{s/Symbol}
+   :negation-locals #{s/Symbol}
    :is-accumulator s/Bool
-   (s/optional-key :constraint-analysis) ConstraintAnalysis
+   (s/optional-key :constraint-analysis) ConditionConstraintAnalysis
    (s/optional-key :inner-units) [(s/recursive #'AnalyzedUnit)]
    (s/optional-key :ancestor-bindings-at-leaf) #{s/Keyword}})
 
@@ -64,7 +64,7 @@
   {:leaves [AnalyzedLeaf]
    :bound #{s/Symbol}
    :unbound #{s/Symbol}
-   :neg-locals #{s/Symbol}
+   :negation-locals #{s/Symbol}
    :is-accumulator s/Bool})
 
 (def ^:private AnalyzedUnit
@@ -75,7 +75,7 @@
    :bound #{s/Symbol}
    :unbound #{s/Symbol}
    :partial-bound #{s/Symbol}
-   :neg-locals #{s/Symbol}
+   :negation-locals #{s/Symbol}
    :is-accumulator s/Bool
    (s/optional-key :ancestor-bindings-before) #{s/Keyword}
    (s/optional-key :ancestor-bindings-after) #{s/Keyword}

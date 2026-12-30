@@ -2,16 +2,21 @@
   "Pure-Clojure relational token interpreter and independent conjunctive-path
   reference evaluator for verifying `clara.rules.compiler.analysis`.
 
-  Intentionally does not require `clara.rules.compiler.analysis` so that
-  constraint splitting, disjunction expansion, and single-path sorting remain
-  independent of the implementation under test."
+  Reuses the production single-condition constraint helpers from
+  `clara.rules.compiler` and `clara.rules.compiler.expr` while keeping
+  disjunction expansion and single-path sorting completely independent of
+  `clara.rules.compiler.analysis`."
   (:require [clara.rules :as r]
             [clara.rules.accumulators :as acc]
+            [clara.rules.compiler :as com]
             [clara.rules.compiler.expr :as expr]
             [clara.rules.schema :as schema]
             [clojure.set :as set]))
 
+(def ^:private classify-variables "Exposed for testing." #'com/classify-variables)
+(def ^:private non-equality-unifications "Exposed for testing." #'com/non-equality-unifications)
 (def ^:private collect-variables "Exposed for testing." #'expr/collect-variables)
+(def ^:private classify-constraint "Exposed for testing." #'expr/classify-constraint)
 
 ;;; ---------------------------------------------------------------------------
 ;;; Micro-domain expression evaluation (closed grammar, no eval)
@@ -19,49 +24,45 @@
 
 (defn- keyword->symbol
   [k]
-  (some-> k name symbol))
+  (when k
+    (-> k name symbol)))
 
-(defn- get-variable-val
-  [env sym]
-  (let [k (keyword sym)
-        [_ v :as entry] (find env k)]
-    (when-not (some? entry)
-      (throw (ex-info (format "Unbound variable %s read during interpretation." k)
+(defn- lookup-variable
+  [env variable-symbol]
+  (let [variable-key (keyword variable-symbol)]
+    (when-not (contains? env variable-key)
+      (throw (ex-info (format "Unbound variable %s read during interpretation." variable-key)
                       {:type ::unbound-read
-                       :var k
+                       :variable variable-key
                        :env env})))
-    v))
+    (get env variable-key)))
 
-(defn- eval-arg
+(defn- evaluate-constraint-arg
   [fact env form]
   (cond
     (= 'this form) fact
     (#{'f1 'f2} form) (get fact (keyword form))
-    (expr/is-variable? form) (get-variable-val env form)
-    (and (seq? form)
-         (= 2 (count form))
-         (keyword? (first form)))
-    (let [[k v] form
-          v' (eval-arg fact env v)]
-      (get v' k))
+    (expr/is-variable? form) (lookup-variable env form)
+    (and (seq? form) (= 2 (count form)) (keyword? (first form)))
+    (get (evaluate-constraint-arg fact env (second form)) (first form))
     :else form))
 
-(defn- eval-pred
+(defn- evaluate-predicate
   [fact env constraint]
   (let [[op a b] constraint]
     (case op
-      =       (= (eval-arg fact env a) (eval-arg fact env b))
-      not=    (not= (eval-arg fact env a) (eval-arg fact env b))
-      <       (< (eval-arg fact env a) (eval-arg fact env b))
-      >       (> (eval-arg fact env a) (eval-arg fact env b))
-      <=      (<= (eval-arg fact env a) (eval-arg fact env b))
-      >=      (>= (eval-arg fact env a) (eval-arg fact env b))
-      nil?    (nil? (eval-arg fact env a))
-      some?   (some? (eval-arg fact env a))
-      number? (number? (eval-arg fact env a))
-      and     (every? #(eval-pred fact env %) (rest constraint))
-      or      (boolean (some #(eval-pred fact env %) (rest constraint)))
-      not     (not (eval-pred fact env a))
+      =       (= (evaluate-constraint-arg fact env a) (evaluate-constraint-arg fact env b))
+      not=    (not= (evaluate-constraint-arg fact env a) (evaluate-constraint-arg fact env b))
+      <       (< (evaluate-constraint-arg fact env a) (evaluate-constraint-arg fact env b))
+      >       (> (evaluate-constraint-arg fact env a) (evaluate-constraint-arg fact env b))
+      <=      (<= (evaluate-constraint-arg fact env a) (evaluate-constraint-arg fact env b))
+      >=      (>= (evaluate-constraint-arg fact env a) (evaluate-constraint-arg fact env b))
+      nil?    (nil? (evaluate-constraint-arg fact env a))
+      some?   (some? (evaluate-constraint-arg fact env a))
+      number? (number? (evaluate-constraint-arg fact env a))
+      and     (every? #(evaluate-predicate fact env %) (rest constraint))
+      or      (boolean (some #(evaluate-predicate fact env %) (rest constraint)))
+      not     (not (evaluate-predicate fact env a))
       (throw (ex-info (format "Unsupported micro-domain operator: %s" op)
                       {:type ::unsupported-op
                        :op op
@@ -71,107 +72,77 @@
   [form]
   (collect-variables identity form))
 
-(defn- split-constraints
-  "Splits a fact condition's constraints into alpha vs. join-filter constraints
-  and equality-bound vs. free variable symbols using `expr/classify-constraint`."
-  [constraints]
-  (reduce (fn [{:keys [eq-vars free-vars alpha-cs join-filter-cs]} constraint]
-            (let [{:keys [kind variables value-forms]} (expr/classify-constraint constraint eq-vars)]
-              (case kind
-                :empty
-                {:eq-vars eq-vars
-                 :free-vars free-vars
-                 :alpha-cs (conj alpha-cs constraint)
-                 :join-filter-cs join-filter-cs}
-
-                :unification
-                (let [new-eq (into eq-vars (remove free-vars) variables)
-                      nested-free (into #{}
-                                        (comp (remove symbol?)
-                                              (mapcat collect-variable-symbols)
-                                              (remove new-eq))
-                                        value-forms)]
-                  {:eq-vars new-eq
-                   :free-vars (set/union free-vars nested-free)
-                   :alpha-cs (if (seq nested-free) alpha-cs (conj alpha-cs constraint))
-                   :join-filter-cs (if (seq nested-free)
-                                     (conj join-filter-cs constraint)
-                                     join-filter-cs)})
-
-                :check
-                (let [new-free (set/difference (collect-variable-symbols constraint) eq-vars)]
-                  {:eq-vars eq-vars
-                   :free-vars (set/union free-vars new-free)
-                   :alpha-cs (if (seq new-free) alpha-cs (conj alpha-cs constraint))
-                   :join-filter-cs (if (seq new-free)
-                                     (conj join-filter-cs constraint)
-                                     join-filter-cs)}))))
-          {:eq-vars #{}
-           :free-vars #{}
-           :alpha-cs []
-           :join-filter-cs []}
-          constraints))
-
-(defn- extract-condition-elem-keys
+(defn- extract-alpha-binding-keys
   "Returns the keyword bindings produced by a fact condition's alpha node."
   [{:keys [constraints fact-binding]}]
-  (let [{:keys [eq-vars]} (split-constraints constraints)]
-    (cond-> (into #{} (map keyword) eq-vars)
+  (let [[bound-variables _] (classify-variables constraints)]
+    (cond-> (into #{} (map keyword) bound-variables)
       fact-binding (conj fact-binding))))
 
-(defn- eval-alpha-constraint
+(defn- partition-fact-constraints
+  "Partitions `constraints` into `:alpha-constraints` and
+  `:join-filter-constraints` using `com/non-equality-unifications`."
+  [constraints]
+  (let [join-filter-set (non-equality-unifications constraints)]
+    {:alpha-constraints (into [] (remove join-filter-set) constraints)
+     :join-filter-constraints (filterv join-filter-set constraints)}))
+
+(defn- evaluate-alpha-constraint
   [fact bindings constraint]
-  (let [bound-syms (into #{} (map keyword->symbol) (keys bindings))
-        {:keys [kind variables value-forms]} (expr/classify-constraint constraint bound-syms)]
+  (let [bound-symbols (into #{} (map keyword->symbol) (keys bindings))
+        {:keys [kind variables value-forms]} (classify-constraint constraint bound-symbols)]
     (case kind
       :empty
       bindings
 
       :unification
-      (let [evaluated (mapv #(eval-arg fact bindings %) value-forms)
-            first-val (first evaluated)]
-        (when (every? #(= first-val %) (rest evaluated))
-          (reduce (fn [b v] (assoc b (keyword v) first-val))
+      (let [evaluated-values (mapv #(evaluate-constraint-arg fact bindings %) value-forms)
+            first-value (first evaluated-values)]
+        (when (every? #(= first-value %) (rest evaluated-values))
+          (reduce (fn [acc-bindings variable]
+                    (assoc acc-bindings (keyword variable) first-value))
                   bindings
                   variables)))
 
       :check
-      (when (eval-pred fact bindings constraint)
+      (when (evaluate-predicate fact bindings constraint)
         bindings))))
 
-(defn- eval-alpha
-  "Matches facts of `(:type cond-map)` in `wm`, returning `[fact elem-bindings]`
-  pairs."
-  [{:keys [type constraints fact-binding]} wm]
-  (let [{:keys [alpha-cs]} (split-constraints constraints)
-        init-bindings (fn [fact]
-                        (if fact-binding
-                          {fact-binding fact}
-                          {}))]
+(defn- match-alpha-facts
+  "Matches facts of `(:type condition)` in `working-memory`, returning
+  `[fact element-bindings]` pairs."
+  [{:keys [type fact-binding]} alpha-constraints working-memory]
+  (let [initial-bindings (fn [fact]
+                           (if fact-binding
+                             {fact-binding fact}
+                             {}))]
     (into []
           (keep (fn [fact]
                   (when (= type (:type fact))
-                    (when-let [bindings (reduce (fn [b c]
-                                                  (if-let [b' (eval-alpha-constraint fact b c)]
-                                                    b'
+                    (when-let [bindings (reduce (fn [acc-bindings constraint]
+                                                  (if-let [next-bindings (evaluate-alpha-constraint
+                                                                          fact
+                                                                          acc-bindings
+                                                                          constraint)]
+                                                    next-bindings
                                                     (reduced nil)))
-                                                (init-bindings fact)
-                                                alpha-cs)]
+                                                (initial-bindings fact)
+                                                alpha-constraints)]
                       [fact bindings]))))
-          wm)))
+          working-memory)))
 
-(defn- join-filter-passes?
-  [{:keys [fact token elem-bindings join-filter-cs]}]
-  (if (empty? join-filter-cs)
+(defn- join-filter-matches?
+  [{:keys [fact token element-bindings join-filter-constraints]}]
+  (if (empty? join-filter-constraints)
     true
-    (let [env (merge token elem-bindings)]
-      (every? #(eval-pred fact env %) join-filter-cs))))
+    (let [env (merge token element-bindings)]
+      (every? #(evaluate-predicate fact env %) join-filter-constraints))))
 
-(defn- classify-raw-leaf-kind
+(defn- classify-leaf-kind
   [condition]
-  (let [ctype (schema/condition-type condition)]
-    (case ctype
-      (:fact :accumulator :test :exists) ctype
+  (let [condition-type (schema/condition-type condition)]
+    (case condition-type
+      (:fact :accumulator :test :exists) condition-type
       :not (case (schema/condition-type (second condition))
              :fact :not-fact
              :test :not-test
@@ -182,163 +153,177 @@
 
 (defn- assert-ancestor-bindings!
   [tokens ancestor-bindings leaf]
-  (doseq [t tokens]
-    (when-not (every? #(contains? t %) ancestor-bindings)
+  (doseq [token tokens]
+    (when-not (every? #(contains? token %) ancestor-bindings)
       (throw (ex-info "Token missing expected ancestor-bindings key."
                       {:type ::missing-ancestor-binding
                        :expected ancestor-bindings
-                       :token t
+                       :token token
                        :leaf leaf})))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Core relational token evaluator
 ;;; ---------------------------------------------------------------------------
 
-(defn- eval-fact-leaf
-  [{:keys [cond-map tokens ancestor-bindings wm]}]
-  (let [elems (eval-alpha cond-map wm)
-        {:keys [join-filter-cs]} (split-constraints (:constraints cond-map))
-        elem-keys (extract-condition-elem-keys cond-map)
-        join-keys (set/intersection elem-keys ancestor-bindings)
-        by-key (group-by #(select-keys (second %) join-keys) elems)]
+(defn- evaluate-fact-leaf
+  [{:keys [condition tokens ancestor-bindings working-memory]}]
+  (let [{:keys [alpha-constraints join-filter-constraints]}
+        (partition-fact-constraints (:constraints condition))
+        matched-elements (match-alpha-facts condition alpha-constraints working-memory)
+        element-keys (extract-alpha-binding-keys condition)
+        join-keys (set/intersection element-keys ancestor-bindings)
+        elements-by-join-key (group-by #(select-keys (second %) join-keys) matched-elements)]
     [(into []
-           (for [t tokens
-                 [fact eb] (get by-key (select-keys t join-keys))
-                 :when (join-filter-passes? {:fact fact
-                                             :token t
-                                             :elem-bindings eb
-                                             :join-filter-cs join-filter-cs})]
-             (merge t eb)))
-     (set/union ancestor-bindings elem-keys)]))
+           (for [token tokens
+                 [fact element-bindings] (get elements-by-join-key (select-keys token join-keys))
+                 :when (join-filter-matches? {:fact fact
+                                              :token token
+                                              :element-bindings element-bindings
+                                              :join-filter-constraints join-filter-constraints})]
+             (merge token element-bindings)))
+     (set/union ancestor-bindings element-keys)]))
 
-(defn- eval-not-fact-leaf
-  [{:keys [cond-map tokens ancestor-bindings wm]}]
-  (let [elems (eval-alpha cond-map wm)
-        {:keys [join-filter-cs]} (split-constraints (:constraints cond-map))
-        elem-keys (extract-condition-elem-keys cond-map)
-        join-keys (set/intersection elem-keys ancestor-bindings)
-        by-key (group-by #(select-keys (second %) join-keys) elems)]
-    [(filterv (fn [t]
-                (not-any? (fn [[fact eb]]
-                            (join-filter-passes? {:fact fact
-                                                  :token t
-                                                  :elem-bindings eb
-                                                  :join-filter-cs join-filter-cs}))
-                          (get by-key (select-keys t join-keys))))
+(defn- evaluate-negated-fact-leaf
+  [{:keys [condition tokens ancestor-bindings working-memory]}]
+  (let [{:keys [alpha-constraints join-filter-constraints]}
+        (partition-fact-constraints (:constraints condition))
+        matched-elements (match-alpha-facts condition alpha-constraints working-memory)
+        element-keys (extract-alpha-binding-keys condition)
+        join-keys (set/intersection element-keys ancestor-bindings)
+        elements-by-join-key (group-by #(select-keys (second %) join-keys) matched-elements)]
+    [(filterv (fn [token]
+                (not-any? (fn [[fact element-bindings]]
+                            (join-filter-matches?
+                             {:fact fact
+                              :token token
+                              :element-bindings element-bindings
+                              :join-filter-constraints join-filter-constraints}))
+                          (get elements-by-join-key (select-keys token join-keys))))
               tokens)
      ancestor-bindings]))
 
-(defn- reduce-accumulator-facts
-  [exists? acc-form facts]
+(defn- reduce-accumulator-group
+  [exists? accumulator-form facts]
   (cond
     exists?
     true
 
-    (= acc-form `(acc/count))
+    (= accumulator-form `(acc/count))
     (count facts)
 
-    (= acc-form `(acc/max :f1))
-    (let [vs (keep :f1 facts)]
-      (when (seq vs)
-        (apply max vs)))
+    (= accumulator-form `(acc/max :f1))
+    (let [values (keep :f1 facts)]
+      (when (seq values)
+        (apply max values)))
 
     :else
     (throw (ex-info (format "Unsupported micro-domain accumulator: %s"
-                            (pr-str acc-form))
+                            (pr-str accumulator-form))
                     {:type ::unsupported-accumulator
-                     :accumulator acc-form}))))
+                     :accumulator accumulator-form}))))
 
-(defn- emit-accumulator-result
-  [{:keys [token group-eb res-key value]}]
-  (let [merged (merge token group-eb)]
+(defn- emit-accumulator-token
+  [{:keys [token group-bindings result-binding-key result-value]}]
+  (let [merged (merge token group-bindings)]
     (cond
-      (nil? res-key) [merged]
-      (contains? merged res-key) (when (= (get merged res-key) value) [merged])
-      :else [(assoc merged res-key value)])))
+      (nil? result-binding-key) [merged]
+      (contains? merged result-binding-key)
+      (when (= (get merged result-binding-key) result-value)
+        [merged])
+      :else [(assoc merged result-binding-key result-value)])))
 
-(defn- eval-acc-or-exists-leaf
-  [{:keys [leaf-kind raw-cond tokens ancestor-bindings wm]}]
+(defn- evaluate-accumulator-or-exists-leaf
+  [{:keys [leaf-kind condition tokens ancestor-bindings working-memory]}]
   (let [exists? (= :exists leaf-kind)
-        cond-map (if exists? (second raw-cond) (:from raw-cond))
-        acc-form (when-not exists? (:accumulator raw-cond))
-        res-key (when-not exists? (:result-binding raw-cond))
-        init-val (when (= acc-form `(acc/count)) 0)
-        elems (eval-alpha cond-map wm)
-        {:keys [join-filter-cs]} (split-constraints (:constraints cond-map))
-        from-keys (extract-condition-elem-keys cond-map)
+        from-condition (if exists? (second condition) (:from condition))
+        accumulator-form (when-not exists? (:accumulator condition))
+        result-binding-key (when-not exists? (:result-binding condition))
+        initial-value (when (= accumulator-form `(acc/count)) 0)
+        {:keys [alpha-constraints join-filter-constraints]}
+        (partition-fact-constraints (:constraints from-condition))
+        matched-elements (match-alpha-facts from-condition alpha-constraints working-memory)
+        from-keys (extract-alpha-binding-keys from-condition)
         join-keys (set/intersection from-keys ancestor-bindings)
-        new-keys (set/difference from-keys ancestor-bindings)
-        by-key (group-by #(select-keys (second %) join-keys) elems)]
+        group-keys (set/difference from-keys ancestor-bindings)
+        elements-by-join-key (group-by #(select-keys (second %) join-keys) matched-elements)]
     [(into []
-           (for [t tokens
-                 :let [matching (filter (fn [[fact eb]]
-                                          (join-filter-passes? {:fact fact
-                                                                :token t
-                                                                :elem-bindings eb
-                                                                :join-filter-cs join-filter-cs}))
-                                        (get by-key (select-keys t join-keys)))]
-                 out (if (seq matching)
-                       (for [[g-eb g-elems] (group-by #(select-keys (second %) new-keys) matching)
-                             :let [v (reduce-accumulator-facts exists? acc-form (map first g-elems))]
-                             :when (some? v)
-                             r (emit-accumulator-result {:token t
-                                                         :group-eb g-eb
-                                                         :res-key res-key
-                                                         :value v})]
-                         r)
-                       (when (and (some? init-val) (empty? new-keys))
-                         (emit-accumulator-result {:token t
-                                                   :group-eb {}
-                                                   :res-key res-key
-                                                   :value init-val})))]
-             out))
+           (for [token tokens
+                 :let [matching (filter (fn [[fact element-bindings]]
+                                          (join-filter-matches?
+                                           {:fact fact
+                                            :token token
+                                            :element-bindings element-bindings
+                                            :join-filter-constraints join-filter-constraints}))
+                                        (get elements-by-join-key (select-keys token join-keys)))]
+                 output-token (if (seq matching)
+                                (for [[group-bindings group-elements]
+                                      (group-by #(select-keys (second %) group-keys) matching)
+                                      :let [reduced-value (reduce-accumulator-group
+                                                           exists?
+                                                           accumulator-form
+                                                           (map first group-elements))]
+                                      :when (some? reduced-value)
+                                      emitted (emit-accumulator-token
+                                               {:token token
+                                                :group-bindings group-bindings
+                                                :result-binding-key result-binding-key
+                                                :result-value reduced-value})]
+                                  emitted)
+                                (when (and (some? initial-value) (empty? group-keys))
+                                  (emit-accumulator-token
+                                   {:token token
+                                    :group-bindings {}
+                                    :result-binding-key result-binding-key
+                                    :result-value initial-value})))]
+             output-token))
      (cond-> (set/union ancestor-bindings from-keys)
-       res-key (conj res-key))]))
+       result-binding-key (conj result-binding-key))]))
 
-(defn- eval-leaf-with-compound-fn
-  [{:keys [leaf tokens ancestor-bindings wm eval-compound-fn]}]
+(defn- evaluate-leaf
+  [{:keys [leaf tokens ancestor-bindings working-memory evaluate-compound-fn]}]
   (assert-ancestor-bindings! tokens ancestor-bindings leaf)
   (let [analyzed? (and (map? leaf) (contains? leaf :leaf-kind))
-        raw-cond (if analyzed? (:condition leaf) leaf)
-        leaf-kind (if analyzed? (:leaf-kind leaf) (classify-raw-leaf-kind raw-cond))]
+        raw-condition (if analyzed? (:condition leaf) leaf)
+        leaf-kind (if analyzed? (:leaf-kind leaf) (classify-leaf-kind raw-condition))]
     (case leaf-kind
       :test
-      [(filterv (fn [t]
-                  (every? #(eval-pred nil t %) (:constraints raw-cond)))
+      [(filterv (fn [token]
+                  (every? #(evaluate-predicate nil token %) (:constraints raw-condition)))
                 tokens)
        ancestor-bindings]
 
       :not-test
-      [(filterv (fn [t]
-                  (not (every? #(eval-pred nil t %) (:constraints (second raw-cond)))))
+      [(filterv (fn [token]
+                  (not (every? #(evaluate-predicate nil token %)
+                               (:constraints (second raw-condition)))))
                 tokens)
        ancestor-bindings]
 
       :fact
-      (eval-fact-leaf {:cond-map raw-cond
-                       :tokens tokens
-                       :ancestor-bindings ancestor-bindings
-                       :wm wm})
-
-      :not-fact
-      (eval-not-fact-leaf {:cond-map (second raw-cond)
+      (evaluate-fact-leaf {:condition raw-condition
                            :tokens tokens
                            :ancestor-bindings ancestor-bindings
-                           :wm wm})
+                           :working-memory working-memory})
+
+      :not-fact
+      (evaluate-negated-fact-leaf {:condition (second raw-condition)
+                                   :tokens tokens
+                                   :ancestor-bindings ancestor-bindings
+                                   :working-memory working-memory})
 
       (:accumulator :exists)
-      (eval-acc-or-exists-leaf {:leaf-kind leaf-kind
-                                :raw-cond raw-cond
-                                :tokens tokens
-                                :ancestor-bindings ancestor-bindings
-                                :wm wm})
+      (evaluate-accumulator-or-exists-leaf {:leaf-kind leaf-kind
+                                            :condition raw-condition
+                                            :tokens tokens
+                                            :ancestor-bindings ancestor-bindings
+                                            :working-memory working-memory})
 
       :not-compound
-      [(filterv (fn [t]
-                  (empty? (eval-compound-fn {:leaf leaf
-                                             :token t
-                                             :ancestor-bindings ancestor-bindings
-                                             :wm wm})))
+      [(filterv (fn [token]
+                  (empty? (evaluate-compound-fn {:leaf leaf
+                                                 :token token
+                                                 :ancestor-bindings ancestor-bindings
+                                                 :working-memory working-memory})))
                 tokens)
        ancestor-bindings])))
 
@@ -346,30 +331,30 @@
 ;;; Analyzed-plan interpreter (consumes `clara.rules.compiler.analysis/analyze-lhs`)
 ;;; ---------------------------------------------------------------------------
 
-(declare eval-analyzed-units)
+(declare evaluate-analyzed-units)
 
-(defn- eval-analyzed-clause
-  [{:keys [leaves tokens ancestor-bindings wm]}]
-  (reduce (fn [[ts ab] leaf]
-            (eval-leaf-with-compound-fn
+(defn- evaluate-analyzed-clause
+  [{:keys [leaves tokens ancestor-bindings working-memory]}]
+  (reduce (fn [[current-tokens current-bindings] leaf]
+            (evaluate-leaf
              {:leaf leaf
-              :tokens ts
-              :ancestor-bindings ab
-              :wm wm
-              :eval-compound-fn
-              (fn [{:keys [leaf token ancestor-bindings wm]}]
+              :tokens current-tokens
+              :ancestor-bindings current-bindings
+              :working-memory working-memory
+              :evaluate-compound-fn
+              (fn [{:keys [leaf token ancestor-bindings working-memory]}]
                 (when-not (contains? leaf :inner-units)
                   (throw (ex-info "Analyzed :not-compound leaf missing :inner-units."
                                   {:type ::missing-inner-units
                                    :leaf leaf})))
-                (first (eval-analyzed-units {:units (:inner-units leaf)
-                                             :tokens [token]
-                                             :ancestor-bindings ancestor-bindings
-                                             :wm wm})))}))
+                (first (evaluate-analyzed-units {:units (:inner-units leaf)
+                                                 :tokens [token]
+                                                 :ancestor-bindings ancestor-bindings
+                                                 :working-memory working-memory})))}))
           [tokens ancestor-bindings]
           leaves))
 
-(defn- assert-matching-bindings!
+(defn- assert-expected-bindings!
   [label expected actual unit]
   (when (and (some? expected) (not= expected actual))
     (throw (ex-info (format "%s disagrees with interpreter." label)
@@ -378,200 +363,175 @@
                      :actual actual
                      :unit unit}))))
 
-(defn- eval-analyzed-units
-  [{:keys [units tokens ancestor-bindings wm]}]
-  (reduce (fn [[ts ab] unit]
-            (assert-matching-bindings! "Unit :ancestor-bindings-before"
+(defn- evaluate-analyzed-units
+  [{:keys [units tokens ancestor-bindings working-memory]}]
+  (reduce (fn [[current-tokens current-bindings] unit]
+            (assert-expected-bindings! "Unit :ancestor-bindings-before"
                                        (:ancestor-bindings-before unit)
-                                       ab
+                                       current-bindings
                                        unit)
             (let [clauses (:clauses unit)
                   clause-results (mapv (fn [clause]
                                          (let [leaves (if (map? clause) (:leaves clause) clause)]
-                                           (eval-analyzed-clause {:leaves leaves
-                                                                  :tokens ts
-                                                                  :ancestor-bindings ab
-                                                                  :wm wm})))
+                                           (evaluate-analyzed-clause
+                                            {:leaves leaves
+                                             :tokens current-tokens
+                                             :ancestor-bindings current-bindings
+                                             :working-memory working-memory})))
                                        clauses)
                   out-tokens (into [] (mapcat first) clause-results)
-                  out-ab (if (= 1 (count clause-results))
-                           (second (first clause-results))
-                           (apply set/intersection (map second clause-results)))]
-              (assert-matching-bindings! "Unit :ancestor-bindings-after"
+                  out-bindings (if (= 1 (count clause-results))
+                                 (second (first clause-results))
+                                 (apply set/intersection (map second clause-results)))]
+              (assert-expected-bindings! "Unit :ancestor-bindings-after"
                                          (:ancestor-bindings-after unit)
-                                         out-ab
+                                         out-bindings
                                          unit)
-              [out-tokens out-ab]))
+              [out-tokens out-bindings]))
           [tokens ancestor-bindings]
           units))
 
-(defn eval-analyzed-lhs
+(defn evaluate-analyzed-lhs
   "Evaluates an analyzed LHS plan from `clara.rules.compiler.analysis/analyze-lhs`
-  over working memory `wm`."
-  [{:keys [units ancestor-bindings]} wm]
-  (let [[out-tokens out-ab] (eval-analyzed-units {:units units
-                                                  :tokens [{}]
-                                                  :ancestor-bindings #{}
-                                                  :wm wm})]
-    (assert-matching-bindings! "Top-level :ancestor-bindings"
+  over `working-memory`."
+  [{:keys [units ancestor-bindings]} working-memory]
+  (let [[out-tokens out-bindings] (evaluate-analyzed-units {:units units
+                                                            :tokens [{}]
+                                                            :ancestor-bindings #{}
+                                                            :working-memory working-memory})]
+    (assert-expected-bindings! "Top-level :ancestor-bindings"
                                ancestor-bindings
-                               out-ab
+                               out-bindings
                                nil)
     {:tokens out-tokens
-     :ancestor-bindings out-ab}))
+     :ancestor-bindings out-bindings}))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Independent expanded-path reference evaluator
 ;;; ---------------------------------------------------------------------------
 
-(defn expand-cond
+(defn expand-condition-paths
   "Expands a condition into flat conjunctive leaf vectors by Cartesian product
   for `:and` and concatenation for `:or`, keeping compound negations opaque."
-  [c]
-  (cond
-    (map? c)
-    [[c]]
-
-    (and (sequential? c) (= :and (first c)))
-    (let [children (rest c)]
+  [condition]
+  (case (schema/condition-type condition)
+    :and
+    (let [children (rest condition)]
       (when (empty? children)
         (throw (ex-info "Empty :and condition."
                         {:type ::invalid-condition
-                         :condition c})))
+                         :condition condition})))
       (reduce (fn [acc child]
-                (let [child-paths (expand-cond child)]
-                  (into [] (for [a acc, b child-paths] (into a b)))))
+                (let [child-paths (expand-condition-paths child)]
+                  (into [] (for [left acc, right child-paths] (into left right)))))
               [[]]
               children))
 
-    (and (sequential? c) (= :or (first c)))
-    (let [children (rest c)]
+    :or
+    (let [children (rest condition)]
       (when (empty? children)
         (throw (ex-info "Empty :or condition."
                         {:type ::invalid-condition
-                         :condition c})))
-      (into [] (mapcat expand-cond) children))
+                         :condition condition})))
+      (into [] (mapcat expand-condition-paths) children))
 
-    :else
-    [[c]]))
+    [[condition]]))
 
-(defn expand-paths
+(defn expand-lhs-paths
   "Expands an LHS vector into all flat conjunctive sub-rule paths."
   [lhs]
   (if (empty? lhs)
     [[]]
-    (expand-cond (into [:and] lhs))))
+    (expand-condition-paths (into [:and] lhs))))
 
-(declare classify-path-leaf)
+(declare summarize-conjunctive-leaf)
 
 (defn- summarize-compound-negation-paths
-  [inner-cond]
-  (let [inner-paths (expand-cond inner-cond)
+  [inner-condition]
+  (let [inner-paths (expand-condition-paths inner-condition)
         path-summaries (mapv (fn [path]
-                               (let [ls (mapv classify-path-leaf path)
-                                     pb (into #{} (mapcat :bound) ls)
-                                     pu (-> #{}
-                                            (into (mapcat :unbound) ls)
-                                            (set/difference pb))
-                                     pnl (-> #{}
-                                             (into (mapcat :neg-locals) ls)
-                                             (set/difference pb))]
-                                 {:bound pb
-                                  :unbound pu
-                                  :neg-locals pnl}))
+                               (let [leaves (mapv summarize-conjunctive-leaf path)
+                                     path-bound (into #{} (mapcat :bound) leaves)
+                                     path-unbound (-> #{}
+                                                      (into (mapcat :unbound) leaves)
+                                                      (set/difference path-bound))
+                                     path-neg-locals (-> #{}
+                                                         (into (mapcat :negation-locals) leaves)
+                                                         (set/difference path-bound))]
+                                 {:bound path-bound
+                                  :unbound path-unbound
+                                  :negation-locals path-neg-locals}))
                              inner-paths)]
     {:unbound (into #{} (mapcat :unbound) path-summaries)
-     :neg-locals (into (into #{} (mapcat :bound) path-summaries)
-                       (mapcat :neg-locals)
-                       path-summaries)}))
+     :negation-locals (into (into #{} (mapcat :bound) path-summaries)
+                            (mapcat :negation-locals)
+                            path-summaries)}))
 
-(defn- classify-path-leaf
+(defn- summarize-fact-variables
+  [{:keys [constraints fact-binding]}]
+  (let [[bound-variables free-variables] (classify-variables constraints)
+        fact-binding-symbol (keyword->symbol fact-binding)]
+    {:bound (cond-> bound-variables fact-binding-symbol (conj fact-binding-symbol))
+     :unbound free-variables}))
+
+(defn- summarize-conjunctive-leaf
   [leaf]
-  (case (classify-raw-leaf-kind leaf)
-    :fact
-    (let [{:keys [eq-vars free-vars]} (split-constraints (:constraints leaf))
-          fb (keyword->symbol (:fact-binding leaf))]
-      {:condition leaf
-       :leaf-kind :fact
-       :bound (cond-> eq-vars fb (conj fb))
-       :unbound free-vars
-       :neg-locals #{}
-       :is-accumulator false})
+  (let [leaf-kind (classify-leaf-kind leaf)
+        base {:condition leaf
+              :leaf-kind leaf-kind
+              :bound #{}
+              :unbound #{}
+              :negation-locals #{}
+              :is-accumulator (= :accumulator leaf-kind)}]
+    (case leaf-kind
+      :fact
+      (merge base (summarize-fact-variables leaf))
 
-    :test
-    {:condition leaf
-     :leaf-kind :test
-     :bound #{}
-     :unbound (collect-variable-symbols (:constraints leaf))
-     :neg-locals #{}
-     :is-accumulator false}
+      :test
+      (assoc base :unbound (collect-variable-symbols (:constraints leaf)))
 
-    :accumulator
-    (let [{:keys [eq-vars free-vars]} (split-constraints (get-in leaf [:from :constraints]))
-          fb (keyword->symbol (get-in leaf [:from :fact-binding]))
-          rb (keyword->symbol (:result-binding leaf))]
-      {:condition leaf
-       :leaf-kind :accumulator
-       :bound (cond-> eq-vars fb (conj fb) rb (conj rb))
-       :unbound free-vars
-       :neg-locals #{}
-       :is-accumulator true})
+      :accumulator
+      (let [{:keys [bound unbound]} (summarize-fact-variables (:from leaf))
+            result-binding-symbol (keyword->symbol (:result-binding leaf))]
+        (assoc base
+               :bound (cond-> bound result-binding-symbol (conj result-binding-symbol))
+               :unbound unbound))
 
-    :exists
-    (let [inner (second leaf)
-          {:keys [eq-vars free-vars]} (split-constraints (:constraints inner))]
-      {:condition leaf
-       :leaf-kind :exists
-       :bound eq-vars
-       :unbound free-vars
-       :neg-locals #{}
-       :is-accumulator false})
+      :exists
+      (let [[bound-variables free-variables] (classify-variables (:constraints (second leaf)))]
+        (assoc base
+               :bound bound-variables
+               :unbound free-variables))
 
-    :not-fact
-    (let [inner (second leaf)
-          {:keys [eq-vars free-vars]} (split-constraints (:constraints inner))
-          fb (keyword->symbol (:fact-binding inner))]
-      {:condition leaf
-       :leaf-kind :not-fact
-       :bound #{}
-       :unbound free-vars
-       :neg-locals (cond-> eq-vars fb (conj fb))
-       :is-accumulator false})
+      :not-fact
+      (let [{:keys [bound unbound]} (summarize-fact-variables (second leaf))]
+        (assoc base
+               :unbound unbound
+               :negation-locals bound))
 
-    :not-test
-    {:condition leaf
-     :leaf-kind :not-test
-     :bound #{}
-     :unbound (collect-variable-symbols (:constraints (second leaf)))
-     :neg-locals #{}
-     :is-accumulator false}
+      :not-test
+      (assoc base :unbound (collect-variable-symbols (:constraints (second leaf))))
 
-    :not-compound
-    (let [{:keys [unbound neg-locals]} (summarize-compound-negation-paths (second leaf))]
-      {:condition leaf
-       :leaf-kind :not-compound
-       :bound #{}
-       :unbound unbound
-       :neg-locals neg-locals
-       :is-accumulator false})))
+      :not-compound
+      (merge base (summarize-compound-negation-paths (second leaf))))))
 
-(defn sort-single-path
+(defn sort-conjunctive-path
   "Sorts a flat conjunctive path of leaves: needs bound, negation locals wait
   for remaining binders, accumulators deferred, ties keep written order."
-  [seed-syms leaves]
-  (let [classified (mapv classify-path-leaf leaves)]
+  [seed-symbols leaves]
+  (let [summarized (mapv summarize-conjunctive-leaf leaves)]
     (loop [sorted []
-           bound (set seed-syms)
-           remaining classified]
+           bound (set seed-symbols)
+           remaining summarized]
       (if (empty? remaining)
         (mapv :condition sorted)
-        (let [rem-bound (into #{} (mapcat :bound) remaining)
-              satisfied? (fn [{:keys [unbound neg-locals]}]
+        (let [remaining-bound (into #{} (mapcat :bound) remaining)
+              satisfied? (fn [{:keys [unbound negation-locals]}]
                            (and (set/subset? unbound bound)
-                                (empty? (set/intersection neg-locals rem-bound))))
-              sat-non-acc (filterv #(and (not (:is-accumulator %)) (satisfied? %)) remaining)
-              chosen (if (seq sat-non-acc)
-                       sat-non-acc
+                                (empty? (set/intersection negation-locals remaining-bound))))
+              satisfied-non-acc (filterv #(and (not (:is-accumulator %)) (satisfied? %)) remaining)
+              chosen (if (seq satisfied-non-acc)
+                       satisfied-non-acc
                        (filterv satisfied? remaining))]
           (when (empty? chosen)
             (throw (ex-info "Single-path conjunctive sort stalled."
@@ -583,92 +543,93 @@
                 next-bound (into bound (mapcat :bound) chosen)]
             (recur (into sorted chosen) next-bound next-remaining)))))))
 
-(declare eval-expanded-paths-seeded)
+(declare evaluate-expanded-paths-from-tokens)
 
-(defn- eval-single-path
-  [{:keys [raw-leaves tokens ancestor-bindings wm]}]
-  (let [seed-syms (into #{} (map keyword->symbol) ancestor-bindings)
-        sorted-leaves (sort-single-path seed-syms raw-leaves)]
-    (reduce (fn [[ts ab] raw-leaf]
-              (eval-leaf-with-compound-fn
+(defn- evaluate-conjunctive-path
+  [{:keys [leaves tokens ancestor-bindings working-memory]}]
+  (let [seed-symbols (into #{} (map keyword->symbol) ancestor-bindings)
+        sorted-leaves (sort-conjunctive-path seed-symbols leaves)]
+    (reduce (fn [[current-tokens current-bindings] raw-leaf]
+              (evaluate-leaf
                {:leaf raw-leaf
-                :tokens ts
-                :ancestor-bindings ab
-                :wm wm
-                :eval-compound-fn
-                (fn [{:keys [leaf token ancestor-bindings wm]}]
-                  (eval-expanded-paths-seeded {:lhs [(second leaf)]
-                                               :tokens [token]
-                                               :ancestor-bindings ancestor-bindings
-                                               :wm wm}))}))
+                :tokens current-tokens
+                :ancestor-bindings current-bindings
+                :working-memory working-memory
+                :evaluate-compound-fn
+                (fn [{:keys [leaf token ancestor-bindings working-memory]}]
+                  (evaluate-expanded-paths-from-tokens
+                   {:lhs [(second leaf)]
+                    :tokens [token]
+                    :ancestor-bindings ancestor-bindings
+                    :working-memory working-memory}))}))
             [tokens ancestor-bindings]
             sorted-leaves)))
 
-(defn- eval-expanded-paths-seeded
-  [{:keys [lhs tokens ancestor-bindings wm]}]
+(defn- evaluate-expanded-paths-from-tokens
+  [{:keys [lhs tokens ancestor-bindings working-memory]}]
   (into []
         (mapcat (fn [path]
-                  (first (eval-single-path {:raw-leaves path
-                                            :tokens tokens
-                                            :ancestor-bindings ancestor-bindings
-                                            :wm wm}))))
-        (expand-paths lhs)))
+                  (first (evaluate-conjunctive-path {:leaves path
+                                                     :tokens tokens
+                                                     :ancestor-bindings ancestor-bindings
+                                                     :working-memory working-memory}))))
+        (expand-lhs-paths lhs)))
 
-(defn eval-expanded-paths
+(defn evaluate-expanded-paths
   "Reference evaluator: expands `lhs` into flat conjunctive paths, sorts and
   evaluates each path independently, and concatenates the output token bags."
-  [lhs wm]
-  (eval-expanded-paths-seeded {:lhs lhs
-                               :tokens [{}]
-                               :ancestor-bindings #{}
-                               :wm wm}))
+  [lhs working-memory]
+  (evaluate-expanded-paths-from-tokens {:lhs lhs
+                                        :tokens [{}]
+                                        :ancestor-bindings #{}
+                                        :working-memory working-memory}))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Multiset comparison & real `r/mk-session` helpers
 ;;; ---------------------------------------------------------------------------
 
-(defn project-rhs
+(defn project-rhs-bindings
   "Projects `tokens` onto `rhs-bindings` (defaulting absent keys to `nil`) and
   returns a `frequencies` multiset."
   [tokens rhs-bindings]
   (frequencies
-   (map (fn [t]
-          (into {} (map (fn [k] [k (get t k)])) rhs-bindings))
+   (map (fn [token]
+          (into {} (map (fn [k] [k (get token k)])) rhs-bindings))
         tokens)))
 
-(defn run-lhs-in-mk-session
-  "Compiles `lhs` as a Clara query with `:fact-type-fn :type`, inserts `wm`,
-  fires rules, and returns query result `frequencies`."
-  ([lhs wm]
-   (run-lhs-in-mk-session lhs #{} wm))
-  ([lhs params wm]
-   (let [q {:name "verification-query"
-            :lhs (vec lhs)
-            :params (set params)}
-         session (-> (r/mk-session [q]
+(defn run-lhs-in-session
+  "Compiles `lhs` as a Clara query with `:fact-type-fn :type`, inserts
+  `working-memory`, fires rules, and returns query result `frequencies`."
+  ([lhs working-memory]
+   (run-lhs-in-session lhs #{} working-memory))
+  ([lhs params working-memory]
+   (let [query {:name "verification-query"
+                :lhs (vec lhs)
+                :params (set params)}
+         session (-> (r/mk-session [query]
                                    :fact-type-fn :type
                                    :cache false
                                    :compiler-cache false)
-                     (r/insert-all wm)
+                     (r/insert-all working-memory)
                      (r/fire-rules))]
      (frequencies (r/query session "verification-query")))))
 
-(defn run-expanded-paths-in-mk-session
+(defn run-expanded-paths-in-session
   "Expands `lhs` into flat conjunctive sub-queries, runs each through
   `r/mk-session`, and returns the projected RHS `frequencies`."
-  [lhs rhs-bindings wm]
-  (let [paths (expand-paths lhs)
+  [lhs rhs-bindings working-memory]
+  (let [paths (expand-lhs-paths lhs)
         all-tokens (into []
                          (mapcat (fn [path]
-                                   (let [q {:name "expanded-path-query"
-                                            :lhs path
-                                            :params #{}}
-                                         s (-> (r/mk-session [q]
-                                                             :fact-type-fn :type
-                                                             :cache false
-                                                             :compiler-cache false)
-                                               (r/insert-all wm)
-                                               (r/fire-rules))]
-                                     (r/query s "expanded-path-query"))))
+                                   (let [query {:name "expanded-path-query"
+                                                :lhs path
+                                                :params #{}}
+                                         session (-> (r/mk-session [query]
+                                                                   :fact-type-fn :type
+                                                                   :cache false
+                                                                   :compiler-cache false)
+                                                     (r/insert-all working-memory)
+                                                     (r/fire-rules))]
+                                     (r/query session "expanded-path-query"))))
                          paths)]
-    (project-rhs all-tokens rhs-bindings)))
+    (project-rhs-bindings all-tokens rhs-bindings)))
