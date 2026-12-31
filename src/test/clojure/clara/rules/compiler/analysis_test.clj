@@ -41,7 +41,7 @@
    (let [plan (ana/analyze-lhs {:name "test-prod"
                                 :lhs lhs
                                 :params (set params)})
-         {:keys [tokens]} (int/evaluate-analyzed-lhs plan facts)]
+         {:keys [tokens]} (int/interpret-analyzed-lhs plan facts)]
      {:plan plan
       :tokens tokens
       :projected (int/project-rhs-bindings tokens (:rhs-bindings plan))})))
@@ -124,7 +124,7 @@
                    (int/query-lhs-in-session {:facts facts})
                    frequencies)
                (-> lhs
-                   (int/evaluate-expanded-paths facts)
+                   (int/interpret-expanded-paths facts)
                    frequencies)))))))
 
 ;;; ---------------------------------------------------------------------------

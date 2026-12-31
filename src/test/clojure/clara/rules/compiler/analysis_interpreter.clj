@@ -444,8 +444,8 @@
           [tokens ancestor-bindings]
           units))
 
-(defn evaluate-analyzed-lhs
-  "Evaluates an analyzed LHS plan from `clara.rules.compiler.analysis/analyze-lhs` over `facts`."
+(defn interpret-analyzed-lhs
+  "Interprets an analyzed LHS plan from `clara.rules.compiler.analysis/analyze-lhs` over `facts`."
   [{:keys [units ancestor-bindings]} facts]
   (let [[out-tokens out-bindings] (evaluate-analyzed-units {:units units
                                                             :tokens [{}]
@@ -598,7 +598,7 @@
                 next-bound (into bound (mapcat :bound) chosen)]
             (recur (into sorted chosen) next-bound next-remaining)))))))
 
-(declare evaluate-expanded-paths-from-tokens)
+(declare interpret-expanded-paths*)
 
 (defn- evaluate-conjunctive-path
   [{:keys [leaves tokens ancestor-bindings facts]}]
@@ -608,7 +608,7 @@
         sorted-leaves (sort-conjunctive-path seed-symbols leaves)
         evaluate-complex-negation-fn
         (fn [{:keys [leaf token ancestor-bindings facts]}]
-          (evaluate-expanded-paths-from-tokens
+          (interpret-expanded-paths*
            {:lhs [(second leaf)]
             :tokens [token]
             :ancestor-bindings ancestor-bindings
@@ -622,7 +622,7 @@
             [tokens ancestor-bindings]
             sorted-leaves)))
 
-(defn- evaluate-expanded-paths-from-tokens
+(defn- interpret-expanded-paths*
   [{:keys [lhs tokens ancestor-bindings facts]}]
   (->> lhs
        expand-lhs-paths
@@ -634,14 +634,14 @@
                           evaluate-conjunctive-path
                           first)))))
 
-(defn evaluate-expanded-paths
-  "Reference evaluator: expands `lhs` into flat conjunctive paths, sorts and evaluates each path
+(defn interpret-expanded-paths
+  "Reference interpreter: expands `lhs` into flat conjunctive paths, sorts and interprets each path
   independently, and concatenates the output token bags."
   [lhs facts]
-  (evaluate-expanded-paths-from-tokens {:lhs lhs
-                                        :tokens [{}]
-                                        :ancestor-bindings #{}
-                                        :facts facts}))
+  (interpret-expanded-paths* {:lhs lhs
+                              :tokens [{}]
+                              :ancestor-bindings #{}
+                              :facts facts}))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Multiset comparison & real `r/mk-session` helpers
@@ -681,8 +681,8 @@
         (r/query "verification-query")
         vec)))
 
-(defn query-expanded-subqueries-in-session
-  "Expands `lhs` into flat conjunctive paths via `expand-lhs-paths`, runs each path as an
+(defn query-expanded-paths-in-session
+  "Expands `lhs` into flat conjunctive paths via `expand-lhs-paths`, queries each path as an
   independent Clara query via `query-lhs-in-session`, and concatenates all resulting query binding
   maps."
   [lhs opts]

@@ -507,10 +507,10 @@
 ;;; Generative property predicates
 ;;; ---------------------------------------------------------------------------
 
-(defn- evaluate-plan-projected
+(defn- interpret-plan-projected
   [plan facts rhs-bindings]
   (-> plan
-      (int/evaluate-analyzed-lhs facts)
+      (int/interpret-analyzed-lhs facts)
       :tokens
       (int/project-rhs-bindings rhs-bindings)))
 
@@ -521,7 +521,7 @@
                    (int/query-lhs-in-session {:facts facts})
                    frequencies)
                (-> lhs
-                   (int/evaluate-expanded-paths facts)
+                   (int/interpret-expanded-paths facts)
                    frequencies)))]
     (every? matches-for-facts? fact-bags)))
 
@@ -535,8 +535,8 @@
       (let [{:keys [ancestor-bindings rhs-bindings] :as plan} (:ok result)
             matches-for-facts?
             (fn [facts]
-              (let [{analyzed-tokens :tokens} (int/evaluate-analyzed-lhs plan facts)
-                    ref-tokens (int/evaluate-expanded-paths lhs facts)
+              (let [{analyzed-tokens :tokens} (int/interpret-analyzed-lhs plan facts)
+                    ref-tokens (int/interpret-expanded-paths lhs facts)
                     proj-analyzed (int/project-rhs-bindings analyzed-tokens rhs-bindings)
                     proj-ref (int/project-rhs-bindings ref-tokens rhs-bindings)]
                 (and (= proj-analyzed proj-ref)
@@ -562,8 +562,8 @@
                    rhs-bindings (:rhs-bindings plan-original)
                    matches-for-facts?
                    (fn [facts]
-                     (= (evaluate-plan-projected plan-original facts rhs-bindings)
-                        (evaluate-plan-projected plan-permuted facts rhs-bindings)))]
+                     (= (interpret-plan-projected plan-original facts rhs-bindings)
+                        (interpret-plan-projected plan-permuted facts rhs-bindings)))]
                (and (= rhs-bindings (:rhs-bindings plan-permuted))
                     (every? matches-for-facts? fact-bags))))))))
 
@@ -592,7 +592,7 @@
             token-contains-params? (fn [token] (every? #(contains? token %) params))
             facts-satisfy-params?
             (fn [facts]
-              (let [{:keys [tokens]} (int/evaluate-analyzed-lhs plan facts)]
+              (let [{:keys [tokens]} (int/interpret-analyzed-lhs plan facts)]
                 (every? token-contains-params? tokens)))]
         (and (set/subset? params ancestor-bindings)
              (every? facts-satisfy-params? fact-bags)))
@@ -623,7 +623,7 @@
         (and (every? leaf-origin-valid? plan-leaves)
              (= written-paths emitted-paths))))))
 
-(defn- compiled-session-matches-expanded-subqueries?
+(defn- compiled-session-matches-expanded-paths?
   [lhs fact-bags]
   (let [result (try-analyze-lhs {:name "gen-session"
                                  :lhs lhs
@@ -637,15 +637,20 @@
             base-session (int/mk-session [query])
             matches-for-facts?
             (fn [facts]
-              (let [compiled-result (-> base-session
-                                        (r/insert-all facts)
-                                        r/fire-rules
-                                        (r/query "gen-session-q")
-                                        (int/project-rhs-bindings rhs-bindings))
-                    ref-result (-> lhs
-                                   (int/query-expanded-subqueries-in-session {:facts facts})
-                                   (int/project-rhs-bindings rhs-bindings))]
-                (= compiled-result ref-result)))]
+              (let [session-merged-result (-> base-session
+                                              (r/insert-all facts)
+                                              r/fire-rules
+                                              (r/query "gen-session-q")
+                                              (int/project-rhs-bindings rhs-bindings))
+                    session-expanded-result (-> lhs
+                                                (int/query-expanded-paths-in-session {:facts facts})
+                                                (int/project-rhs-bindings rhs-bindings))
+                    interpreted-expanded-result (-> lhs
+                                                    (int/interpret-expanded-paths facts)
+                                                    (int/project-rhs-bindings rhs-bindings))]
+                (= session-merged-result
+                   session-expanded-result
+                   interpreted-expanded-result)))]
         (and (map? (inspect/inspect base-session))
              (every? matches-for-facts? fact-bags))))))
 
@@ -703,4 +708,4 @@
    "Compiled mk-session matches expanded conjunctive sub-queries and inspect"
    *session-equivalence-trials*
    (prop/for-all [{:keys [lhs fact-bags]} gen-structured-lhs]
-                 (compiled-session-matches-expanded-subqueries? lhs fact-bags))))
+                 (compiled-session-matches-expanded-paths? lhs fact-bags))))
