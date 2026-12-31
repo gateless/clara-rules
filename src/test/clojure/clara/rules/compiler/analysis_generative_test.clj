@@ -1,10 +1,10 @@
 (ns clara.rules.compiler.analysis-generative-test
-  "Generative property tests for `clara.rules.compiler.analysis` and calibration
-  of `clara.rules.compiler.analysis-interpreter` against `r/mk-session`."
+  "Generative property tests for `clara.rules.compiler.analysis` and calibration of
+  `clara.rules.compiler.analysis-interpreter` against `r/mk-session`."
   (:require [clara.rules :as r]
-            [clara.rules.accumulators :as acc]
             [clara.rules.compiler.analysis :as ana]
-            [clara.rules.compiler.analysis-interpreter :as int]
+            [clara.rules.compiler.analysis-interpreter :as int
+             :refer [->count-accumulator ->fact-condition ->max-accumulator ->test-condition]]
             [clara.rules.compiler.expr :as expr]
             [clara.tools.inspect :as inspect]
             [clojure.set :as set]
@@ -28,8 +28,8 @@
 (def ^:dynamic *session-equivalence-trials* 200)
 
 (def valid-error-reasons
-  "Compile-error `:reason` keywords accepted from `ana/analyze-lhs`.
-  Excludes `:not-implemented` so stubbed functions fail immediately."
+  "Compile-error `:reason` keywords accepted from `ana/analyze-lhs`. Excludes `:not-implemented` so
+  stubbed functions fail immediately."
   #{:empty-boolean-condition
     :illegal-negation
     :illegal-exists
@@ -59,47 +59,12 @@
                             (:result result)))))))
 
 ;;; ---------------------------------------------------------------------------
-;;; Shared micro-domain constructors & fact-bag generators
+;;; Micro-domain fact-bag generators
 ;;; ---------------------------------------------------------------------------
 
 (def ^:private fact-types [:A :B :C :D])
 (def ^:private value-domain [0 1 2 nil])
 (def ^:private variable-pool ['?x '?y '?z '?w])
-(def ^:private fact-destructuring-args '[{:keys [f1 f2]}])
-
-(defn- ->fact-condition
-  ([fact-type constraints]
-   (->fact-condition fact-type constraints nil))
-  ([fact-type constraints fact-binding]
-   (cond-> {:type fact-type
-            :args fact-destructuring-args
-            :constraints (vec constraints)}
-     fact-binding (assoc :fact-binding fact-binding))))
-
-(defn- ->test-condition
-  [constraints]
-  {:constraints (vec constraints)})
-
-(defn- ->count-accumulator
-  ([from-condition]
-   (->count-accumulator from-condition nil))
-  ([from-condition result-binding]
-   (cond-> {:accumulator `(acc/count)
-            :from from-condition}
-     result-binding (assoc :result-binding result-binding))))
-
-(defn- ->max-accumulator
-  "Builds an `acc/max` condition over `:f1`, guarded with `(number? f1)` so nil
-  `:f1` values do not throw NPE while preserving nil-initial-value semantics."
-  ([from-condition]
-   (->max-accumulator from-condition nil))
-  ([from-condition result-binding]
-   (let [guarded-from (update from-condition
-                              :constraints
-                              (fn [constraints] (into ['(number? f1)] constraints)))]
-     (cond-> {:accumulator `(acc/max :f1)
-              :from guarded-from}
-       result-binding (assoc :result-binding result-binding)))))
 
 (defn- gen-fact-of-type
   [fact-type]
@@ -121,8 +86,7 @@
       fact-types)))
 
 (defn- gen-fact-bags
-  "Generates `random-count` random fact bags plus an empty fact bag and a
-  duplicate-fact bag."
+  "Generates `random-count` random fact bags plus an empty fact bag and a duplicate-fact bag."
   [lhs random-count]
   (let [types (collect-fact-types lhs)
         gen-one-fact (gen/bind (gen/elements types) gen-fact-of-type)
@@ -145,7 +109,7 @@
 
 (defn- gen-equality-constraint
   [variable-symbol]
-  (gen/let [field-or-constant (gen/elements ['f1 'f2 0 1])
+  (gen/let [field-or-constant (gen/elements (into [0 1] (sort int/micro-domain-fact-fields)))
             flip? gen/boolean]
     (if flip?
       (list '= field-or-constant variable-symbol)
@@ -153,9 +117,12 @@
 
 (defn- gen-join-filter-constraint
   [variable-symbol]
-  (gen/elements [(list 'not= 'f1 variable-symbol)
-                 (list 'not= 'f2 variable-symbol)
-                 (list 'and '(number? f1) (list 'number? variable-symbol) (list '< 'f1 variable-symbol))]))
+  (gen/elements (conj (mapv #(list 'not= % variable-symbol)
+                            (sort int/micro-domain-fact-fields))
+                      (list 'and
+                            '(number? f1)
+                            (list 'number? variable-symbol)
+                            (list '< 'f1 variable-symbol)))))
 
 (def ^:private gen-alpha-constant-constraint
   (gen/elements ['(= f1 0) '(= f2 1) '(not= f1 2) '(some? f1)]))
@@ -237,8 +204,8 @@
                       (when (and use-fact-binding? (= variable-symbol '?x)) :?w))))
 
 (def gen-calibration-lhs-case
-  "Single-path conjunctive rules (no `:or`) valid in `r/mk-session`, used to
-  calibrate `clara.rules.compiler.analysis-interpreter` against the live engine."
+  "Single-path conjunctive rules (no `:or`) valid in `r/mk-session`, used to calibrate
+  `clara.rules.compiler.analysis-interpreter` against the live engine."
   (gen/let [backbone-variables (gen/vector-distinct (gen/elements ['?x '?y])
                                                     {:min-elements 1
                                                      :max-elements 2})
@@ -337,9 +304,9 @@
       (if use-exists? [:exists fact-cond] fact-cond))))
 
 (def gen-structured-lhs
-  "Structured, mostly-valid LHS vectors with scrambled unit and clause order,
-  covering `:or`, distributing `:and`, negation locals, `:exists`, accumulators,
-  and top-level/nested/recursive complex negations."
+  "Structured, mostly-valid LHS vectors with scrambled unit and clause order, covering `:or`,
+  distributing `:and`, negation locals, `:exists`, accumulators, and top-level/nested/recursive
+  complex negations."
   (gen/let [backbone-variables (gen/vector-distinct (gen/elements ['?x '?y])
                                                     {:min-elements 1
                                                      :max-elements 2})
@@ -361,8 +328,8 @@
      :fact-bags fact-bags}))
 
 (def gen-adversarial-lhs
-  "LHS vectors containing targeted invalid binding, ordering, or structural
-  patterns to verify rejection soundness."
+  "LHS vectors containing targeted invalid binding, ordering, or structural patterns to verify
+  rejection soundness."
   (gen/one-of
    [;; Path-dependent :or variable referenced by later test
     (gen/return [[:or (->fact-condition :A ['(= ?x f1)]) (->fact-condition :B [])]
@@ -431,8 +398,8 @@
                  (tree-seq coll? seq condition))))
 
 (defn- permute-preserving-accumulator-order
-  "Shuffles `items` while preserving the relative order of items containing
-  accumulators, since accumulator ties break by written order."
+  "Shuffles `items` while preserving the relative order of items containing accumulators, since
+  accumulator ties break by written order."
   [items perm-order]
   (let [acc-items (filterv condition-has-accumulator? items)
         non-acc-items (into [] (remove condition-has-accumulator?) items)
@@ -537,6 +504,152 @@
            (throw e)))))))
 
 ;;; ---------------------------------------------------------------------------
+;;; Generative property predicates
+;;; ---------------------------------------------------------------------------
+
+(defn- evaluate-plan-projected
+  [plan facts rhs-bindings]
+  (-> plan
+      (int/evaluate-analyzed-lhs facts)
+      :tokens
+      (int/project-rhs-bindings rhs-bindings)))
+
+(defn- interpreter-matches-mk-session?
+  [lhs fact-bags]
+  (letfn [(matches-for-facts? [facts]
+            (= (-> lhs
+                   (int/query-lhs-in-session {:facts facts})
+                   frequencies)
+               (-> lhs
+                   (int/evaluate-expanded-paths facts)
+                   frequencies)))]
+    (every? matches-for-facts? fact-bags)))
+
+(defn- analyzed-plan-matches-expanded-paths?
+  [lhs fact-bags]
+  (let [result (try-analyze-lhs {:name "gen-equiv"
+                                 :lhs lhs
+                                 :params #{}})]
+    (if (:rejected result)
+      true
+      (let [{:keys [ancestor-bindings rhs-bindings] :as plan} (:ok result)
+            matches-for-facts?
+            (fn [facts]
+              (let [{analyzed-tokens :tokens} (int/evaluate-analyzed-lhs plan facts)
+                    ref-tokens (int/evaluate-expanded-paths lhs facts)
+                    proj-analyzed (int/project-rhs-bindings analyzed-tokens rhs-bindings)
+                    proj-ref (int/project-rhs-bindings ref-tokens rhs-bindings)]
+                (and (= proj-analyzed proj-ref)
+                     (or (not= ancestor-bindings rhs-bindings)
+                         (= (frequencies analyzed-tokens)
+                            (frequencies ref-tokens))))))]
+        (every? matches-for-facts? fact-bags)))))
+
+(defn- analyzed-plan-is-order-invariant?
+  [lhs fact-bags perm-keys]
+  (let [result-original (try-analyze-lhs {:name "gen-order-orig"
+                                          :lhs lhs
+                                          :params #{}})]
+    (if (:rejected result-original)
+      true
+      (let [permuted-lhs (permute-lhs lhs perm-keys)
+            result-permuted (try-analyze-lhs {:name "gen-order-perm"
+                                              :lhs permuted-lhs
+                                              :params #{}})]
+        (and (some? (:ok result-permuted))
+             (let [plan-original (:ok result-original)
+                   plan-permuted (:ok result-permuted)
+                   rhs-bindings (:rhs-bindings plan-original)
+                   matches-for-facts?
+                   (fn [facts]
+                     (= (evaluate-plan-projected plan-original facts rhs-bindings)
+                        (evaluate-plan-projected plan-permuted facts rhs-bindings)))]
+               (and (= rhs-bindings (:rhs-bindings plan-permuted))
+                    (every? matches-for-facts? fact-bags))))))))
+
+(defn- analysis-accepts-or-rejects-cleanly?
+  [lhs]
+  (let [result (try-analyze-lhs {:name "gen-reject"
+                                 :lhs lhs
+                                 :params #{}})]
+    (or (map? (:ok result))
+        (contains? valid-error-reasons (:rejected result)))))
+
+(defn- query-params-sound?
+  [lhs fact-bags params]
+  (let [base-result (try-analyze-lhs {:name "gen-params-base"
+                                      :lhs lhs
+                                      :params #{}})
+        param-result (try-analyze-lhs {:name "gen-params"
+                                       :lhs lhs
+                                       :params params})]
+    (cond
+      (:rejected base-result)
+      (boolean (:rejected param-result))
+
+      (:ok param-result)
+      (let [{:keys [ancestor-bindings] :as plan} (:ok param-result)
+            token-contains-params? (fn [token] (every? #(contains? token %) params))
+            facts-satisfy-params?
+            (fn [facts]
+              (let [{:keys [tokens]} (int/evaluate-analyzed-lhs plan facts)]
+                (every? token-contains-params? tokens)))]
+        (and (set/subset? params ancestor-bindings)
+             (every? facts-satisfy-params? fact-bags)))
+
+      :else
+      (let [{:keys [ancestor-bindings rhs-bindings]} (:ok base-result)
+            path-dependent (set/difference rhs-bindings ancestor-bindings)]
+        (if (seq (set/intersection params path-dependent))
+          (= :path-dependent-variable (:rejected param-result))
+          (contains? #{:unbound-variable :path-dependent-variable}
+                     (:rejected param-result)))))))
+
+(defn- origin-paths-valid?
+  [lhs]
+  (let [result (try-analyze-lhs {:name "gen-origin"
+                                 :lhs lhs
+                                 :params #{}})]
+    (if (:rejected result)
+      true
+      (let [plan-leaves (collect-plan-leaves (:units (:ok result)))
+            written-paths (collect-written-leaf-paths lhs)
+            emitted-paths (into #{} (map :origin-path) plan-leaves)
+            leaf-origin-valid?
+            (fn [{:keys [origin-path condition]}]
+              (and (vector? origin-path)
+                   (seq origin-path)
+                   (= condition (resolve-origin-path lhs origin-path))))]
+        (and (every? leaf-origin-valid? plan-leaves)
+             (= written-paths emitted-paths))))))
+
+(defn- compiled-session-matches-expanded-subqueries?
+  [lhs fact-bags]
+  (let [result (try-analyze-lhs {:name "gen-session"
+                                 :lhs lhs
+                                 :params #{}})]
+    (if (:rejected result)
+      true
+      (let [{:keys [rhs-bindings]} (:ok result)
+            query {:name "gen-session-q"
+                   :lhs lhs
+                   :params #{}}
+            base-session (int/mk-session [query])
+            matches-for-facts?
+            (fn [facts]
+              (let [compiled-result (-> base-session
+                                        (r/insert-all facts)
+                                        r/fire-rules
+                                        (r/query "gen-session-q")
+                                        (int/project-rhs-bindings rhs-bindings))
+                    ref-result (-> lhs
+                                   (int/query-expanded-subqueries-in-session {:facts facts})
+                                   (int/project-rhs-bindings rhs-bindings))]
+                (= compiled-result ref-result)))]
+        (and (map? (inspect/inspect base-session))
+             (every? matches-for-facts? fact-bags))))))
+
+;;; ---------------------------------------------------------------------------
 ;;; Generative properties
 ;;; ---------------------------------------------------------------------------
 
@@ -545,37 +658,14 @@
    "Interpreter calibration vs. real mk-session"
    *calibration-trials*
    (prop/for-all [{:keys [lhs fact-bags]} gen-calibration-lhs-case]
-                 (every? (fn [facts]
-                           (let [real-result (int/run-lhs-in-session lhs {:facts facts})
-                                 interp-result (frequencies
-                                                (int/evaluate-expanded-paths lhs facts))]
-                             (= real-result interp-result)))
-                         fact-bags))))
+                 (interpreter-matches-mk-session? lhs fact-bags))))
 
 (deftest ^:generative test-analysis-matches-expanded-paths
   (assert-quick-check!
    "Analyzed LHS equivalence against expanded conjunctive paths"
    *equivalence-trials*
    (prop/for-all [{:keys [lhs fact-bags]} gen-structured-lhs]
-                 (let [result (try-analyze-lhs {:name "gen-equiv"
-                                                :lhs lhs
-                                                :params #{}})]
-                   (if (:rejected result)
-                     true
-                     (let [{:keys [ancestor-bindings rhs-bindings] :as plan} (:ok result)]
-                       (every? (fn [facts]
-                                 (let [{analyzed-tokens :tokens}
-                                       (int/evaluate-analyzed-lhs plan facts)
-                                       ref-tokens (int/evaluate-expanded-paths lhs facts)
-                                       proj-analyzed (int/project-rhs-bindings analyzed-tokens
-                                                                               rhs-bindings)
-                                       proj-ref (int/project-rhs-bindings ref-tokens
-                                                                          rhs-bindings)]
-                                   (and (= proj-analyzed proj-ref)
-                                        (or (not= ancestor-bindings rhs-bindings)
-                                            (= (frequencies analyzed-tokens)
-                                               (frequencies ref-tokens))))))
-                               fact-bags)))))))
+                 (analyzed-plan-matches-expanded-paths? lhs fact-bags))))
 
 (deftest ^:generative test-analysis-is-order-invariant
   (assert-quick-check!
@@ -583,31 +673,7 @@
    *order-invariance-trials*
    (prop/for-all [{:keys [lhs fact-bags]} gen-structured-lhs
                   perm-keys (gen/vector gen/small-integer 20)]
-                 (let [result-original (try-analyze-lhs {:name "gen-order-orig"
-                                                         :lhs lhs
-                                                         :params #{}})]
-                   (if (:rejected result-original)
-                     true
-                     (let [permuted-lhs (permute-lhs lhs perm-keys)
-                           result-permuted (try-analyze-lhs {:name "gen-order-perm"
-                                                             :lhs permuted-lhs
-                                                             :params #{}})]
-                       (and (some? (:ok result-permuted))
-                            (let [plan-original (:ok result-original)
-                                  plan-permuted (:ok result-permuted)
-                                  rhs-bindings (:rhs-bindings plan-original)]
-                              (and (= rhs-bindings (:rhs-bindings plan-permuted))
-                                   (every?
-                                    (fn [facts]
-                                      (let [tokens-orig (:tokens (int/evaluate-analyzed-lhs
-                                                                  plan-original
-                                                                  facts))
-                                            tokens-perm (:tokens (int/evaluate-analyzed-lhs
-                                                                  plan-permuted
-                                                                  facts))]
-                                        (= (int/project-rhs-bindings tokens-orig rhs-bindings)
-                                           (int/project-rhs-bindings tokens-perm rhs-bindings))))
-                                    fact-bags))))))))))
+                 (analyzed-plan-is-order-invariant? lhs fact-bags perm-keys))))
 
 (deftest ^:generative test-analysis-rejection-soundness
   (assert-quick-check!
@@ -615,11 +681,7 @@
    *rejection-trials*
    (prop/for-all [lhs (gen/one-of [gen-adversarial-lhs
                                    (gen/fmap :lhs gen-structured-lhs)])]
-                 (let [result (try-analyze-lhs {:name "gen-reject"
-                                                :lhs lhs
-                                                :params #{}})]
-                   (or (map? (:ok result))
-                       (contains? valid-error-reasons (:rejected result)))))))
+                 (analysis-accepts-or-rejects-cleanly? lhs))))
 
 (deftest ^:generative test-query-params-soundness
   (assert-quick-check!
@@ -627,83 +689,18 @@
    *query-params-trials*
    (prop/for-all [{:keys [lhs fact-bags]} gen-structured-lhs
                   params (gen/set (gen/elements [:?x :?y :?z]) {:max-elements 2})]
-                 (let [base-result (try-analyze-lhs {:name "gen-params-base"
-                                                     :lhs lhs
-                                                     :params #{}})
-                       param-result (try-analyze-lhs {:name "gen-params"
-                                                      :lhs lhs
-                                                      :params params})]
-                   (cond
-                     (:rejected base-result)
-                     (boolean (:rejected param-result))
-
-                     (:ok param-result)
-                     (let [{:keys [ancestor-bindings] :as plan} (:ok param-result)]
-                       (and (set/subset? params ancestor-bindings)
-                            (every? (fn [facts]
-                                      (let [{:keys [tokens]} (int/evaluate-analyzed-lhs
-                                                              plan
-                                                              facts)]
-                                        (every? (fn [token]
-                                                  (every? #(contains? token %) params))
-                                                tokens)))
-                                    fact-bags)))
-
-                     :else
-                     (let [{:keys [ancestor-bindings rhs-bindings]} (:ok base-result)
-                           path-dependent (set/difference rhs-bindings ancestor-bindings)]
-                       (if (seq (set/intersection params path-dependent))
-                         (= :path-dependent-variable (:rejected param-result))
-                         (contains? #{:unbound-variable :path-dependent-variable}
-                                    (:rejected param-result)))))))))
+                 (query-params-sound? lhs fact-bags params))))
 
 (deftest ^:generative test-origin-path-integrity
   (assert-quick-check!
    "Every analyzed leaf resolves back to its written LHS leaf via :origin-path"
    *origin-path-trials*
    (prop/for-all [{:keys [lhs]} gen-structured-lhs]
-                 (let [result (try-analyze-lhs {:name "gen-origin"
-                                                :lhs lhs
-                                                :params #{}})]
-                   (if (:rejected result)
-                     true
-                     (let [plan-leaves (collect-plan-leaves (:units (:ok result)))
-                           written-paths (collect-written-leaf-paths lhs)
-                           emitted-paths (into #{} (map :origin-path) plan-leaves)]
-                       (and (every? (fn [{:keys [origin-path condition]}]
-                                      (and (vector? origin-path)
-                                           (seq origin-path)
-                                           (= condition (resolve-origin-path lhs origin-path))))
-                                    plan-leaves)
-                            (= written-paths emitted-paths))))))))
+                 (origin-paths-valid? lhs))))
 
 (deftest ^:generative ^:session-seam test-compiled-session-matches-expanded-paths
   (assert-quick-check!
    "Compiled mk-session matches expanded conjunctive sub-queries and inspect"
    *session-equivalence-trials*
    (prop/for-all [{:keys [lhs fact-bags]} gen-structured-lhs]
-                 (let [result (try-analyze-lhs {:name "gen-session"
-                                                :lhs lhs
-                                                :params #{}})]
-                   (if (:rejected result)
-                     true
-                     (let [{:keys [rhs-bindings]} (:ok result)
-                           query {:name "gen-session-q"
-                                  :lhs lhs
-                                  :params #{}}
-                           base-session (int/mk-session [query])]
-                       (and (map? (inspect/inspect base-session))
-                            (every?
-                             (fn [facts]
-                               (let [session (-> base-session
-                                                 (r/insert-all facts)
-                                                 (r/fire-rules))
-                                     compiled-result (int/project-rhs-bindings
-                                                      (r/query session "gen-session-q")
-                                                      rhs-bindings)
-                                     ref-result (int/run-expanded-paths-in-session
-                                                 lhs
-                                                 rhs-bindings
-                                                 facts)]
-                                 (= compiled-result ref-result)))
-                             fact-bags))))))))
+                 (compiled-session-matches-expanded-subqueries? lhs fact-bags))))

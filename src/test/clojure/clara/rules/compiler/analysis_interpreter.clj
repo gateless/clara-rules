@@ -1,6 +1,6 @@
 (ns clara.rules.compiler.analysis-interpreter
-  "Pure-Clojure relational token interpreter and independent conjunctive-path reference evaluator
-  for verifying `clara.rules.compiler.analysis`.
+  "Basic relational token interpreter and independent conjunctive-path reference evaluator for
+  verifying `clara.rules.compiler.analysis`.
 
   Reuses the production single-condition constraint helpers from `clara.rules.compiler` and
   `clara.rules.compiler.expr` while keeping disjunction expansion and single-path sorting
@@ -23,27 +23,82 @@
 
 (defn- keyword->symbol
   [k]
-  (when k
-    (-> k name symbol)))
+  (some-> k name symbol))
 
 (defn- lookup-variable
   [env variable-symbol]
-  (let [variable-key (keyword variable-symbol)]
-    (when-not (contains? env variable-key)
+  (let [variable-key (keyword variable-symbol)
+        [_ v :as entry] (find env variable-key)]
+    (when-not (some? entry)
       (throw (ex-info (format "Unbound variable %s read during interpretation." variable-key)
                       {:type ::unbound-read
                        :variable variable-key
                        :env env})))
-    (get env variable-key)))
+    v))
+
+(def micro-domain-fact-fields
+  "Hardcoded destructured field symbols supported by the test micro-domain. Test fact maps have the
+  fixed shape `{:type t :f1 v1 :f2 v2}` and every fact condition carries `:args '[{:keys [f1 f2]}]`,
+  so resolving `f1` and `f2` directly against the matched fact matches `r/mk-session` without
+  needing general destructuring or `eval`."
+  #{'f1 'f2})
+
+(def micro-domain-fact-destructuring-args
+  "Default `:args` destructuring vector for micro-domain fact conditions, derived from
+  `micro-domain-fact-fields`."
+  [{:keys (vec (sort micro-domain-fact-fields))}])
+
+(defn ->fact-condition
+  "Builds a micro-domain fact condition using `micro-domain-fact-destructuring-args`."
+  ([fact-type constraints]
+   (->fact-condition fact-type constraints nil))
+  ([fact-type constraints fact-binding]
+   (cond-> {:type fact-type
+            :args micro-domain-fact-destructuring-args
+            :constraints (vec constraints)}
+     fact-binding (assoc :fact-binding fact-binding))))
+
+(defn ->test-condition
+  "Builds a micro-domain `:test` condition."
+  [constraints]
+  {:constraints (vec constraints)})
+
+(defn ->count-accumulator
+  "Builds a micro-domain `acc/count` accumulator condition over `from-condition`."
+  ([from-condition]
+   (->count-accumulator from-condition nil))
+  ([from-condition result-binding]
+   (cond-> {:accumulator `(acc/count)
+            :from from-condition}
+     result-binding (assoc :result-binding result-binding))))
+
+(defn ->max-accumulator
+  "Builds a micro-domain `acc/max` condition over `:f1`, guarded with `(number? f1)` so nil `:f1`
+  values do not throw NPE while preserving nil-initial-value semantics."
+  ([from-condition]
+   (->max-accumulator from-condition nil))
+  ([from-condition result-binding]
+   (let [guarded-from (update from-condition
+                              :constraints
+                              (fn [constraints] (into ['(number? f1)] constraints)))]
+     (cond-> {:accumulator `(acc/max :f1)
+              :from guarded-from}
+       result-binding (assoc :result-binding result-binding)))))
 
 (defn- evaluate-constraint-arg
+  "Evaluates one operand inside a micro-domain constraint against `fact` and binding map `env`.
+  Supports `'this`, the hardcoded micro-domain field symbols in `micro-domain-fact-fields` (`'f1`,
+  `'f2`), `?`-prefixed variables in `env`, keyword-lookup forms like `(:f1 ?fact)`, and literal
+  constants."
   [fact env form]
   (cond
     (= 'this form) fact
-    (#{'f1 'f2} form) (get fact (keyword form))
+    (contains? micro-domain-fact-fields form) (get fact (keyword form))
     (expr/is-variable? form) (lookup-variable env form)
     (and (seq? form) (= 2 (count form)) (keyword? (first form)))
-    (get (evaluate-constraint-arg fact env (second form)) (first form))
+    (let [[lookup-key target-form] form
+          target (evaluate-constraint-arg fact env target-form)]
+      (get target lookup-key))
     :else form))
 
 (defn- evaluate-predicate
@@ -79,8 +134,8 @@
       fact-binding (conj fact-binding))))
 
 (defn- partition-fact-constraints
-  "Partitions `constraints` into `:alpha-constraints` and
-  `:join-filter-constraints` using `com/non-equality-unifications`."
+  "Partitions `constraints` into `:alpha-constraints` and `:join-filter-constraints` using
+  `com/non-equality-unifications`."
   [constraints]
   (let [join-filter-set (non-equality-unifications constraints)]
     {:alpha-constraints (into [] (remove join-filter-set) constraints)
@@ -108,8 +163,7 @@
         bindings))))
 
 (defn- match-alpha-facts
-  "Matches facts of `(:type condition)` in `facts`, returning
-  `[fact element-bindings]` pairs."
+  "Matches facts of `(:type condition)` in `facts`, returning `[fact element-bindings]` pairs."
   [{:keys [type fact-binding]} alpha-constraints facts]
   (let [initial-bindings (fn [fact]
                            (if fact-binding
@@ -391,8 +445,7 @@
           units))
 
 (defn evaluate-analyzed-lhs
-  "Evaluates an analyzed LHS plan from `clara.rules.compiler.analysis/analyze-lhs`
-  over `facts`."
+  "Evaluates an analyzed LHS plan from `clara.rules.compiler.analysis/analyze-lhs` over `facts`."
   [{:keys [units ancestor-bindings]} facts]
   (let [[out-tokens out-bindings] (evaluate-analyzed-units {:units units
                                                             :tokens [{}]
@@ -422,7 +475,10 @@
                          :condition condition})))
       (reduce (fn [acc child]
                 (let [child-paths (expand-condition-paths child)]
-                  (into [] (for [left acc, right child-paths] (into left right)))))
+                  (->> (for [left acc
+                             right child-paths]
+                         (into left right))
+                       vec)))
               [[]]
               children))
 
@@ -610,35 +666,27 @@
                  :cache false
                  :compiler-cache false))
 
-(defn run-lhs-in-session
-  "Compiles `lhs` as a Clara query with `:fact-type-fn :type`, inserts `facts`, fires rules, and
-  returns query result `frequencies`."
+(defn query-lhs-in-session
+  "Compiles `lhs` as a single Clara query in `mk-session`, inserts `facts`, fires rules, and
+  returns the resulting query binding maps as a vector."
   [lhs {:keys [params facts]
         :or {params #{}
              facts []}}]
   (let [query {:name "verification-query"
                :lhs (vec lhs)
-               :params (set params)}
-        session (-> (mk-session [query])
-                    (r/insert-all facts)
-                    r/fire-rules)]
-    (-> session
+               :params (set params)}]
+    (-> (mk-session [query])
+        (r/insert-all facts)
+        r/fire-rules
         (r/query "verification-query")
-        frequencies)))
+        vec)))
 
-(defn run-expanded-paths-in-session
-  "Expands `lhs` into flat conjunctive sub-queries, runs each through `r/mk-session`, and returns
-  the projected RHS `frequencies`."
-  [lhs rhs-bindings facts]
-  (let [paths (expand-lhs-paths lhs)
-        all-tokens (into []
-                         (mapcat (fn [path]
-                                   (let [query {:name "expanded-path-query"
-                                                :lhs path
-                                                :params #{}}]
-                                     (-> (mk-session [query])
-                                         (r/insert-all facts)
-                                         r/fire-rules
-                                         (r/query "expanded-path-query")))))
-                         paths)]
-    (project-rhs-bindings all-tokens rhs-bindings)))
+(defn query-expanded-subqueries-in-session
+  "Expands `lhs` into flat conjunctive paths via `expand-lhs-paths`, runs each path as an
+  independent Clara query via `query-lhs-in-session`, and concatenates all resulting query binding
+  maps."
+  [lhs opts]
+  (->> lhs
+       expand-lhs-paths
+       (into []
+             (mapcat #(query-lhs-in-session % opts)))))

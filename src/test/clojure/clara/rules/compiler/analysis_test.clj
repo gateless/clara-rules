@@ -1,9 +1,9 @@
 (ns clara.rules.compiler.analysis-test
-  "Deterministic unit tests for `clara.rules.compiler.analysis` and calibration
-  checks for `clara.rules.compiler.analysis-interpreter`."
-  (:require [clara.rules.accumulators :as acc]
-            [clara.rules.compiler.analysis :as ana]
-            [clara.rules.compiler.analysis-interpreter :as int]
+  "Deterministic unit tests for `clara.rules.compiler.analysis` and calibration checks for
+  `clara.rules.compiler.analysis-interpreter`."
+  (:require [clara.rules.compiler.analysis :as ana]
+            [clara.rules.compiler.analysis-interpreter :as int
+             :refer [->count-accumulator ->fact-condition ->max-accumulator ->test-condition]]
             [clojure.test :refer [deftest is testing use-fixtures]]
             [schema.test :as st]))
 
@@ -17,38 +17,6 @@
 ;;; ---------------------------------------------------------------------------
 ;;; Test helpers
 ;;; ---------------------------------------------------------------------------
-
-(def ^:private fact-destructuring-args '[{:keys [f1 f2]}])
-
-(defn- ->fact-condition
-  ([fact-type constraints]
-   {:type fact-type
-    :args fact-destructuring-args
-    :constraints (vec constraints)})
-  ([fact-type constraints fact-binding]
-   {:type fact-type
-    :args fact-destructuring-args
-    :constraints (vec constraints)
-    :fact-binding fact-binding}))
-
-(defn- ->test-condition
-  [constraints]
-  {:constraints (vec constraints)})
-
-(defn- ->count-accumulator
-  ([from-condition]
-   {:accumulator `(acc/count)
-    :from from-condition})
-  ([from-condition result-binding]
-   {:accumulator `(acc/count)
-    :from from-condition
-    :result-binding result-binding}))
-
-(defn- ->max-accumulator
-  [from-condition result-binding]
-  {:accumulator `(acc/max :f1)
-   :from (update from-condition :constraints #(into ['(number? f1)] %))
-   :result-binding result-binding})
 
 (defn- assert-error-reason
   [expected-reason thunk]
@@ -152,8 +120,12 @@
            {:type :A :f1 2 :f2 0}]]]]
     (doseq [[label lhs facts] cases]
       (testing label
-        (is (= (int/run-lhs-in-session lhs {:facts facts})
-               (frequencies (int/evaluate-expanded-paths lhs facts))))))))
+        (is (= (-> lhs
+                   (int/query-lhs-in-session {:facts facts})
+                   frequencies)
+               (-> lhs
+                   (int/evaluate-expanded-paths facts)
+                   frequencies)))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; DNF clauses, top-level `:and` flattening, and origin paths

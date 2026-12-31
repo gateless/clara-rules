@@ -1,6 +1,6 @@
 (ns clara.rules.compiler.analysis
-  "Clause-aware DNF conversion, variable-scope analysis, topological sorting, and
-  path-dependent binding validation for Clara production LHS conditions.
+  "Clause-aware DNF conversion, variable-scope analysis, topological sorting, and path-dependent
+  binding validation for Clara production LHS conditions.
 
   This namespace is for internal use and may change without notice."
   (:require [clara.rules.schema :as schema]
@@ -11,8 +11,8 @@
 ;;; ---------------------------------------------------------------------------
 
 (def ^:private OriginPath
-  "Vector of 0-based child indices locating a condition in a written `:lhs`
-  (skipping leading boolean operator keywords)."
+  "Vector of 0-based child indices locating a condition in a written `:lhs` (skipping leading
+  boolean operator keywords)."
   [s/Int])
 
 #_{:clj-kondo/ignore [:unused-private-var]}
@@ -107,8 +107,8 @@
 
 #_{:clj-kondo/ignore [:unused-private-var]}
 (s/defn ^:private complex-negation? :- s/Bool
-  "Returns true when `condition` is a `[:not child]` whose child is not a plain
-  `:fact` or `:test` leaf."
+  "Returns true when `condition` is a `[:not child]` whose child is not a plain `:fact` or `:test`
+  leaf."
   [condition :- schema/Condition]
   (throw-not-implemented! `complex-negation? {:condition condition}))
 
@@ -120,15 +120,14 @@
 
 #_{:clj-kondo/ignore [:unused-private-var]}
 (s/defn ^:private ->dnf-clauses :- [[schema/Condition]]
-  "Converts `condition` to order-preserving DNF clauses, keeping complex
-  negations opaque."
+  "Converts `condition` to order-preserving DNF clauses, keeping complex negations opaque."
   [condition :- schema/Condition]
   (throw-not-implemented! `->dnf-clauses {:condition condition}))
 
 #_{:clj-kondo/ignore [:unused-private-var]}
 (s/defn ^:private ->dnf-clauses-with-origins :- [[TaggedCondition]]
-  "Converts `condition` to order-preserving DNF clauses with `:origin-path`
-  rooted at `origin-path`."
+  "Converts `condition` to order-preserving DNF clauses with `:origin-path` rooted at
+  `origin-path`."
   [condition :- schema/Condition
    origin-path :- OriginPath]
   (throw-not-implemented! `->dnf-clauses-with-origins {:condition condition
@@ -156,8 +155,8 @@
 
 #_{:clj-kondo/ignore [:unused-private-var]}
 (s/defn ^:private sort-conditions :- [s/Any]
-  "Topologically sorts analyzed items from `seed-bindings`, deferring
-  accumulators and enforcing wait rules."
+  "Topologically sorts analyzed items from `seed-bindings`, deferring accumulators and enforcing
+  wait rules."
   ([items :- [s/Any]]
    (sort-conditions #{} items {}))
   ([seed-bindings :- #{s/Symbol}
@@ -175,9 +174,9 @@
 ;;; ---------------------------------------------------------------------------
 
 (s/defn ^:internal analyze-lhs :- AnalyzedLhs
-  "Analyzes `production` into sorted units, sorted clauses, ancestor/RHS
-  binding sets, and recursive complex-negation sub-plans.  Throws `ex-info`
-  with `:reason` matching `ErrorReason` on invalid LHS conditions."
+  "Analyzes `production` into sorted units, sorted clauses, ancestor/RHS binding sets, and
+  recursive complex-negation sub-plans. Throws `ex-info` with `:reason` matching `ErrorReason` on
+  invalid LHS conditions."
   ([production :- schema/Production]
    (analyze-lhs production {}))
   ([production :- schema/Production
